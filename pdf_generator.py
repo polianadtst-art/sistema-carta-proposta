@@ -1,5 +1,5 @@
 # ============================================================================
-# ARQUIVO: pdf_generator.py (Versão 12.0 — Regularize Assessoria Rural)
+# ARQUIVO: pdf_generator.py (Versão 17.0 — Regularize Assessoria Rural)
 # O QUE ESTE ARQUIVO FAZ:
 #   Gera TODOS os 23 documentos oficiais em PDF (100% Preto e Branco):
 #   - Margens confortáveis (1,4 cm nas laterais e 1,3 cm no topo/rodapé)
@@ -14,6 +14,7 @@
 
 import base64
 import io
+import threading
 from datetime import date, datetime
 from xml.sax.saxutils import escape
 
@@ -1549,12 +1550,34 @@ def doc_invest_caixa(d, est):
 # ============================================================================
 # ROTEADOR CENTRAL: MONTA 1 DOCUMENTO OU PACOTE COMPLETO (1 FOLHA A4 CADA)
 # ============================================================================
-def gerar_pdf_bytes(dados_proposta, lista_documentos):
+_PDF_CFG_LOCK = threading.Lock()
+
+
+def gerar_pdf_bytes(dados_proposta, lista_documentos, empresa_cfg=None, taxa_cheia_cfg=None):
     """
     Gera PDF em Preto e Branco com margens confortáveis (1,4 cm x 1,3 cm),
     distribuição equilibrada em 1 folha A4 por documento e marca d'água
     oficial da Regularize embutida em todas as folhas.
+    Aplica dinamicamente eventuais alterações feitas pelo Admin Master nos
+    Dados da Empresa ou na Taxa Cheia de Honorários.
     """
+    global TAXA_HONORARIO_CHEIA
+    with _PDF_CFG_LOCK:
+        empresa_backup = dict(EMPRESA)
+        taxa_backup = TAXA_HONORARIO_CHEIA
+        try:
+            if isinstance(empresa_cfg, dict) and empresa_cfg:
+                EMPRESA.update(empresa_cfg)
+            if taxa_cheia_cfg is not None:
+                TAXA_HONORARIO_CHEIA = float(taxa_cheia_cfg)
+            return _gerar_pdf_bytes_interno(dados_proposta, lista_documentos)
+        finally:
+            EMPRESA.clear()
+            EMPRESA.update(empresa_backup)
+            TAXA_HONORARIO_CHEIA = taxa_backup
+
+
+def _gerar_pdf_bytes_interno(dados_proposta, lista_documentos):
     buffer = io.BytesIO()
     doc = SimpleDocTemplate(
         buffer,

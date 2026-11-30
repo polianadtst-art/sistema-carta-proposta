@@ -3,7 +3,7 @@
 # O QUE ESTE ARQUIVO FAZ:
 #   Sistema web multiusuário em Português do Brasil (PT-BR) conectado ao
 #   PostgreSQL (Supabase), com:
-#   - Admin Master: regularizeassessoriarural@gmail.com e regularizesulmg@gmail.com
+#   - Admin Master único: regularizesulmg@gmail.com (exclusivo para Configurações do Sistema)
 #     (acesso total permanente, protegidos contra desativação/exclusão)
 #   - Salvamento Automático ao Trocar de Aba (barra de abas reativa com
 #     detecção inteligente de alterações, sem duplicar propostas e sem perder dados)
@@ -41,6 +41,7 @@ from config import (
     BANCOS_PADRAO,
     CARENCIAS_PADRAO,
     CATALOGO_SERVICOS,
+    CONFIG_SISTEMA_PADRAO,
     CULTURAS_MG,
     DOCS_COOBRIGADOS,
     DOCS_IMOVEL,
@@ -109,9 +110,9 @@ st.markdown(
     /* 4. Visual dos botões de navegação do topo (1 linha, limpos e fáceis de clicar) */
     div[class*="st-key-btn_nav_"] button {
         border-radius: 9px !important;
-        padding: 0.5rem 0.3rem !important;
-        min-height: 2.65rem !important;
-        font-size: 0.84rem !important;
+        padding: 0.45rem 0.2rem !important;
+        min-height: 2.55rem !important;
+        font-size: 0.80rem !important;
         font-weight: 600 !important;
         line-height: 1.15 !important;
         white-space: nowrap !important;
@@ -119,7 +120,7 @@ st.markdown(
         box-shadow: 0 1px 2px rgba(15, 23, 42, 0.06) !important;
     }
     div[class*="st-key-btn_nav_"] button p {
-        font-size: 0.84rem !important;
+        font-size: 0.80rem !important;
         margin: 0 !important;
         white-space: nowrap !important;
     }
@@ -225,6 +226,23 @@ def conectar_banco():
                 )
             """))
             conn.execute(text("ALTER TABLE usuarios_sistema ADD COLUMN IF NOT EXISTS ultimo_acesso TIMESTAMP"))
+            conn.execute(text("""
+                CREATE TABLE IF NOT EXISTS configuracoes_sistema (
+                    chave VARCHAR(100) PRIMARY KEY,
+                    valor JSONB NOT NULL DEFAULT '{}'::jsonb,
+                    atualizado_por VARCHAR(180) DEFAULT 'sistema',
+                    atualizado_em TIMESTAMP DEFAULT NOW()
+                )
+            """))
+            conn.execute(text("""
+                CREATE TABLE IF NOT EXISTS auditoria_sistema (
+                    id SERIAL PRIMARY KEY,
+                    data_hora TIMESTAMP DEFAULT NOW(),
+                    usuario_email VARCHAR(180) NOT NULL,
+                    acao VARCHAR(120) NOT NULL,
+                    detalhes TEXT DEFAULT ''
+                )
+            """))
     except Exception:
         pass
 
@@ -259,11 +277,12 @@ def verificar_senha_hash(senha_plana, hash_salvo):
 def obter_admins_master():
     """Retorna os e-mails de Administradores Master (config.py + Secrets opcional)."""
     admins = {e.strip().lower() for e in ADMIN_MASTER_EMAILS}
-    extras = st.secrets.get("ADMIN_EMAILS", [])
-    if isinstance(extras, str):
-        admins.update(x.strip().lower() for x in extras.split(",") if x.strip())
-    elif isinstance(extras, (list, tuple)):
-        admins.update(str(x).strip().lower() for x in extras if str(x).strip())
+    for chave_sec in ("ADMIN_MASTER_EMAILS",):
+        extras = st.secrets.get(chave_sec, [])
+        if isinstance(extras, str):
+            admins.update(x.strip().lower() for x in extras.split(",") if x.strip())
+        elif isinstance(extras, (list, tuple)):
+            admins.update(str(x).strip().lower() for x in extras if str(x).strip())
     return admins
 
 
@@ -276,8 +295,8 @@ def sincronizar_usuarios_iniciais():
     """
     1. Importa automaticamente os usuários dos Secrets para a tabela usuarios_sistema
        (sem sobrescrever usuários já configurados no banco).
-    2. Garante que TODOS os e-mails em ADMIN_MASTER_EMAILS (incluindo
-       regularizeassessoriarural@gmail.com) estejam sempre promovidos como ADMIN
+    2. Garante que o e-mail de ADMIN MASTER (regularizesulmg@gmail.com)
+       esteja sempre promovido como ADMIN
        ativo com 100% das permissões, mesmo que já existissem antes como ATENDENTE!
     """
     admins_master = obter_admins_master()
@@ -310,7 +329,7 @@ def sincronizar_usuarios_iniciais():
                     },
                 )
 
-            # 2. Promove automaticamente todo Admin Master já existente no banco (ex.: regularizeassessoriarural@gmail.com)
+            # 2. Promove automaticamente o Admin Master já existente no banco (regularizesulmg@gmail.com)
             for email_master in admins_master:
                 conn.execute(
                     text("""
@@ -407,13 +426,158 @@ def alternar_status_usuario_db(email_alvo, novo_status_ativo):
         )
     limpar_cache_form_admin_usuario(e_norm)
     status_txt = "ATIVADO ✅" if novo_status_ativo else "DESATIVADO ⛔"
+    registrar_auditoria("STATUS_USUARIO", f"{e_norm} -> {status_txt}")
     return True, f"Usuário {e_norm} foi {status_txt} com sucesso!"
+
+
+def registrar_auditoria(acao, detalhes="", email_usuario=None):
+    """Registra eventos administrativos e alterações de configuração no PostgreSQL."""
+    try:
+        u = str(email_usuario or st.session_state.get("usuario_logado") or "sistema").strip().lower()
+        with engine.begin() as conn:
+            conn.execute(
+                text("""
+                    INSERT INTO auditoria_sistema (usuario_email, acao, detalhes)
+                    VALUES (:u, :a, :d)
+                """),
+                {"u": u, "a": str(acao)[:120], "d": str(detalhes or "")},
+            )
+    except Exception:
+        pass
+
+
+def validar_senha_admin_master(senha_digitada):
+    """
+    Validação ESTRITA do ADMIN MASTER:
+    Aceita APENAS a senha de uma conta listada em ADMIN_MASTER_EMAILS (ou SENHA_ADMIN_MASTER
+    nos Secrets). Senhas de usuários com perfil ADMIN comum são REJEITADAS aqui!
+    """
+    if not senha_digitada:
+        return False
+
+    # 1. Senha mestra exclusiva opcional nos Secrets (SENHA_ADMIN_MASTER = "...")
+    senha_master_sec = st.secrets.get("SENHA_ADMIN_MASTER", "")
+    if senha_master_sec and hmac.compare_digest(str(senha_digitada), str(senha_master_sec)):
+        return True
+
+    admins_master = obter_admins_master()
+    if not admins_master:
+        return False
+
+    # 2. Senha de um Admin Master ativo salvo na tabela usuarios_sistema
+    try:
+        with engine.connect() as conn:
+            rows = conn.execute(
+                text("SELECT email, senha_hash FROM usuarios_sistema WHERE ativo = TRUE")
+            ).mappings().all()
+        for r in rows:
+            if str(r["email"]).strip().lower() in admins_master:
+                if verificar_senha_hash(senha_digitada, r["senha_hash"]):
+                    return True
+    except Exception:
+        pass
+
+    # 3. Fallback: senha de um Admin Master nos Secrets [usuarios]
+    usuarios_secrets = {k.strip().lower(): str(v) for k, v in dict(st.secrets.get("usuarios", {})).items()}
+    for e_adm in admins_master:
+        if e_adm in usuarios_secrets and hmac.compare_digest(str(senha_digitada), usuarios_secrets[e_adm]):
+            return True
+
+    return False
+
+
+@st.cache_data(ttl=60)
+def carregar_configuracoes_sistema():
+    """
+    Carrega as configurações do sistema salvas no PostgreSQL pelo ADMIN MASTER,
+    combinando com os valores padrão do config.py.
+    """
+    empresa_ef = dict(EMPRESA)
+    sistema_ef = dict(CONFIG_SISTEMA_PADRAO)
+    faixas_ef = {int(k): dict(v) for k, v in FAIXAS_HONORARIOS.items()}
+    listas_custom = {"adicoes": {}, "remocoes": {}}
+    servicos_custom = {}
+
+    try:
+        with engine.connect() as conn:
+            rows = conn.execute(text("SELECT chave, valor FROM configuracoes_sistema")).mappings().all()
+        for r in rows:
+            ch = r["chave"]
+            val = r["valor"] if isinstance(r["valor"], dict) else {}
+            if ch == "empresa":
+                for k, v in val.items():
+                    if k in empresa_ef and str(v or "").strip() != "":
+                        empresa_ef[k] = str(v).strip()
+            elif ch == "sistema":
+                for k in sistema_ef:
+                    if k in val:
+                        sistema_ef[k] = val[k]
+            elif ch == "faixas_honorarios":
+                for k_str, v_faixa in val.items():
+                    try:
+                        k_int = int(k_str)
+                        if isinstance(v_faixa, dict):
+                            faixas_ef[k_int] = dict(v_faixa)
+                    except (TypeError, ValueError):
+                        pass
+            elif ch == "listas_custom":
+                listas_custom["adicoes"] = dict(val.get("adicoes") or {})
+                listas_custom["remocoes"] = dict(val.get("remocoes") or {})
+            elif ch == "servicos_custom":
+                servicos_custom = dict(val)
+    except Exception:
+        pass
+
+    # Garante consistência da taxa cheia nas faixas
+    taxa_cheia = float(sistema_ef.get("taxa_honorario_cheia", TAXA_HONORARIO_CHEIA))
+    for k_f, info_f in faixas_ef.items():
+        pct = float(info_f.get("percentual", 0.0))
+        info_f["desconto_pct"] = max(0.0, round(taxa_cheia - pct, 6))
+
+    return {
+        "empresa": empresa_ef,
+        "sistema": sistema_ef,
+        "taxa_cheia": taxa_cheia,
+        "faixas_honorarios": faixas_ef,
+        "listas_custom": listas_custom,
+        "servicos_custom": servicos_custom,
+    }
+
+
+def salvar_configuracao_sistema(chave, valor_dict, acao_log, detalhes_log=""):
+    """
+    Grava uma configuração do sistema no PostgreSQL.
+    TRAVA DE SEGURANÇA NO BACKEND: bloqueia qualquer usuário que NÃO seja ADMIN MASTER!
+    """
+    email_logado = str(st.session_state.get("usuario_logado") or "").strip().lower()
+    if not eh_admin_master(email_logado):
+        raise PermissionError("Apenas o ADMIN MASTER tem permissão para alterar configurações do sistema.")
+
+    with engine.begin() as conn:
+        conn.execute(
+            text("""
+                INSERT INTO configuracoes_sistema (chave, valor, atualizado_por, atualizado_em)
+                VALUES (:ch, CAST(:val AS jsonb), :u, NOW())
+                ON CONFLICT (chave) DO UPDATE SET
+                    valor = EXCLUDED.valor,
+                    atualizado_por = EXCLUDED.atualizado_por,
+                    atualizado_em = NOW()
+            """),
+            {
+                "ch": chave,
+                "val": json.dumps(valor_dict, ensure_ascii=False),
+                "u": email_logado,
+            },
+        )
+    carregar_configuracoes_sistema.clear()
+    carregar_listas_auxiliares.clear()
+    registrar_auditoria(acao_log, detalhes_log, email_usuario=email_logado)
 
 
 def validar_senha_admin(senha_digitada):
     """
     Confirma se a senha informada pertence a um Administrador ativo (incluindo os
-    Admins Master regularizeassessoriarural@gmail.com e regularizesulmg@gmail.com)
+    Admin Master regularizesulmg@gmail.com)
     ou à SENHA_ADMIN configurada nos Secrets.
     """
     if not senha_digitada:
@@ -526,6 +690,23 @@ def verificar_login():
 
 
 usuario_atual = verificar_login()
+
+# Carrega as configurações globais definidas pelo Admin Master (Empresa, Honorários, Parâmetros, Listas)
+cfg_sys = carregar_configuracoes_sistema()
+EMPRESA_ATUAL = cfg_sys["empresa"]
+SISTEMA_ATUAL = cfg_sys["sistema"]
+TAXA_CHEIA_ATUAL = cfg_sys["taxa_cheia"]
+FAIXAS_HONORARIOS_ATUAL = cfg_sys["faixas_honorarios"]
+
+# Se o Admin Master ativou o MODO MANUTENÇÃO, apenas o Admin Master consegue acessar o sistema
+if SISTEMA_ATUAL.get("modo_manutencao") and not eh_admin_master(usuario_atual):
+    st.markdown(f"## 🛠️ {EMPRESA_ATUAL['nome_fantasia']} — Sistema em Manutenção")
+    st.warning(SISTEMA_ATUAL.get("mensagem_manutencao") or CONFIG_SISTEMA_PADRAO["mensagem_manutencao"])
+    st.caption(f"Usuário logado: {usuario_atual}. Somente o Administrador Master possui acesso durante a manutenção.")
+    if st.button("🚪 Sair do Sistema"):
+        st.session_state.clear()
+        st.rerun()
+    st.stop()
 
 
 # ============================================================================
@@ -668,15 +849,37 @@ def carregar_listas_auxiliares():
         combinados = [normalizar_espacos(x) for x in (list(padrao) + list(extras)) if str(x or "").strip()]
         return ordenar_alfabetico_ptbr(combinados, manter_no_fim=manter_no_fim)
 
+    # Aplica customizações salvas pelo ADMIN MASTER na tabela configuracoes_sistema
+    cfg_din = carregar_configuracoes_sistema()
+    servs_custom = cfg_din.get("servicos_custom") or {}
+    for nome_s, dados_s in servs_custom.items():
+        if isinstance(dados_s, dict):
+            if dados_s.get("_removido"):
+                catalogo_completo.pop(nome_s, None)
+            else:
+                catalogo_completo[nome_s] = {
+                    "linha": normalizar_espacos(dados_s.get("linha") or "OUTROS"),
+                    "descricao": str(dados_s.get("descricao") or ""),
+                    "itens": ordenar_alfabetico_ptbr(dados_s.get("itens") or []),
+                }
+
+    adicoes = (cfg_din.get("listas_custom") or {}).get("adicoes") or {}
+    remocoes = (cfg_din.get("listas_custom") or {}).get("remocoes") or {}
+
+    def _aplicar_cat(cat_nome, padrao, manter_no_fim=()):
+        rem_set = {normalizar_espacos(x).upper() for x in remocoes.get(cat_nome, [])}
+        combinados = _unir(padrao, list(listas_db.get(cat_nome, [])) + list(adicoes.get(cat_nome, [])), manter_no_fim=manter_no_fim)
+        return [x for x in combinados if x.upper() not in rem_set]
+
     listas_finais = {
-        "CARENCIA": _unir(CARENCIAS_PADRAO, listas_db.get("CARENCIA", [])),
-        "CULTURA": _unir(CULTURAS_MG, listas_db.get("CULTURA", []), manter_no_fim=("OUTRA CULTURA / ATIVIDADE",)),
-        "BANCO": _unir(BANCOS_PADRAO, listas_db.get("BANCO", [])),
-        "TIPO_CLIENTE": _unir(TIPOS_CLIENTE_PADRAO, listas_db.get("TIPO_CLIENTE", [])),
-        "TIPO_CREDITO": _unir(TIPOS_CREDITO_PESSOAL_PADRAO, listas_db.get("TIPO_CREDITO", [])),
-        "TIPO_ENVIO": _unir(TIPOS_ENVIO_PADRAO, listas_db.get("TIPO_ENVIO", [])),
+        "CARENCIA": _aplicar_cat("CARENCIA", CARENCIAS_PADRAO),
+        "CULTURA": _aplicar_cat("CULTURA", CULTURAS_MG, manter_no_fim=("OUTRA CULTURA / ATIVIDADE",)),
+        "BANCO": _aplicar_cat("BANCO", BANCOS_PADRAO),
+        "TIPO_CLIENTE": _aplicar_cat("TIPO_CLIENTE", TIPOS_CLIENTE_PADRAO),
+        "TIPO_CREDITO": _aplicar_cat("TIPO_CREDITO", TIPOS_CREDITO_PESSOAL_PADRAO),
+        "TIPO_ENVIO": _aplicar_cat("TIPO_ENVIO", TIPOS_ENVIO_PADRAO),
         "TODOS_ITENS": _unir(
-            [it for v in CATALOGO_SERVICOS.values() for it in v["itens"]],
+            [it for v in catalogo_completo.values() for it in v.get("itens", [])],
             listas_db.get("ITEM", []),
         ),
     }
@@ -730,13 +933,13 @@ def inicializar_estado_proposta():
         "proposta_id_edicao": None,
         "proposta_criado_por": None,
         "desconto_liberado_por_admin": False,
-        "auto_save_ativo": True,
+        "auto_save_ativo": bool(SISTEMA_ATUAL.get("auto_save_padrao", True)),
         "_ultimo_hash_salvo": None,
         "_ultimo_autosave_txt": "",
         "_toast_autosave": "",
-        "local_emissao": EMPRESA["cidade_padrao"],
+        "local_emissao": EMPRESA_ATUAL["cidade_padrao"],
         "data_proposta": date.today(),
-        "parceiro": EMPRESA["nome_fantasia"],
+        "parceiro": EMPRESA_ATUAL["nome_fantasia"],
         "banco_destino": "",
         "banco_municipio": "",
         "banco_municipio_custom": "",
@@ -749,7 +952,7 @@ def inicializar_estado_proposta():
         "localidade": "",
         "bairro": "",
         "cidade": "",
-        "uf": EMPRESA["uf_padrao"],
+        "uf": EMPRESA_ATUAL["uf_padrao"],
         "aviso_cep": "",
         "contabilidade_nome": "",
         "contabilidade_cnpj": "",
@@ -986,7 +1189,7 @@ def cb_buscar_cep():
 def cb_limpar_formulario():
     chaves_manter = {
         "usuario_logado", "usuario_nome", "usuario_perfil",
-        "usuario_permissoes", "_usuarios_sincronizados", "auto_save_ativo", "admin_painel_liberado",
+        "usuario_permissoes", "_usuarios_sincronizados", "auto_save_ativo", "admin_painel_liberado", "admin_master_config_liberado",
     }
     for k in list(st.session_state.keys()):
         if k not in chaves_manter:
@@ -1057,7 +1260,7 @@ def cb_carregar_cliente(cpf_cnpj):
     st.session_state["localidade"] = cli["localidade"] or ""
     st.session_state["bairro"] = cli["bairro"] or ""
     st.session_state["cidade"] = cli["cidade"] or ""
-    st.session_state["uf"] = cli["uf"] or EMPRESA["uf_padrao"]
+    st.session_state["uf"] = cli["uf"] or EMPRESA_ATUAL["uf_padrao"]
     st.session_state["contabilidade_nome"] = cli["cont_nome"] or ""
     st.session_state["contabilidade_cnpj"] = fmt_doc(cli["cont_cnpj"] or "")
 
@@ -1101,8 +1304,8 @@ def cb_carregar_proposta(proposta_id):
     st.session_state["proposta_criado_por"] = row.get("criado_por") or ""
     st.session_state["desconto_liberado_por_admin"] = False
     st.session_state["data_proposta"] = row["data_proposta"]
-    st.session_state["local_emissao"] = row["local_emissao"] or EMPRESA["cidade_padrao"]
-    st.session_state["parceiro"] = row["parceiro"] or EMPRESA["nome_fantasia"]
+    st.session_state["local_emissao"] = row["local_emissao"] or EMPRESA_ATUAL["cidade_padrao"]
+    st.session_state["parceiro"] = row["parceiro"] or EMPRESA_ATUAL["nome_fantasia"]
     st.session_state["banco_destino"] = row["banco_destino"] or ""
     st.session_state["banco_municipio"] = row.get("banco_municipio") or ""
     st.session_state["banco_municipio_custom"] = ""
@@ -1176,13 +1379,13 @@ def cb_carregar_proposta(proposta_id):
 def montar_dicionario_proposta():
     """Calcula Honorários Cheios (2,00%), Desconto da Faixa, Total OS e Renda Bruta."""
     idx_faixa = int(st.session_state.get("faixa_honorario_idx", 2))
-    info_faixa = FAIXAS_HONORARIOS.get(idx_faixa, FAIXAS_HONORARIOS[2])
+    info_faixa = FAIXAS_HONORARIOS_ATUAL.get(idx_faixa, FAIXAS_HONORARIOS_ATUAL.get(2, FAIXAS_HONORARIOS[2]))
     pct_final = float(info_faixa["percentual"])
-    pct_desc_faixa = max(0.0, round(TAXA_HONORARIO_CHEIA - pct_final, 6))
+    pct_desc_faixa = max(0.0, round(TAXA_CHEIA_ATUAL - pct_final, 6))
 
     val_prop = parse_moeda_br(st.session_state.get("valor_proposto")) or 0.0
     tem_valor = val_prop > 0
-    valor_cheio_os = round(val_prop * TAXA_HONORARIO_CHEIA, 2) if tem_valor else 0.0
+    valor_cheio_os = round(val_prop * TAXA_CHEIA_ATUAL, 2) if tem_valor else 0.0
     desconto_faixa = round(val_prop * pct_desc_faixa, 2) if tem_valor else 0.0
     desconto_extra = parse_moeda_br(st.session_state.get("desconto_extra")) or 0.0
     desconto_total = round(desconto_faixa + desconto_extra, 2)
@@ -1599,7 +1802,7 @@ if st.session_state.get("_toast_autosave"):
     st.session_state["_toast_autosave"] = ""
 
 with st.sidebar:
-    st.markdown(f"### 🌱 {EMPRESA['nome_fantasia']}")
+    st.markdown(f"### 🌱 {EMPRESA_ATUAL['nome_fantasia']}")
     nome_exib_user = st.session_state.get("usuario_nome") or usuario_atual
     perfil_exib_user = st.session_state.get("usuario_perfil", "ATENDENTE")
     eh_master_atual = eh_admin_master(usuario_atual)
@@ -1654,9 +1857,14 @@ ABAS_DEFINICAO = [
     ("🗂️ 5. Histórico & Cadastros", "🗂️ 5. Histórico", "Histórico de propostas salvas, Excel e cadastro de contabilidades"),
 ]
 eh_admin_painel = tem_permissao("gerenciar_usuarios")
+eh_master_painel = eh_admin_master(usuario_atual)
 if eh_admin_painel:
     ABAS_DEFINICAO.append(
-        ("🔐 6. Administração (Usuários)", "🔐 6. Admin", "Gerenciar usuários ativos, senhas e tipos de autorizações")
+        ("🔐 6. Administração (Usuários)", "🔐 6. Usuários", "Gerenciar usuários ativos, senhas e tipos de autorizações")
+    )
+if eh_master_painel:
+    ABAS_DEFINICAO.append(
+        ("⚙️ 7. Configurações do Sistema", "⚙️ 7. Sistema", "EXCLUSIVO ADMIN MASTER: configurações globais, empresa, honorários, listas e auditoria")
     )
 
 titulos_abas = [a[0] for a in ABAS_DEFINICAO]
@@ -1678,6 +1886,12 @@ for idx_aba, (id_aba, rotulo_curto, dica_aba) in enumerate(ABAS_DEFINICAO):
         args=(id_aba,),
         use_container_width=True,
     )
+
+# Avisos globais gerenciados pelo Admin Master na Aba 7
+if SISTEMA_ATUAL.get("modo_manutencao") and eh_master_painel:
+    st.warning("🛠️ **MODO MANUTENÇÃO ATIVADO:** Somente o Admin Master está com acesso liberado no momento. Desative em **⚙️ 7. Sistema** quando concluir.")
+if str(SISTEMA_ATUAL.get("aviso_equipe") or "").strip():
+    st.info(f"📢 **Aviso da Administração:** {SISTEMA_ATUAL['aviso_equipe']}")
 
 
 # ----------------------------------------------------------------------------
@@ -1981,7 +2195,7 @@ if aba_ativa == "📋 1. Nova Proposta & Cliente":
         sincronizar_widgets_para_estado()
         d_chk_pdf = montar_dicionario_proposta()
         nome_arq_chk = re.sub(r"[^A-Za-z0-9_-]+", "_", d_chk_pdf["cliente_nome"] or "CLIENTE").strip("_")
-        pdf_chk_bytes = gerar_pdf_bytes(d_chk_pdf, ["CHECKLIST DE DOCUMENTOS"])
+        pdf_chk_bytes = gerar_pdf_bytes(d_chk_pdf, ["CHECKLIST DE DOCUMENTOS"], empresa_cfg=EMPRESA_ATUAL, taxa_cheia_cfg=TAXA_CHEIA_ATUAL)
         c_chk_btn, c_chk_info = st.columns([1.6, 2.4])
         c_chk_btn.download_button(
             label="🖨️ Baixar / Imprimir Checklist de Documentos (PDF)",
@@ -2242,13 +2456,13 @@ elif aba_ativa == "🧾 3. Ordem de Serviço & LGPD":
 
     os1, os2, os3 = st.columns([2.2, 1.1, 1.1])
     opcoes_faixa_chaves = sorted(
-        list(FAIXAS_HONORARIOS.keys()),
-        key=lambda k: chave_alfabetica_ptbr(FAIXAS_HONORARIOS[k]["rotulo"]),
+        list(FAIXAS_HONORARIOS_ATUAL.keys()),
+        key=lambda k: chave_alfabetica_ptbr(FAIXAS_HONORARIOS_ATUAL[k]["rotulo"]),
     )
     os1.selectbox(
         "Faixa de Honorários (Define a porcentagem de desconto)",
         options=opcoes_faixa_chaves,
-        format_func=lambda k: FAIXAS_HONORARIOS[k]["rotulo"],
+        format_func=lambda k: FAIXAS_HONORARIOS_ATUAL[k]["rotulo"],
         key=preparar_widget_lista("faixa_honorario_idx", opcoes_faixa_chaves),
         on_change=cb_sync_campo,
         args=("faixa_honorario_idx",),
@@ -2306,7 +2520,7 @@ elif aba_ativa == "🧾 3. Ordem de Serviço & LGPD":
         st.markdown("#### 💰 Resumo Financeiro da Ordem de Serviço")
         r1a, r1b = st.columns(2)
         r1a.markdown(f"**Valor Proposto da Operação:**\n\n### {fmt_moeda(d_calc['valor_proposto']) or '—'}")
-        r1b.markdown(f"**Subtotal (Honorários 2,00%):**\n\n### {fmt_moeda(d_calc['valor_cheio_os']) or '—'}")
+        r1b.markdown(f"**Subtotal (Honorários {fmt_pct_br(TAXA_CHEIA_ATUAL * 100)}):**\n\n### {fmt_moeda(d_calc['valor_cheio_os']) or '—'}")
 
         st.divider()
         r2a, r2b, r2c = st.columns(3)
@@ -2386,7 +2600,7 @@ elif aba_ativa == "🖨️ 4. Imprimir / PDFs (P&B)":
 
             st.caption(f"Total de folhas A4 neste PDF: **{len(docs_do_pacote)}** (" + ", ".join(docs_do_pacote) + ")")
             if docs_do_pacote:
-                pdf_pacote = gerar_pdf_bytes(d_pdf, docs_do_pacote)
+                pdf_pacote = gerar_pdf_bytes(d_pdf, docs_do_pacote, empresa_cfg=EMPRESA_ATUAL, taxa_cheia_cfg=TAXA_CHEIA_ATUAL)
                 st.download_button(
                     label=f"📥 Baixar Pacote PDF (P&B) — {banco_pacote}",
                     data=pdf_pacote,
@@ -2399,7 +2613,7 @@ elif aba_ativa == "🖨️ 4. Imprimir / PDFs (P&B)":
         with col_ind:
             st.markdown("### 📄 Documento Individual (1 Folha A4)")
             doc_avulso = st.selectbox(f"Escolha qualquer um dos {len(TODOS_OS_DOCUMENTOS)} documentos:", ordenar_alfabetico_ptbr(TODOS_OS_DOCUMENTOS))
-            pdf_avulso = gerar_pdf_bytes(d_pdf, [doc_avulso])
+            pdf_avulso = gerar_pdf_bytes(d_pdf, [doc_avulso], empresa_cfg=EMPRESA_ATUAL, taxa_cheia_cfg=TAXA_CHEIA_ATUAL)
             st.download_button(
                 label=f"📥 Baixar PDF Individual (P&B) — {doc_avulso}",
                 data=pdf_avulso,
@@ -2638,7 +2852,7 @@ elif aba_ativa == "🔐 6. Administração (Usuários)" and eh_admin_painel:
             if dt_u.tzinfo is None:
                 dt_u = dt_u.tz_localize("UTC")
             diff_min = (agora_utc - dt_u.to_pydatetime()).total_seconds() / 60.0
-            if diff_min <= 10:
+            if diff_min <= float(SISTEMA_ATUAL.get("minutos_online", 10)):
                 esta_online = True
                 online_u += 1
             dt_br = dt_u.astimezone(FUSO_BRASILIA)
@@ -2690,12 +2904,21 @@ elif aba_ativa == "🔐 6. Administração (Usuários)" and eh_admin_painel:
                 c_st, c_usr, c_prf, c_prm, c_ed = st.columns([1.25, 2.3, 1.35, 2.6, 0.95])
 
                 # 1. Ícone/Botão clicável de Status (Ativo / Desativado)
+                eh_conta_admin_protegida = (r["perfil"] == "ADMIN") and (not eh_master_painel)
                 if r["eh_master"]:
                     c_st.button(
                         "👑 Ativo",
                         key=f"btn_status_u_{idx_u}_{r['email']}",
                         disabled=True,
                         help="Conta Admin Master sempre ativa e protegida.",
+                        use_container_width=True,
+                    )
+                elif eh_conta_admin_protegida:
+                    c_st.button(
+                        "🛡️ Ativo" if r["ativo"] else "⛔ Inativo",
+                        key=f"btn_status_u_{idx_u}_{r['email']}",
+                        disabled=True,
+                        help="Somente o Admin Master pode alterar o status de outro Administrador.",
                         use_container_width=True,
                     )
                 else:
@@ -2754,7 +2977,11 @@ elif aba_ativa == "🔐 6. Administração (Usuários)" and eh_admin_painel:
     # ========================================================================
     with col_add_u:
         st.markdown("### ➕ Adicionar Novo Usuário")
-        perfis_ord_chaves = ordenar_alfabetico_ptbr(list(PERFIS_AUTORIZACAO.keys()))
+        perfis_disponiveis_add = [
+            k for k in PERFIS_AUTORIZACAO.keys()
+            if (eh_master_painel or k != "ADMIN")
+        ]
+        perfis_ord_chaves = ordenar_alfabetico_ptbr(perfis_disponiveis_add)
         perfil_novo = st.selectbox(
             "Perfil de Autorização do Novo Usuário",
             options=perfis_ord_chaves,
@@ -2777,6 +3004,9 @@ elif aba_ativa == "🔐 6. Administração (Usuários)" and eh_admin_painel:
                 if perfil_novo == "ADMIN":
                     st.checkbox(desc_p, value=True, disabled=True, key=f"adm_new_p_{perfil_novo}_{chave_p}")
                     perms_escolhidas_novo[chave_p] = True
+                elif chave_p == "gerenciar_usuarios" and not eh_master_painel:
+                    st.checkbox(desc_p + " (somente Admin Master)", value=False, disabled=True, key=f"adm_new_p_{perfil_novo}_{chave_p}")
+                    perms_escolhidas_novo[chave_p] = False
                 else:
                     perms_escolhidas_novo[chave_p] = st.checkbox(
                         desc_p,
@@ -2836,6 +3066,7 @@ elif aba_ativa == "🔐 6. Administração (Usuários)" and eh_admin_painel:
                                     "cp": usuario_atual,
                                 },
                             )
+                            registrar_auditoria("CRIAR_USUARIO", f"{novo_email_u} | Perfil: {perfil_novo}")
                             st.session_state["_msg_admin_acao"] = ("ok", f"✅ Usuário '{novo_nome_u.strip()}' ({novo_email_u}) criado com sucesso!")
                             st.rerun()
 
@@ -2855,10 +3086,19 @@ elif aba_ativa == "🔐 6. Administração (Usuários)" and eh_admin_painel:
 
             if u_edit:
                 eh_sel_master = u_edit["eh_master"]
-                if eh_sel_master:
+                eh_sel_admin_restrito = (eh_sel_master or u_edit["perfil"] == "ADMIN") and (not eh_master_painel)
+                if eh_sel_admin_restrito:
+                    st.warning("👑 **Acesso restrito ao Admin Master:** Somente o Administrador Master pode editar contas ADMIN ou ADMIN MASTER.")
+                elif eh_sel_master:
                     st.info("👑 **Conta ADMIN MASTER:** protegida contra desativação, exclusão ou remoção de permissões. Você pode alterar o nome ou redefinir a senha abaixo.")
 
-                op_perfis = ordenar_alfabetico_ptbr(list(PERFIS_AUTORIZACAO.keys()))
+                if eh_sel_admin_restrito:
+                    op_perfis = [u_edit["perfil"]]
+                else:
+                    op_perfis = ordenar_alfabetico_ptbr([
+                        k for k in PERFIS_AUTORIZACAO.keys()
+                        if (eh_master_painel or k != "ADMIN")
+                    ])
                 idx_p_u = op_perfis.index(u_edit["perfil"]) if u_edit["perfil"] in op_perfis else op_perfis.index("PERSONALIZADO")
                 perfil_edit = st.selectbox(
                     "Alterar Perfil Base (atualiza as sugestões abaixo):",
@@ -2866,7 +3106,7 @@ elif aba_ativa == "🔐 6. Administração (Usuários)" and eh_admin_painel:
                     index=idx_p_u,
                     format_func=lambda k: f"{k} — {PERFIS_AUTORIZACAO[k]['rotulo']}",
                     key=f"adm_edit_perf_{email_sel}",
-                    disabled=eh_sel_master,
+                    disabled=(eh_sel_master or eh_sel_admin_restrito),
                 )
                 usar_modelo_perfil = (not eh_sel_master) and (perfil_edit != u_edit["perfil"])
                 perms_base_edit = (
@@ -2880,7 +3120,7 @@ elif aba_ativa == "🔐 6. Administração (Usuários)" and eh_admin_painel:
                     edit_ativo = st.checkbox(
                         "Usuário ATIVO (desmarque para bloquear o login)",
                         value=True if eh_sel_master else u_edit["ativo"],
-                        disabled=eh_sel_master,
+                        disabled=(eh_sel_master or eh_sel_admin_restrito),
                         key=f"adm_ed_ativo_{email_sel}_{u_edit['ativo']}",
                     )
                     edit_nova_senha = st.text_input(
@@ -2916,7 +3156,9 @@ elif aba_ativa == "🔐 6. Administração (Usuários)" and eh_admin_painel:
 
                     if btn_salvar_u:
                         autorizado_edit = painel_liberado or validar_senha_admin(senha_admin_edit)
-                        if not autorizado_edit:
+                        if eh_sel_admin_restrito:
+                            st.error("⛔ Somente o Admin Master pode alterar contas ADMIN ou ADMIN MASTER.")
+                        elif not autorizado_edit:
                             st.error("❌ Senha do Administrador incorreta! Nenhuma alteração foi salva.")
                         elif email_sel == usuario_atual and (not edit_ativo or not perms_edit_marcadas.get("gerenciar_usuarios")):
                             st.error("❌ Você não pode desativar ou remover o acesso de Administrador do seu próprio usuário logado.")
@@ -2977,10 +3219,11 @@ elif aba_ativa == "🔐 6. Administração (Usuários)" and eh_admin_painel:
                                         },
                                     )
                             limpar_cache_form_admin_usuario(email_sel)
+                            registrar_auditoria("EDITAR_USUARIO", f"{email_sel} | Perfil: {perfil_gravar} | Ativo: {ativo_gravar}")
                             st.session_state["_msg_admin_acao"] = ("ok", f"✅ Dados e autorizações de '{email_sel}' atualizados com sucesso!")
                             st.rerun()
 
-                if (not eh_sel_master) and (email_sel != usuario_atual):
+                if (not eh_sel_master) and (not eh_sel_admin_restrito) and (email_sel != usuario_atual):
                     with st.expander(f"🗑️ Excluir permanentemente o usuário {email_sel}"):
                         with st.form(f"form_del_u_{email_sel}", clear_on_submit=True):
                             st.warning("Atenção: o histórico de propostas criadas por este usuário será mantido, mas o login dele será removido.")
@@ -2993,10 +3236,455 @@ elif aba_ativa == "🔐 6. Administração (Usuários)" and eh_admin_painel:
                                             {"e": email_sel.lower()},
                                         )
                                     limpar_cache_form_admin_usuario(email_sel)
+                                    registrar_auditoria("EXCLUIR_USUARIO", f"{email_sel}")
                                     st.session_state["_msg_admin_acao"] = ("ok", f"🗑️ Usuário '{email_sel}' excluído permanentemente.")
                                     st.rerun()
                                 else:
                                     st.error("❌ Senha do Administrador incorreta.")
+
+
+# ----------------------------------------------------------------------------
+# ABA 7: CONFIGURAÇÕES DO SISTEMA — EXCLUSIVA DO ADMIN MASTER
+#        Nenhum outro perfil (nem mesmo ADMIN comum) consegue visualizar ou
+#        alterar qualquer configuração desta página.
+# ----------------------------------------------------------------------------
+elif aba_ativa == "⚙️ 7. Configurações do Sistema":
+    if not eh_admin_master(usuario_atual):
+        st.error("⛔ Acesso negado: somente o **ADMIN MASTER** pode acessar ou alterar as Configurações do Sistema.")
+        st.stop()
+
+    st.subheader("⚙️ Configurações Globais do Sistema — Exclusivo ADMIN MASTER")
+    st.caption(
+        "Todas as alterações feitas aqui são salvas no PostgreSQL (Supabase) e aplicadas imediatamente "
+        "na tela e em todos os 24 documentos PDF para toda a equipe — sem precisar alterar código no GitHub."
+    )
+
+    # Desbloqueio exclusivo por SENHA DO ADMIN MASTER (rejeita senhas de ADMIN comum!)
+    master_liberado = bool(st.session_state.get("admin_master_config_liberado", False))
+    with st.container(border=True):
+        if master_liberado:
+            cm1, cm2 = st.columns([3.5, 1.0])
+            cm1.success(
+                "👑 **Configurações do Sistema Desbloqueadas (Admin Master):** você pode alterar dados da empresa, "
+                "honorários, parâmetros globais, listas, linhas de crédito e consultar a auditoria."
+            )
+            cm2.write("")
+            if cm2.button("🔒 Bloquear Config.", key="btn_bloquear_cfg_master", use_container_width=True):
+                st.session_state["admin_master_config_liberado"] = False
+                st.rerun()
+        else:
+            st.warning(
+                "🔐 **Área Restrita ao ADMIN MASTER:** Digite a **Senha do Administrador Master** abaixo para liberar "
+                "a edição das configurações do sistema. (Senhas de administradores comuns não funcionam aqui.)"
+            )
+            with st.form("form_desbloquear_master_cfg", clear_on_submit=True):
+                cu1, cu2 = st.columns([3, 1.3])
+                senha_m = cu1.text_input(
+                    "Senha do Admin Master",
+                    type="password",
+                    placeholder="Digite a Senha do Administrador Master",
+                    label_visibility="collapsed",
+                )
+                if cu2.form_submit_button("👑 Desbloquear Sistema", type="primary", use_container_width=True):
+                    if validar_senha_admin_master(senha_m):
+                        st.session_state["admin_master_config_liberado"] = True
+                        registrar_auditoria("DESBLOQUEIO_CONFIG_SISTEMA", "Painel de Configurações do Sistema desbloqueado pelo Admin Master")
+                        st.toast("👑 Configurações do Sistema desbloqueadas!")
+                        st.rerun()
+                    else:
+                        st.error("❌ Senha inválida! Informe a senha de uma conta ADMIN MASTER.")
+
+    if st.session_state.get("_msg_cfg_master"):
+        tipo_cm, txt_cm = st.session_state["_msg_cfg_master"]
+        if tipo_cm == "ok":
+            st.success(txt_cm)
+        elif tipo_cm == "warn":
+            st.warning(txt_cm)
+        else:
+            st.error(txt_cm)
+        st.session_state["_msg_cfg_master"] = None
+
+    sub_emp, sub_par, sub_lst, sub_seg, sub_aud = st.tabs([
+        "🏢 Dados da Empresa & PDFs",
+        "💰 Honorários & Parâmetros",
+        "📚 Listas & Linhas de Crédito",
+        "👑 Admins Master & Banco",
+        "📜 Log de Auditoria",
+    ])
+
+    # ========================================================================
+    # SUB-ABA 7.1: DADOS DA EMPRESA & PDFs
+    # ========================================================================
+    with sub_emp:
+        st.markdown("#### 🏢 Dados Institucionais da Regularize (Tela e 24 PDFs)")
+        with st.form("form_cfg_empresa_master"):
+            e1, e2 = st.columns(2)
+            cfg_nome_fant = e1.text_input("Nome Fantasia", value=EMPRESA_ATUAL["nome_fantasia"], disabled=not master_liberado)
+            cfg_razao = e2.text_input("Razão Social", value=EMPRESA_ATUAL["razao_social"], disabled=not master_liberado)
+
+            e3, e4 = st.columns(2)
+            cfg_cnpj = e3.text_input("CNPJ", value=EMPRESA_ATUAL["cnpj"], disabled=not master_liberado)
+            cfg_email = e4.text_input("E-mail Institucional", value=EMPRESA_ATUAL["email"], disabled=not master_liberado)
+
+            cfg_end = st.text_input("Endereço Completo (aparece no Termo LGPD e Checklist)", value=EMPRESA_ATUAL["endereco_completo"], disabled=not master_liberado)
+
+            e5, e6, e7 = st.columns([2, 1.5, 0.7])
+            cfg_tels = e5.text_input("Telefones / WhatsApp", value=EMPRESA_ATUAL["telefones"], disabled=not master_liberado)
+            cfg_cid = e6.text_input("Cidade Padrão", value=EMPRESA_ATUAL["cidade_padrao"], disabled=not master_liberado)
+            cfg_uf = e7.text_input("UF Padrão", value=EMPRESA_ATUAL["uf_padrao"], max_chars=2, disabled=not master_liberado)
+
+            st.markdown("**Códigos de Cooperativas / Agências nos Formulários Bancários:**")
+            b1, b2, b3 = st.columns(3)
+            cfg_sic_sing = b1.text_input("Sicoob — Singular", value=EMPRESA_ATUAL["sicoob_singular"], disabled=not master_liberado)
+            cfg_sic_coop = b2.text_input("Sicoob — Nome Cooperativa", value=EMPRESA_ATUAL["sicoob_cooperativa"], disabled=not master_liberado)
+            cfg_cresol = b3.text_input("Cresol — Nome Cooperativa", value=EMPRESA_ATUAL["cresol_cooperativa"], disabled=not master_liberado)
+
+            b4, b5 = st.columns(2)
+            cfg_cx_cod = b4.text_input("Caixa — Código Agência", value=EMPRESA_ATUAL["caixa_cod_agencia"], disabled=not master_liberado)
+            cfg_cx_nome = b5.text_input("Caixa — Nome Agência Padrão", value=EMPRESA_ATUAL["caixa_nome_agencia"], disabled=not master_liberado)
+
+            if st.form_submit_button("💾 Salvar Dados da Empresa", type="primary", disabled=not master_liberado, use_container_width=True):
+                novo_emp = {
+                    "nome_fantasia": cfg_nome_fant.strip(),
+                    "razao_social": cfg_razao.strip(),
+                    "cnpj": fmt_doc(cfg_cnpj.strip()) or cfg_cnpj.strip(),
+                    "endereco_completo": cfg_end.strip(),
+                    "telefones": cfg_tels.strip(),
+                    "email": cfg_email.strip(),
+                    "cidade_padrao": cfg_cid.strip(),
+                    "uf_padrao": cfg_uf.strip().upper()[:2],
+                    "sicoob_singular": cfg_sic_sing.strip(),
+                    "sicoob_cooperativa": cfg_sic_coop.strip(),
+                    "cresol_cooperativa": cfg_cresol.strip(),
+                    "caixa_cod_agencia": cfg_cx_cod.strip(),
+                    "caixa_nome_agencia": cfg_cx_nome.strip(),
+                }
+                salvar_configuracao_sistema("empresa", novo_emp, "EDITAR_EMPRESA", f"Razão Social: {novo_emp['razao_social']} | CNPJ: {novo_emp['cnpj']}")
+                st.session_state["_msg_cfg_master"] = ("ok", "✅ Dados da Empresa atualizados com sucesso! Todos os PDFs já refletem os novos dados.")
+                st.rerun()
+
+    # ========================================================================
+    # SUB-ABA 7.2: HONORÁRIOS & PARÂMETROS GERAIS DO SISTEMA
+    # ========================================================================
+    with sub_par:
+        st.markdown("#### 💰 Taxas da Ordem de Serviço & Comportamento do Sistema")
+        with st.form("form_cfg_parametros_master"):
+            p1, p2, p3 = st.columns(3)
+            taxa_cheia_pct = p1.number_input(
+                "Taxa Cheia de Honorários (%)",
+                min_value=0.10,
+                max_value=20.00,
+                step=0.10,
+                value=round(float(TAXA_CHEIA_ATUAL) * 100.0, 2),
+                format="%.2f",
+                disabled=not master_liberado,
+            )
+            min_online = p2.number_input(
+                "Tempo p/ indicar 'Online agora' (min)",
+                min_value=1,
+                max_value=120,
+                step=1,
+                value=int(SISTEMA_ATUAL.get("minutos_online", 10)),
+                disabled=not master_liberado,
+            )
+            auto_save_def = p3.checkbox(
+                "Salvamento automático ligado por padrão",
+                value=bool(SISTEMA_ATUAL.get("auto_save_padrao", True)),
+                disabled=not master_liberado,
+            )
+
+            st.divider()
+            st.markdown("**Faixas de Honorários da Ordem de Serviço (Taxas Finais em %):**")
+            faixas_editadas = {}
+            cols_f = st.columns(3)
+            chaves_f_ord = sorted(FAIXAS_HONORARIOS_ATUAL.keys())
+            for idx_f, kf in enumerate(chaves_f_ord):
+                info_f = FAIXAS_HONORARIOS_ATUAL[kf]
+                with cols_f[idx_f % 3]:
+                    rot_atual = info_f.get("rotulo", f"Faixa {kf}")
+                    pct_f = st.number_input(
+                        f"Faixa #{kf} — Taxa final (%)",
+                        min_value=0.0,
+                        max_value=20.0,
+                        step=0.05,
+                        value=round(float(info_f.get("percentual", 0.0)) * 100.0, 2),
+                        format="%.2f",
+                        key=f"cfg_faixa_pct_{kf}",
+                        disabled=not master_liberado,
+                    )
+                    faixas_editadas[kf] = pct_f
+
+            st.divider()
+            st.markdown("**📢 Aviso Geral & 🛠️ Modo Manutenção:**")
+            aviso_eq = st.text_input(
+                "Banner de aviso no topo para toda a equipe (deixe em branco para ocultar)",
+                value=str(SISTEMA_ATUAL.get("aviso_equipe") or ""),
+                disabled=not master_liberado,
+            )
+            modo_manut = st.checkbox(
+                "🛠️ Ativar MODO MANUTENÇÃO (bloqueia acesso de todos os usuários, exceto ADMIN MASTER)",
+                value=bool(SISTEMA_ATUAL.get("modo_manutencao", False)),
+                disabled=not master_liberado,
+            )
+            msg_manut = st.text_area(
+                "Mensagem exibida à equipe quando o Modo Manutenção estiver ligado",
+                value=str(SISTEMA_ATUAL.get("mensagem_manutencao") or CONFIG_SISTEMA_PADRAO["mensagem_manutencao"]),
+                height=70,
+                disabled=not master_liberado,
+            )
+
+            if st.form_submit_button("💾 Salvar Honorários e Parâmetros do Sistema", type="primary", disabled=not master_liberado, use_container_width=True):
+                nova_taxa_cheia = round(float(taxa_cheia_pct) / 100.0, 6)
+                novo_sis = {
+                    "taxa_honorario_cheia": nova_taxa_cheia,
+                    "auto_save_padrao": bool(auto_save_def),
+                    "modo_manutencao": bool(modo_manut),
+                    "mensagem_manutencao": msg_manut.strip() or CONFIG_SISTEMA_PADRAO["mensagem_manutencao"],
+                    "aviso_equipe": aviso_eq.strip(),
+                    "minutos_online": int(min_online),
+                }
+                novas_faixas_json = {}
+                for kf, pct_val in faixas_editadas.items():
+                    pct_dec = round(float(pct_val) / 100.0, 6)
+                    desc_dec = max(0.0, round(nova_taxa_cheia - pct_dec, 6))
+                    pct_br = f"{pct_val:.2f}%".replace(".", ",")
+                    desc_br = f"{desc_dec * 100:.2f}%".replace(".", ",")
+                    if pct_dec == 0:
+                        rotulo_novo = f"Isento — Desconto de {desc_br} (Taxa final 0,00%)"
+                    elif desc_dec <= 1e-6:
+                        rotulo_novo = f"Sem desconto — {pct_br} (Valor Cheio)"
+                    else:
+                        rotulo_novo = f"Desconto de {desc_br} — Taxa final {pct_br}"
+                    novas_faixas_json[str(kf)] = {
+                        "rotulo": rotulo_novo,
+                        "percentual": pct_dec,
+                        "desconto_pct": desc_dec,
+                    }
+
+                salvar_configuracao_sistema(
+                    "sistema",
+                    novo_sis,
+                    "EDITAR_PARAMETROS_SISTEMA",
+                    f"Taxa cheia: {taxa_cheia_pct:.2f}% | Manutenção: {modo_manut} | Auto-save padrão: {auto_save_def}",
+                )
+                salvar_configuracao_sistema(
+                    "faixas_honorarios",
+                    novas_faixas_json,
+                    "EDITAR_FAIXAS_HONORARIOS",
+                    f"{len(novas_faixas_json)} faixas atualizadas",
+                )
+                st.session_state["_msg_cfg_master"] = ("ok", "✅ Parâmetros do sistema e faixas de honorários salvos com sucesso!")
+                st.rerun()
+
+    # ========================================================================
+    # SUB-ABA 7.3: LISTAS AUXILIARES & CATÁLOGO DE LINHAS DE CRÉDITO
+    # ========================================================================
+    with sub_lst:
+        st.markdown("#### 📚 Gerenciar Listas Selecionáveis (Bancos, Culturas, Carências, etc.)")
+        cat_map = {
+            "BANCO": "Bancos / Cooperativas de Destino",
+            "CULTURA": "Culturas / Atividades de Minas Gerais",
+            "CARENCIA": "Opções de Carência",
+            "TIPO_CLIENTE": "Tipos de Cliente / Enquadramento",
+            "TIPO_ENVIO": "Tipos de Envio dos Documentos",
+        }
+        cat_sel = st.selectbox(
+            "Escolha a lista para editar:",
+            options=list(cat_map.keys()),
+            format_func=lambda k: cat_map[k],
+            key="cfg_master_cat_sel",
+        )
+        itens_atuais_cat = listas_cat.get(cat_sel, [])
+        st.caption(f"Itens ativos em **{cat_map[cat_sel]}** ({len(itens_atuais_cat)}): " + ", ".join(itens_atuais_cat))
+
+        cl1, cl2 = st.columns(2)
+        with cl1:
+            with st.form(f"form_add_lista_{cat_sel}", clear_on_submit=True):
+                novo_item_lst = st.text_input("Novo item para adicionar à lista", disabled=not master_liberado)
+                if st.form_submit_button("➕ Adicionar Item", disabled=not master_liberado, use_container_width=True):
+                    txt_novo = normalizar_espacos(novo_item_lst)
+                    if txt_novo:
+                        lc = dict(cfg_sys.get("listas_custom") or {"adicoes": {}, "remocoes": {}})
+                        ad = dict(lc.get("adicoes") or {})
+                        rm = dict(lc.get("remocoes") or {})
+                        lista_ad = list(ad.get(cat_sel) or [])
+                        if txt_novo.upper() not in {x.upper() for x in lista_ad}:
+                            lista_ad.append(txt_novo)
+                        ad[cat_sel] = lista_ad
+                        rm[cat_sel] = [x for x in (rm.get(cat_sel) or []) if x.upper() != txt_novo.upper()]
+                        salvar_configuracao_sistema("listas_custom", {"adicoes": ad, "remocoes": rm}, "ADICIONAR_ITEM_LISTA", f"{cat_sel}: +{txt_novo}")
+                        st.session_state["_msg_cfg_master"] = ("ok", f"✅ '{txt_novo}' adicionado em {cat_map[cat_sel]}!")
+                        st.rerun()
+                    else:
+                        st.warning("Digite o nome do item antes de adicionar.")
+
+        with cl2:
+            with st.form(f"form_rem_lista_{cat_sel}"):
+                item_rem = st.selectbox("Selecionar item para ocultar da lista", [""] + itens_atuais_cat, disabled=not master_liberado)
+                if st.form_submit_button("🗑️ Remover / Ocultar Item", disabled=not master_liberado, use_container_width=True):
+                    if item_rem:
+                        lc = dict(cfg_sys.get("listas_custom") or {"adicoes": {}, "remocoes": {}})
+                        ad = dict(lc.get("adicoes") or {})
+                        rm = dict(lc.get("remocoes") or {})
+                        ad[cat_sel] = [x for x in (ad.get(cat_sel) or []) if x.upper() != item_rem.upper()]
+                        lista_rm = list(rm.get(cat_sel) or [])
+                        if item_rem.upper() not in {x.upper() for x in lista_rm}:
+                            lista_rm.append(item_rem)
+                        rm[cat_sel] = lista_rm
+                        salvar_configuracao_sistema("listas_custom", {"adicoes": ad, "remocoes": rm}, "REMOVER_ITEM_LISTA", f"{cat_sel}: -{item_rem}")
+                        st.session_state["_msg_cfg_master"] = ("ok", f"✅ '{item_rem}' removido de {cat_map[cat_sel]}.")
+                        st.rerun()
+                    else:
+                        st.warning("Selecione um item para remover.")
+
+        st.divider()
+        st.markdown("#### 🌾 Catálogo de Linhas de Crédito, Descrições da OS e Itens Financiáveis")
+        servs_ord_cfg = ordenar_alfabetico_ptbr(list(catalogo_servicos.keys()))
+        serv_sel_cfg = st.selectbox(
+            "Selecione um serviço existente para editar (ou escolha '➕ CADASTRAR NOVO SERVIÇO'):",
+            options=["➕ CADASTRAR NOVO SERVIÇO"] + servs_ord_cfg,
+            key="cfg_master_serv_sel",
+        )
+        eh_novo_serv = (serv_sel_cfg == "➕ CADASTRAR NOVO SERVIÇO")
+        info_s_atual = {} if eh_novo_serv else catalogo_servicos.get(serv_sel_cfg, {})
+
+        with st.form("form_cfg_servico_master"):
+            cs1, cs2 = st.columns([2, 1.2])
+            nome_serv_in = cs1.text_input(
+                "Nome do Serviço (Linha + Serviço) *",
+                value="" if eh_novo_serv else serv_sel_cfg,
+                disabled=(not master_liberado) or (not eh_novo_serv),
+                placeholder="Ex.: PRONAF - FLORESTA",
+            )
+            linha_serv_in = cs2.text_input(
+                "Grupo / Linha de Crédito *",
+                value="" if eh_novo_serv else str(info_s_atual.get("linha") or ""),
+                disabled=not master_liberado,
+                placeholder="Ex.: PRONAF",
+            )
+            desc_serv_in = st.text_area(
+                "Descrição Técnica (preenche a Ordem de Serviço automaticamente)",
+                value="" if eh_novo_serv else str(info_s_atual.get("descricao") or ""),
+                height=90,
+                disabled=not master_liberado,
+            )
+            itens_serv_in = st.text_area(
+                "Itens Financiáveis desta Linha (digite 1 item por linha)",
+                value="" if eh_novo_serv else "\n".join(info_s_atual.get("itens") or []),
+                height=130,
+                disabled=not master_liberado,
+            )
+            if st.form_submit_button("💾 Salvar Linha / Serviço no Sistema", type="primary", disabled=not master_liberado, use_container_width=True):
+                nome_s_limpo = normalizar_espacos(nome_serv_in).upper()
+                linha_s_limpa = normalizar_espacos(linha_serv_in).upper()
+                itens_limpos = ordenar_alfabetico_ptbr([normalizar_espacos(x).upper() for x in itens_serv_in.splitlines() if x.strip()])
+                if not nome_s_limpo or not linha_s_limpa:
+                    st.error("❌ Preencha o Nome do Serviço e o Grupo / Linha de Crédito.")
+                else:
+                    sc = dict(cfg_sys.get("servicos_custom") or {})
+                    sc[nome_s_limpo] = {
+                        "linha": linha_s_limpa,
+                        "descricao": desc_serv_in.strip(),
+                        "itens": itens_limpos,
+                    }
+                    salvar_configuracao_sistema("servicos_custom", sc, "EDITAR_SERVICO_CREDITO", f"{nome_s_limpo} ({len(itens_limpos)} itens)")
+                    st.session_state["_msg_cfg_master"] = ("ok", f"✅ Serviço '{nome_s_limpo}' salvo com sucesso!")
+                    st.rerun()
+
+    # ========================================================================
+    # SUB-ABA 7.4: CONTROLE DE ADMINS MASTER, SAÚDE DO BANCO E RESTAURAÇÃO
+    # ========================================================================
+    with sub_seg:
+        st.markdown("#### 👑 Hierarquia de Segurança — Admin Master vs Admin Operacional")
+        admins_m_lista = sorted(obter_admins_master())
+        st.success("**Conta ADMIN MASTER ativa (única com acesso a esta Aba 7):**\n\n" + "\n".join(f"- 👑 `{e}`" for e in admins_m_lista))
+        st.caption(
+            "Para acrescentar ou remover um e-mail de Admin Master, edite `ADMIN_MASTER_EMAILS` no arquivo `config.py` "
+            "(ou adicione `ADMIN_MASTER_EMAILS = [\"email@dominio.com\"]` nos Secrets do Streamlit). "
+            "Para definir uma senha mestra separada, adicione `SENHA_ADMIN_MASTER = \"SuaSenha\"` nos Secrets."
+        )
+
+        st.divider()
+        st.markdown("#### 🗄️ Resumo do Banco de Dados PostgreSQL (Supabase)")
+        try:
+            with engine.connect() as conn:
+                tot_cli = conn.execute(text("SELECT COUNT(*) FROM clientes")).scalar() or 0
+                tot_prop_r = conn.execute(text("SELECT COUNT(*) FROM propriedades")).scalar() or 0
+                tot_propostas = conn.execute(text("SELECT COUNT(*) FROM propostas")).scalar() or 0
+                tot_contab = conn.execute(text("SELECT COUNT(*) FROM contabilidades")).scalar() or 0
+                tot_usrs = conn.execute(text("SELECT COUNT(*) FROM usuarios_sistema")).scalar() or 0
+                tot_aud = conn.execute(text("SELECT COUNT(*) FROM auditoria_sistema")).scalar() or 0
+            b1, b2, b3, b4, b5, b6 = st.columns(6)
+            b1.metric("Clientes", tot_cli)
+            b2.metric("Propriedades", tot_prop_r)
+            b3.metric("Propostas", tot_propostas)
+            b4.metric("Contabilidades", tot_contab)
+            b5.metric("Usuários", tot_usrs)
+            b6.metric("Logs Auditoria", tot_aud)
+        except Exception as exc_db:
+            st.warning(f"Não foi possível consultar as estatísticas do banco: {exc_db}")
+
+        st.divider()
+        with st.expander("♻️ Restaurar Configurações Padrão de Fábrica (não apaga clientes nem propostas)"):
+            st.warning("Esta ação limpa apenas as personalizações salvas na tabela `configuracoes_sistema`, voltando empresa, honorários e listas para o padrão do `config.py`. Seus clientes, propostas e usuários NÃO são afetados.")
+            with st.form("form_reset_cfg_master", clear_on_submit=True):
+                senha_reset = st.text_input("🔑 Confirme com a Senha do Admin Master *", type="password")
+                if st.form_submit_button("♻️ Restaurar Padrão de Fábrica"):
+                    if validar_senha_admin_master(senha_reset):
+                        with engine.begin() as conn:
+                            conn.execute(text("DELETE FROM configuracoes_sistema"))
+                        carregar_configuracoes_sistema.clear()
+                        carregar_listas_auxiliares.clear()
+                        registrar_auditoria("RESTAURAR_PADRAO_SISTEMA", "Todas as configurações voltaram ao padrão do config.py")
+                        st.session_state["_msg_cfg_master"] = ("ok", "♻️ Configurações do sistema restauradas para o padrão original!")
+                        st.rerun()
+                    else:
+                        st.error("❌ Senha do Admin Master incorreta.")
+
+    # ========================================================================
+    # SUB-ABA 7.5: LOG DE AUDITORIA DO SISTEMA (EXCLUSIVO ADMIN MASTER)
+    # ========================================================================
+    with sub_aud:
+        st.markdown("#### 📜 Log de Auditoria (Alterações de Configurações e Usuários)")
+        try:
+            with engine.connect() as conn:
+                df_aud = pd.read_sql(
+                    text("""
+                        SELECT id, data_hora, usuario_email, acao, detalhes
+                        FROM auditoria_sistema
+                        ORDER BY id DESC
+                        LIMIT 300
+                    """),
+                    conn,
+                )
+            if not df_aud.empty:
+                df_aud_show = df_aud.copy()
+                dt_ser = pd.to_datetime(df_aud_show["data_hora"])
+                if dt_ser.dt.tz is None:
+                    dt_ser = dt_ser.dt.tz_localize("UTC")
+                df_aud_show["data_hora"] = dt_ser.dt.tz_convert(FUSO_BRASILIA).dt.strftime("%d/%m/%Y %H:%M:%S")
+                df_aud_show = df_aud_show.rename(columns={
+                    "id": "ID",
+                    "data_hora": "Data / Hora (Brasília)",
+                    "usuario_email": "Usuário",
+                    "acao": "Ação",
+                    "detalhes": "Detalhes",
+                })
+                st.dataframe(df_aud_show, use_container_width=True, hide_index=True)
+
+                buf_aud = io.BytesIO()
+                with pd.ExcelWriter(buf_aud, engine="openpyxl") as writer:
+                    df_aud_show.to_excel(writer, index=False, sheet_name="Auditoria_Sistema")
+                st.download_button(
+                    "📥 Exportar Auditoria em Excel (.xlsx)",
+                    data=buf_aud.getvalue(),
+                    file_name="auditoria_sistema_regularize.xlsx",
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                )
+            else:
+                st.info("Ainda não há registros de auditoria salvos. As próximas alterações em configurações e usuários aparecerão aqui automaticamente.")
+        except Exception as exc_aud:
+            st.warning(f"Erro ao carregar auditoria: {exc_aud}")
 
 
 # ============================================================================

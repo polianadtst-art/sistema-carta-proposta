@@ -1,5 +1,5 @@
 # ============================================================================
-# ARQUIVO: config.py (Versão 12.0 — Regularize Assessoria Rural)
+# ARQUIVO: config.py (Versão 18.0 — Regularize Assessoria Rural)
 # O QUE ESTE ARQUIVO FAZ:
 #   Centraliza TODAS as configurações da Regularize Assessoria Rural com
 #   todas as listas selecionáveis organizadas em ORDEM ALFABÉTICA (A–Z, PT-BR):
@@ -674,45 +674,107 @@ MUNICIPIOS_BANCOS_150KM_DIVINO = [
 ]
 
 # ============================================================================
-# 10. ADMINISTRADORES MASTER E TIPOS DE AUTORIZAÇÕES POR USUÁRIO (A–Z)
+# 10. ADMINISTRADORES MASTER, PARÂMETROS PADRÃO E AUTORIZAÇÕES (A–Z)
+#     HIERARQUIA DE SEGURANÇA:
+#       1) ADMIN MASTER (ADMIN_MASTER_EMAILS):
+#          - ÚNICO perfil que visualiza e pode alterar a Aba 7 (Configurações do Sistema)
+#          - ÚNICO perfil que pode criar/editar/remover usuários com perfil ADMIN
+#          - Protegido permanentemente contra desativação, rebaixamento ou exclusão
+#       2) ADMIN (Administrador Operacional):
+#          - Gerencia usuários da equipe (Atendente, Supervisor, Consulta, Personalizado)
+#          - NÃO acessa Configurações do Sistema nem altera contas ADMIN / ADMIN MASTER
 # ============================================================================
 ADMIN_MASTER_EMAILS = [
-    'regularizeassessoriarural@gmail.com',
     'regularizesulmg@gmail.com',
 ]
 
 ADMIN_EMAILS_PADRAO = list(ADMIN_MASTER_EMAILS)
 
+# Parâmetros padrão do sistema (podem ser editados ao vivo pelo ADMIN MASTER na Aba 7)
+CONFIG_SISTEMA_PADRAO = {
+    'taxa_honorario_cheia': 0.0200,
+    'auto_save_padrao': True,
+    'modo_manutencao': False,
+    'mensagem_manutencao': 'Sistema em manutenção programada pela administração. Tente novamente em alguns minutos.',
+    'aviso_equipe': '',
+    'minutos_online': 10,
+}
+
 PERMISSOES_DESCRICAO = {
     'criar_editar_proposta': 'Criar e editar propostas / clientes / análise produtiva',
-    'aplicar_desconto_os': 'Conceder desconto na Ordem de Serviço (faixa abaixo de 2,00% ou desconto manual)',
-    'gerar_pdf': 'Gerar e baixar PDFs (pacotes bancários e documentos avulsos)',
+    'aplicar_desconto_os': 'Conceder desconto na Ordem de Serviço (faixa abaixo da taxa cheia ou desconto manual)',
+    'gerar_pdf': 'Gerar e baixar PDFs (pacotes bancários, documentos avulsos e checklist)',
     'ver_historico_todos': 'Ver propostas de TODA a equipe no Histórico (desmarcado = vê apenas as próprias)',
     'editar_proposta_outros': 'Abrir e editar propostas criadas por outros atendentes',
     'exportar_excel': 'Exportar histórico de propostas para Excel (.xlsx)',
     'cadastrar_contabilidade': 'Cadastrar novas contabilidades parceiras',
-    'gerenciar_usuarios': 'Acesso ao Painel do Admin (adicionar usuários e liberar autorizações)',
+    'gerenciar_usuarios': 'Gerenciar usuários operacionais na Aba 6 (NÃO libera Configurações do Sistema)',
 }
 
 PERFIS_AUTORIZACAO = {
     'ADMIN': {
-        'rotulo': 'Administrador (Acesso Total)',
-        'permissoes': {'criar_editar_proposta': True, 'aplicar_desconto_os': True, 'gerar_pdf': True, 'ver_historico_todos': True, 'editar_proposta_outros': True, 'exportar_excel': True, 'cadastrar_contabilidade': True, 'gerenciar_usuarios': True},
+        'rotulo': 'Administrador Operacional (Gerencia equipe; NÃO altera Configurações do Sistema)',
+        'permissoes': {
+            'criar_editar_proposta': True,
+            'aplicar_desconto_os': True,
+            'gerar_pdf': True,
+            'ver_historico_todos': True,
+            'editar_proposta_outros': True,
+            'exportar_excel': True,
+            'cadastrar_contabilidade': True,
+            'gerenciar_usuarios': True,
+        },
     },
     'ATENDENTE': {
         'rotulo': 'Atendente Padrão (Cria propostas e PDFs; desconto só com liberação do Admin)',
-        'permissoes': {'criar_editar_proposta': True, 'aplicar_desconto_os': False, 'gerar_pdf': True, 'ver_historico_todos': False, 'editar_proposta_outros': False, 'exportar_excel': False, 'cadastrar_contabilidade': True, 'gerenciar_usuarios': False},
+        'permissoes': {
+            'criar_editar_proposta': True,
+            'aplicar_desconto_os': False,
+            'gerar_pdf': True,
+            'ver_historico_todos': False,
+            'editar_proposta_outros': False,
+            'exportar_excel': False,
+            'cadastrar_contabilidade': True,
+            'gerenciar_usuarios': False,
+        },
     },
     'CONSULTA': {
         'rotulo': 'Somente Consulta / Impressão (Não altera nem salva propostas)',
-        'permissoes': {'criar_editar_proposta': False, 'aplicar_desconto_os': False, 'gerar_pdf': True, 'ver_historico_todos': True, 'editar_proposta_outros': False, 'exportar_excel': False, 'cadastrar_contabilidade': False, 'gerenciar_usuarios': False},
+        'permissoes': {
+            'criar_editar_proposta': False,
+            'aplicar_desconto_os': False,
+            'gerar_pdf': True,
+            'ver_historico_todos': True,
+            'editar_proposta_outros': False,
+            'exportar_excel': False,
+            'cadastrar_contabilidade': False,
+            'gerenciar_usuarios': False,
+        },
     },
     'PERSONALIZADO': {
-        'rotulo': 'Personalizado (Admin escolhe cada autorização manualmente)',
-        'permissoes': {'criar_editar_proposta': True, 'aplicar_desconto_os': False, 'gerar_pdf': True, 'ver_historico_todos': False, 'editar_proposta_outros': False, 'exportar_excel': False, 'cadastrar_contabilidade': False, 'gerenciar_usuarios': False},
+        'rotulo': 'Personalizado (Admin escolhe cada autorização operacional manualmente)',
+        'permissoes': {
+            'criar_editar_proposta': True,
+            'aplicar_desconto_os': False,
+            'gerar_pdf': True,
+            'ver_historico_todos': False,
+            'editar_proposta_outros': False,
+            'exportar_excel': False,
+            'cadastrar_contabilidade': False,
+            'gerenciar_usuarios': False,
+        },
     },
     'SUPERVISOR': {
-        'rotulo': 'Supervisor / Gerente (Tudo exceto gerenciar usuários)',
-        'permissoes': {'criar_editar_proposta': True, 'aplicar_desconto_os': True, 'gerar_pdf': True, 'ver_historico_todos': True, 'editar_proposta_outros': True, 'exportar_excel': True, 'cadastrar_contabilidade': True, 'gerenciar_usuarios': False},
+        'rotulo': 'Supervisor / Gerente (Tudo operacional, exceto gerenciar usuários e sistema)',
+        'permissoes': {
+            'criar_editar_proposta': True,
+            'aplicar_desconto_os': True,
+            'gerar_pdf': True,
+            'ver_historico_todos': True,
+            'editar_proposta_outros': True,
+            'exportar_excel': True,
+            'cadastrar_contabilidade': True,
+            'gerenciar_usuarios': False,
+        },
     },
 }
