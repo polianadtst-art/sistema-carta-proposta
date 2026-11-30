@@ -1,5 +1,5 @@
 # ============================================================================
-# ARQUIVO: app.py (Versão 11.0 — Regularize Assessoria Rural)
+# ARQUIVO: app.py (Versão 20.0 — Regularize Assessoria Rural)
 # O QUE ESTE ARQUIVO FAZ:
 #   Sistema web multiusuário em Português do Brasil (PT-BR) conectado ao
 #   PostgreSQL (Supabase), com:
@@ -21,6 +21,7 @@
 #   - Para alterar senha do banco ou senha mestra: edite Settings -> Secrets no Streamlit
 # ============================================================================
 
+import base64
 import hashlib
 import hmac
 import io
@@ -59,7 +60,7 @@ from config import (
     TIPOS_ENVIO_PADRAO,
     TODOS_OS_DOCUMENTOS,
 )
-from pdf_generator import fmt_cep, fmt_doc, fmt_input_moeda_br, fmt_moeda, fmt_pct_br, gerar_pdf_bytes, parse_moeda_br
+from pdf_generator import fmt_cep, fmt_doc, fmt_input_moeda_br, fmt_moeda, fmt_pct_br, fmt_telefone, gerar_pdf_bytes, parse_moeda_br
 
 # Fuso horário de Brasília (UTC-3) para exibir horário real do salvamento automático
 FUSO_BRASILIA = timezone(timedelta(hours=-3))
@@ -234,6 +235,20 @@ def conectar_banco():
                     atualizado_em TIMESTAMP DEFAULT NOW()
                 )
             """))
+            conn.execute(text("ALTER TABLE usuarios_sistema ADD COLUMN IF NOT EXISTS senha_cofre TEXT DEFAULT ''"))
+            conn.execute(text("ALTER TABLE usuarios_sistema ADD COLUMN IF NOT EXISTS senha_alterada_em TIMESTAMP"))
+            conn.execute(text("ALTER TABLE usuarios_sistema ADD COLUMN IF NOT EXISTS senha_alterada_por VARCHAR(180) DEFAULT ''"))
+            conn.execute(text("""
+                CREATE TABLE IF NOT EXISTS historico_senhas_cofre (
+                    id SERIAL PRIMARY KEY,
+                    usuario_email VARCHAR(180) NOT NULL,
+                    usuario_nome VARCHAR(180) DEFAULT '',
+                    senha_cofre TEXT NOT NULL,
+                    alterado_por VARCHAR(180) NOT NULL,
+                    origem VARCHAR(80) DEFAULT 'Alteração de senha',
+                    alterado_em TIMESTAMP DEFAULT NOW()
+                )
+            """))
             conn.execute(text("""
                 CREATE TABLE IF NOT EXISTS auditoria_sistema (
                     id SERIAL PRIMARY KEY,
@@ -272,6 +287,118 @@ def verificar_senha_hash(senha_plana, hash_salvo):
     _, salt, hex_esperado = partes
     dk = hashlib.pbkdf2_hmac("sha256", str(senha_plana).encode("utf-8"), salt.encode("utf-8"), 120000)
     return hmac.compare_digest(dk.hex(), hex_esperado)
+
+
+def _obter_chave_cofre():
+    """Deriva chave de 256 bits para o Cofre de Senhas a partir dos Secrets (nunca fica no banco)."""
+    segredo = (
+        st.secrets.get("CHAVE_COFRE_SENHAS")
+        or st.secrets.get("DATABASE_URL")
+        or "regularize_cofre_padrao"
+    )
+    return hashlib.sha256(f"REGULARIZE_COFRE_V20::{segredo}".encode("utf-8")).digest()
+
+
+def _keystream_sha256(enc_key, tamanho):
+    """Gera fluxo pseudoaleatório via SHA-256 em modo contador."""
+    out = bytearray()
+    contador = 0
+    while len(out) < tamanho:
+        bloco = hashlib.sha256(enc_key + contador.to_bytes(4, "big")).digest()
+        out.extend(bloco)
+        contador += 1
+    return bytes(out[:tamanho])
+
+
+def criptografar_senha_cofre(senha_plana, chave_mestra=None):
+    """
+    Criptografa a senha com Encrypt-then-MAC (nonce aleatório 128 bits + HMAC-SHA256)
+    para armazenamento seguro no PostgreSQL, legível apenas pelo ADMIN MASTER.
+    """
+    if not senha_plana:
+        return ""
+    mk = chave_mestra if chave_mestra is not None else _obter_chave_cofre()
+    nonce = secrets.token_bytes(16)
+    enc_key = hmac.new(mk, b"enc:" + nonce, hashlib.sha256).digest()
+    mac_key = hmac.new(mk, b"mac:" + nonce, hashlib.sha256).digest()
+    dados = str(senha_plana).encode("utf-8")
+    ks = _keystream_sha256(enc_key, len(dados))
+    cifrado = bytes(a ^ b for a, b in zip(dados, ks))
+    tag = hmac.new(mac_key, nonce + cifrado, hashlib.sha256).digest()
+    token = base64.urlsafe_b64encode(nonce + tag + cifrado).decode("ascii")
+    return f"cofre_v1${token}"
+
+
+def descriptografar_senha_cofre(token_cofre, chave_mestra=None):
+    """Descriptografa uma senha do Cofre validando integridade HMAC-SHA256 antes de decodificar."""
+    if not token_cofre or not str(token_cofre).startswith("cofre_v1$"):
+        return None
+    try:
+        mk = chave_mestra if chave_mestra is not None else _obter_chave_cofre()
+        raw = base64.urlsafe_b64decode(str(token_cofre)[len("cofre_v1$"):].encode("ascii"))
+        if len(raw) < 48:
+            return None
+        nonce = raw[:16]
+        tag = raw[16:48]
+        cifrado = raw[48:]
+        enc_key = hmac.new(mk, b"enc:" + nonce, hashlib.sha256).digest()
+        mac_key = hmac.new(mk, b"mac:" + nonce, hashlib.sha256).digest()
+        tag_esperada = hmac.new(mac_key, nonce + cifrado, hashlib.sha256).digest()
+        if not hmac.compare_digest(tag, tag_esperada):
+            return None
+        ks = _keystream_sha256(enc_key, len(cifrado))
+        dados = bytes(a ^ b for a, b in zip(cifrado, ks))
+        return dados.decode("utf-8")
+    except Exception:
+        return None
+
+
+def descriptografar_senha_cofre_master(token_cofre):
+    """
+    TRAVA DE SEGURANÇA: somente o ADMIN MASTER logado (regularizesulmg@gmail.com)
+    consegue descriptografar senhas do cofre.
+    """
+    email_logado = str(st.session_state.get("usuario_logado") or "").strip().lower()
+    if not eh_admin_master(email_logado):
+        return None
+    return descriptografar_senha_cofre(token_cofre)
+
+
+def registrar_senha_no_cofre(conn, email_usuario, nome_usuario, senha_plana, alterado_por, origem="Alteração de senha"):
+    """
+    Salva a nova senha criptografada na ficha do usuário e no histórico do Cofre do Admin Master.
+    """
+    if not senha_plana:
+        return
+    token = criptografar_senha_cofre(senha_plana)
+    email_norm = str(email_usuario or "").strip().lower()
+    autor_norm = str(alterado_por or "sistema").strip().lower()
+    conn.execute(
+        text("""
+            UPDATE usuarios_sistema
+            SET senha_cofre = :sc,
+                senha_alterada_em = NOW(),
+                senha_alterada_por = :ap
+            WHERE LOWER(email) = :e
+        """),
+        {"sc": token, "ap": autor_norm, "e": email_norm},
+    )
+    conn.execute(
+        text("""
+            INSERT INTO historico_senhas_cofre (
+                usuario_email, usuario_nome, senha_cofre, alterado_por, origem, alterado_em
+            ) VALUES (
+                :e, :n, :sc, :ap, :orig, NOW()
+            )
+        """),
+        {
+            "e": email_norm,
+            "n": str(nome_usuario or "").strip(),
+            "sc": token,
+            "ap": autor_norm,
+            "orig": str(origem or "Alteração de senha")[:80],
+        },
+    )
 
 
 def obter_admins_master():
@@ -314,20 +441,59 @@ def sincronizar_usuarios_iniciais():
                 perfil = "ADMIN" if eh_adm else "ATENDENTE"
                 perms = dict(PERFIS_AUTORIZACAO[perfil]["permissoes"])
                 nome_padrao = email.split("@")[0].replace(".", " ").title()
-                conn.execute(
+                token_cofre_ini = criptografar_senha_cofre(str(senha_raw))
+                res_ins = conn.execute(
                     text("""
-                        INSERT INTO usuarios_sistema (email, nome, senha_hash, perfil, ativo, permissoes, criado_por)
-                        VALUES (:email, :nome, :shash, :perfil, TRUE, CAST(:perms AS jsonb), 'migracao_secrets')
+                        INSERT INTO usuarios_sistema (
+                            email, nome, senha_hash, senha_cofre, senha_alterada_em, senha_alterada_por,
+                            perfil, ativo, permissoes, criado_por
+                        )
+                        VALUES (
+                            :email, :nome, :shash, :scofre, NOW(), 'migracao_secrets',
+                            :perfil, TRUE, CAST(:perms AS jsonb), 'migracao_secrets'
+                        )
                         ON CONFLICT (email) DO NOTHING
+                        RETURNING email
                     """),
                     {
                         "email": email,
                         "nome": nome_padrao,
                         "shash": gerar_hash_senha(str(senha_raw)),
+                        "scofre": token_cofre_ini,
                         "perfil": perfil,
                         "perms": json.dumps(perms, ensure_ascii=False),
                     },
-                )
+                ).first()
+                if res_ins:
+                    conn.execute(
+                        text("""
+                            INSERT INTO historico_senhas_cofre (
+                                usuario_email, usuario_nome, senha_cofre, alterado_por, origem, alterado_em
+                            ) VALUES (:e, :n, :sc, 'migracao_secrets', 'Cadastro inicial (Secrets)', NOW())
+                        """),
+                        {"e": email, "n": nome_padrao, "sc": token_cofre_ini},
+                    )
+                else:
+                    # Se o usuário já existia antes da v20 sem cofre e ainda usa a senha dos Secrets, registra no cofre
+                    row_ex = conn.execute(
+                        text("""
+                            SELECT nome, senha_hash, COALESCE(senha_cofre, '') AS senha_cofre
+                            FROM usuarios_sistema
+                            WHERE LOWER(email) = :e
+                        """),
+                        {"e": email},
+                    ).mappings().first()
+                    if row_ex and not row_ex["senha_cofre"] and verificar_senha_hash(str(senha_raw), row_ex["senha_hash"]):
+                        conn.execute(
+                            text("""
+                                UPDATE usuarios_sistema
+                                SET senha_cofre = :sc,
+                                    senha_alterada_em = COALESCE(senha_alterada_em, NOW()),
+                                    senha_alterada_por = CASE WHEN COALESCE(senha_alterada_por, '') = '' THEN 'migracao_secrets' ELSE senha_alterada_por END
+                                WHERE LOWER(email) = :e
+                            """),
+                            {"sc": token_cofre_ini, "e": email},
+                        )
 
             # 2. Promove automaticamente o Admin Master já existente no banco (regularizesulmg@gmail.com)
             for email_master in admins_master:
@@ -716,6 +882,62 @@ def apenas_digitos(valor):
     return re.sub(r"\D", "", str(valor or ""))
 
 
+def validar_cpf_cnpj(valor, permitir_vazio=False, somente_cpf=False, somente_cnpj=False):
+    """
+    Validação estrita de quantidade de números:
+    - CPF: exatamente 11 números (000.000.000-00)
+    - CNPJ: exatamente 14 números (00.000.000/0000-00)
+    Não aceita nenhuma outra quantidade.
+    """
+    dig = apenas_digitos(valor)
+    if not dig:
+        if permitir_vazio:
+            return True, "", ""
+        if somente_cpf:
+            return False, "Informe o CPF com exatamente 11 números.", ""
+        if somente_cnpj:
+            return False, "Informe o CNPJ com exatamente 14 números.", ""
+        return False, "Informe o CPF (11 números) ou CNPJ (14 números).", ""
+
+    if somente_cpf:
+        if len(dig) != 11:
+            return False, f"CPF inválido: deve conter exatamente 11 números (você digitou {len(dig)}).", dig
+        return True, "", dig
+
+    if somente_cnpj:
+        if len(dig) != 14:
+            return False, f"CNPJ inválido: deve conter exatamente 14 números (você digitou {len(dig)}).", dig
+        return True, "", dig
+
+    if len(dig) not in (11, 14):
+        return (
+            False,
+            f"Quantidade inválida: CPF deve ter exatamente 11 números e CNPJ exatamente 14 números (você digitou {len(dig)}).",
+            dig,
+        )
+    return True, "", dig
+
+
+def validar_telefone_br(valor, permitir_vazio=True):
+    """
+    Validação estrita de telefone brasileiro:
+    - Exige exatamente DDD (2 números) + 9 números = 11 dígitos ((00) 00000-0000).
+    Não aceita nenhuma outra quantidade.
+    """
+    dig = apenas_digitos(valor)
+    if not dig:
+        if permitir_vazio:
+            return True, "", ""
+        return False, "Informe o telefone com DDD + 9 números (11 dígitos).", ""
+    if len(dig) != 11:
+        return (
+            False,
+            f"Telefone inválido: informe DDD + 9 números, totalizando exatamente 11 dígitos (você digitou {len(dig)}). Ex.: (32) 99999-9999.",
+            dig,
+        )
+    return True, "", dig
+
+
 def normalizar_espacos(texto):
     return re.sub(r"\s+", " ", str(texto or "").strip())
 
@@ -1058,15 +1280,78 @@ def preparar_widget_lista(chave, opcoes):
     return wk
 
 
-def cb_sync_campo(chave, formatar_doc=False, formatar_moeda=False):
-    """Copia e formata o valor digitado no widget _w_<chave> para o estado principal."""
+def _tentar_carregar_existente_por_cpf(dig_cpf):
+    """
+    Quando o usuário digita um CPF/CNPJ válido (11 ou 14 dígitos) em uma ficha em branco,
+    verifica se o cliente já possui proposta ou cadastro no banco e carrega automaticamente
+    para que qualquer edição atualize e substitua os dados sem duplicar!
+    """
+    if st.session_state.get("proposta_id_edicao"):
+        return False
+    # Só auto-carrega se o formulário da proposta ainda estiver limpo (evita sobrescrever digitação nova)
+    if (
+        st.session_state.get("valor_proposto")
+        or st.session_state.get("tipo_servico")
+        or st.session_state.get("imovel_beneficiado_texto")
+    ):
+        return False
+    try:
+        with engine.connect() as conn:
+            row_p = conn.execute(
+                text("SELECT id FROM propostas WHERE cliente_cpf_cnpj = :cpf ORDER BY id DESC LIMIT 1"),
+                {"cpf": dig_cpf},
+            ).first()
+            if row_p:
+                cb_carregar_proposta(row_p[0])
+                st.session_state["_toast_autosave"] = f"📂 Proposta #{row_p[0]} carregada automaticamente para atualização."
+                return True
+            row_c = conn.execute(
+                text("SELECT 1 FROM clientes WHERE cpf_cnpj = :cpf"),
+                {"cpf": dig_cpf},
+            ).first()
+            if row_c:
+                cb_carregar_cliente(dig_cpf, carregar_ultima_proposta=False)
+                st.session_state["_toast_autosave"] = "📂 Cadastro do cliente carregado automaticamente."
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def cb_sync_campo(chave, formatar_doc=False, formatar_moeda=False, formatar_tel=False, somente_cpf=False):
+    """Copia, valida e formata o valor digitado no widget _w_<chave> e aciona salvamento automático."""
     wk = f"_w_{chave}"
+    carregou_existente = False
     if wk in st.session_state:
         val = st.session_state[wk]
         if formatar_doc:
-            val = fmt_doc(val)
-            st.session_state[wk] = val
-            st.session_state[chave] = val
+            ok_doc, _, dig_doc = validar_cpf_cnpj(val, permitir_vazio=True, somente_cpf=somente_cpf)
+            if ok_doc and dig_doc:
+                fmt_v = fmt_doc(dig_doc)
+                st.session_state[wk] = fmt_v
+                st.session_state[chave] = fmt_v
+                if chave == "cliente_cpf":
+                    carregou_existente = _tentar_carregar_existente_por_cpf(dig_doc)
+            elif not dig_doc:
+                st.session_state[wk] = ""
+                st.session_state[chave] = ""
+            else:
+                # Mantém os dígitos digitados para o usuário corrigir; validação bloqueia o salvamento
+                st.session_state[wk] = dig_doc
+                st.session_state[chave] = dig_doc
+        elif formatar_tel:
+            ok_tel, _, dig_tel = validar_telefone_br(val, permitir_vazio=True)
+            if ok_tel and dig_tel:
+                fmt_t = fmt_telefone(dig_tel)
+                st.session_state[wk] = fmt_t
+                st.session_state[chave] = fmt_t
+            elif not dig_tel:
+                st.session_state[wk] = ""
+                st.session_state[chave] = ""
+            else:
+                # Mantém os dígitos digitados para o usuário corrigir; validação bloqueia o salvamento
+                st.session_state[wk] = dig_tel
+                st.session_state[chave] = dig_tel
         elif formatar_moeda or chave in CAMPOS_MONETARIOS_ESCALARES:
             num = parse_moeda_br(val)
             st.session_state[chave] = num
@@ -1074,9 +1359,12 @@ def cb_sync_campo(chave, formatar_doc=False, formatar_moeda=False):
         else:
             st.session_state[chave] = val
 
+    if not carregou_existente:
+        executar_salvamento_automatico(origem="edicao")
+
 
 def cb_sync_prop_moeda(idx, pref, campo_p):
-    """Formata valores monetários de venda nas propriedades (ex.: 10.000,00; vazio -> '')."""
+    """Formata valores monetários de venda nas propriedades (ex.: 10.000,00; vazio -> '') e auto-salva."""
     wk = f"_w_p_{pref}_{idx}"
     if wk in st.session_state:
         num = parse_moeda_br(st.session_state[wk])
@@ -1084,15 +1372,17 @@ def cb_sync_prop_moeda(idx, pref, campo_p):
         props = st.session_state.get("propriedades_lista", [])
         if 0 <= idx < len(props):
             props[idx][campo_p] = num
+    executar_salvamento_automatico(origem="edicao")
 
 
 def cb_sync_sem_moeda(campo_s):
-    """Formata valores monetários de semoventes (ex.: 2,45 ou 10.000,00; vazio -> '')."""
+    """Formata valores monetários de semoventes (ex.: 2,45 ou 10.000,00; vazio -> '') e auto-salva."""
     wk = f"_w_sem_{campo_s}"
     if wk in st.session_state:
         num = parse_moeda_br(st.session_state[wk])
         st.session_state[wk] = fmt_input_moeda_br(num)
         st.session_state.setdefault("semoventes", {})[campo_s] = num
+    executar_salvamento_automatico(origem="edicao")
 
 
 def sincronizar_widgets_para_estado():
@@ -1108,8 +1398,15 @@ def sincronizar_widgets_para_estado():
         wk = f"_w_{campo}"
         if wk in st.session_state:
             val = st.session_state[wk]
-            if campo in ("cliente_cpf", "avalista_cpf", "conjuge_avalista_cpf"):
-                st.session_state[campo] = fmt_doc(val)
+            if campo in ("cliente_cpf", "avalista_cpf"):
+                dig = apenas_digitos(val)
+                st.session_state[campo] = fmt_doc(dig) if len(dig) in (11, 14) else dig
+            elif campo == "conjuge_avalista_cpf":
+                dig = apenas_digitos(val)
+                st.session_state[campo] = fmt_doc(dig) if len(dig) == 11 else dig
+            elif campo == "cliente_telefone":
+                dig = apenas_digitos(val)
+                st.session_state[campo] = fmt_telefone(dig) if len(dig) == 11 else dig
             elif campo in CAMPOS_MONETARIOS_ESCALARES:
                 st.session_state[campo] = parse_moeda_br(val)
             else:
@@ -1184,6 +1481,7 @@ def cb_buscar_cep():
         st.session_state["aviso_cep"] = (
             f"info:CEP geral do município ({res['cidade']}/{res['uf']}). Os Correios não vinculam nome de rua a CEPs únicos de cidade — digite a rua ou localidade manualmente."
         )
+    executar_salvamento_automatico(origem="edicao")
 
 
 def cb_limpar_formulario():
@@ -1212,16 +1510,36 @@ def cb_ao_trocar_servico(catalogo):
     else:
         definir_campo("descricao_servico", "")
         definir_campo("item_financiado", "")
+    executar_salvamento_automatico(origem="edicao")
 
 
 def cb_aplicar_imovel_salvo():
     esc = st.session_state.get("_w_seletor_imovel_salvo", "")
     if esc:
         definir_campo("imovel_beneficiado_texto", esc)
+        executar_salvamento_automatico(origem="edicao")
 
 
-def cb_carregar_cliente(cpf_cnpj):
-    """Carrega cliente + propriedades + contabilidade do PostgreSQL."""
+def cb_carregar_cliente(cpf_cnpj, carregar_ultima_proposta=True):
+    """
+    Carrega cliente + propriedades + contabilidade do PostgreSQL.
+    Se carregar_ultima_proposta=True e o cliente já tiver proposta salva, carrega
+    a proposta mais recente para que qualquer alteração a atualize e substitua automaticamente!
+    """
+    if carregar_ultima_proposta:
+        try:
+            with engine.connect() as conn:
+                ult = conn.execute(
+                    text("SELECT id FROM propostas WHERE cliente_cpf_cnpj = :cpf ORDER BY id DESC LIMIT 1"),
+                    {"cpf": apenas_digitos(cpf_cnpj) or cpf_cnpj},
+                ).first()
+            if ult:
+                cb_carregar_proposta(ult[0])
+                st.session_state["_toast_autosave"] = f"📂 Cadastro e Proposta #{ult[0]} carregados — alterações serão atualizadas automaticamente."
+                return
+        except Exception:
+            pass
+
     with engine.connect() as conn:
         cli = conn.execute(
             text("""
@@ -1253,7 +1571,7 @@ def cb_carregar_cliente(cpf_cnpj):
     limpar_chaves_widgets()
     st.session_state["cliente_cpf"] = fmt_doc(cli["cpf_cnpj"])
     st.session_state["cliente_nome"] = cli["nome"] or ""
-    st.session_state["cliente_telefone"] = cli["telefone"] or ""
+    st.session_state["cliente_telefone"] = fmt_telefone(cli["telefone"] or "")
     st.session_state["tipo_cliente"] = cli["tipo_cliente"] or ""
     st.session_state["cep"] = fmt_cep(cli["cep"] or "")
     st.session_state["rua"] = cli["rua"] or ""
@@ -1298,7 +1616,7 @@ def cb_carregar_proposta(proposta_id):
     if not row:
         return
 
-    cb_carregar_cliente(row["cliente_cpf_cnpj"])
+    cb_carregar_cliente(row["cliente_cpf_cnpj"], carregar_ultima_proposta=False)
     limpar_chaves_widgets()
     st.session_state["proposta_id_edicao"] = row["id"]
     st.session_state["proposta_criado_por"] = row.get("criado_por") or ""
@@ -1504,13 +1822,34 @@ def salvar_tudo_no_banco(silencioso=False):
         definir_campo("desconto_extra", None, atualizar_widget=False)
 
     d = montar_dicionario_proposta()
-    if len(d["cliente_cpf"]) not in (11, 14):
+    ok_cpf, msg_cpf, _ = validar_cpf_cnpj(d["cliente_cpf"], permitir_vazio=False)
+    if not ok_cpf:
         if not silencioso:
-            st.error("❌ Informe um CPF (11 números) ou CNPJ (14 números) válido antes de salvar.")
+            st.error(f"❌ {msg_cpf}")
         return None
     if not d["cliente_nome"]:
         if not silencioso:
             st.error("❌ Preencha o Nome Completo do Produtor antes de salvar.")
+        return None
+
+    ok_tel, msg_tel, dig_tel = validar_telefone_br(d["cliente_telefone"], permitir_vazio=True)
+    if not ok_tel:
+        if not silencioso:
+            st.error(f"❌ {msg_tel}")
+        return None
+    if dig_tel:
+        d["cliente_telefone"] = fmt_telefone(dig_tel)
+
+    ok_aval, msg_aval, _ = validar_cpf_cnpj(d["avalista_cpf"], permitir_vazio=True)
+    if not ok_aval:
+        if not silencioso:
+            st.error(f"❌ Avalista — {msg_aval}")
+        return None
+
+    ok_conj, msg_conj, _ = validar_cpf_cnpj(d["conjuge_avalista_cpf"], permitir_vazio=True, somente_cpf=True)
+    if not ok_conj:
+        if not silencioso:
+            st.error(f"❌ Cônjuge do Avalista — {msg_conj}")
         return None
 
     with engine.begin() as conn:
@@ -1633,6 +1972,23 @@ def salvar_tudo_no_banco(silencioso=False):
         }
 
         pid_edit = st.session_state.get("proposta_id_edicao")
+        # Se ainda não há ID em edição, verifica se já existe proposta para este cliente
+        # e ATUALIZA/SUBSTITUI automaticamente em vez de criar duplicata!
+        if not pid_edit:
+            row_exist = conn.execute(
+                text("SELECT id, criado_por FROM propostas WHERE cliente_cpf_cnpj = :cpf ORDER BY id DESC LIMIT 1"),
+                {"cpf": d["cliente_cpf"]},
+            ).mappings().first()
+            if row_exist:
+                dono_ex = str(row_exist.get("criado_por") or "").strip().lower()
+                if dono_ex and dono_ex != usuario_atual and not tem_permissao("editar_proposta_outros"):
+                    if not silencioso:
+                        st.error(f"⛔ Já existe a Proposta #{row_exist['id']} deste cliente pertencente a '{dono_ex}'. Você não tem autorização para sobrescrever propostas de outros atendentes.")
+                    return None
+                pid_edit = int(row_exist["id"])
+                st.session_state["proposta_id_edicao"] = pid_edit
+                st.session_state["proposta_criado_por"] = dono_ex or usuario_atual
+
         if pid_edit:
             params_prop["pid"] = int(pid_edit)
             conn.execute(
@@ -1717,38 +2073,50 @@ def salvar_tudo_no_banco(silencioso=False):
     return pid_final
 
 
-def cb_trocar_aba():
+def executar_salvamento_automatico(origem="edicao"):
     """
-    MECANISMO DE SALVAMENTO AUTOMÁTICO AO TROCAR DE ABA:
-    1. Sincroniza todos os campos digitados na aba que o usuário acabou de sair.
-    2. Se o salvamento automático estiver ativado, o usuário tiver permissão,
-       Nome + CPF/CNPJ válidos estiverem preenchidos e houver alteração real
-       desde a última gravação, salva automaticamente no PostgreSQL!
+    MECANISMO DE SALVAMENTO E SUBSTITUIÇÃO AUTOMÁTICA:
+    Disparado sempre que houver atualização na proposta do cliente (ao editar campos
+    ou ao trocar de aba). Valida Nome, CPF (11)/CNPJ (14), Telefone (DDD+9=11) e
+    coobrigados; havendo alteração real, atualiza e substitui automaticamente no banco!
     """
     sincronizar_widgets_para_estado()
 
     if not st.session_state.get("auto_save_ativo", True):
-        return
+        return None
     if not tem_permissao("criar_editar_proposta"):
-        return
+        return None
 
     d_atual = montar_dicionario_proposta()
-    if len(d_atual["cliente_cpf"]) not in (11, 14) or not d_atual["cliente_nome"]:
-        return
+    if not d_atual["cliente_nome"]:
+        return None
+    ok_cpf, _, _ = validar_cpf_cnpj(d_atual["cliente_cpf"], permitir_vazio=False)
+    ok_tel, _, _ = validar_telefone_br(d_atual["cliente_telefone"], permitir_vazio=True)
+    ok_av, _, _ = validar_cpf_cnpj(d_atual["avalista_cpf"], permitir_vazio=True)
+    ok_cj, _, _ = validar_cpf_cnpj(d_atual["conjuge_avalista_cpf"], permitir_vazio=True, somente_cpf=True)
+    if not (ok_cpf and ok_tel and ok_av and ok_cj):
+        return None
 
     hash_atual = _calcular_hash_proposta(d_atual)
     if hash_atual == st.session_state.get("_ultimo_hash_salvo"):
-        return
+        return None
 
     try:
         pid = salvar_tudo_no_banco(silencioso=True)
         if pid:
             hora_agora = datetime.now(FUSO_BRASILIA).strftime("%H:%M:%S")
-            msg = f"💾 Salvo automaticamente às {hora_agora} (Proposta #{pid})"
+            msg = f"💾 Proposta #{pid} atualizada automaticamente às {hora_agora}"
             st.session_state["_toast_autosave"] = msg
-            st.session_state["_ultimo_autosave_txt"] = f"Auto-salvo às {hora_agora} (Proposta #{pid})"
+            st.session_state["_ultimo_autosave_txt"] = f"Atualizado automaticamente às {hora_agora} (Proposta #{pid})"
+            return pid
     except Exception as exc:
         st.session_state["_toast_autosave"] = f"⚠️ Aviso no salvamento automático: {exc}"
+    return None
+
+
+def cb_trocar_aba():
+    """Salva e substitui automaticamente qualquer alteração pendente ao trocar de aba."""
+    executar_salvamento_automatico(origem="troca_aba")
 
 
 def _solicitar_rolagem_topo():
@@ -1826,9 +2194,9 @@ with st.sidebar:
                 st.success(f"✅ Proposta #{pid} salva com sucesso!")
 
         st.toggle(
-            "🔄 Salvar automaticamente ao trocar de aba",
+            "🔄 Salvamento automático (atualiza e substitui)",
             key="auto_save_ativo",
-            help="Quando ativado, ao clicar em qualquer outra aba o sistema grava automaticamente as alterações no banco de dados (desde que Nome e CPF/CNPJ estejam preenchidos).",
+            help="Quando ativado, qualquer atualização na proposta do cliente atualiza e substitui automaticamente no banco de dados (ao editar ou trocar de aba).",
         )
         if st.session_state.get("_ultimo_autosave_txt"):
             st.caption(f"🕒 {st.session_state['_ultimo_autosave_txt']}")
@@ -1838,6 +2206,42 @@ with st.sidebar:
         st.warning("🔒 Modo Somente Consulta")
 
     st.divider()
+    with st.expander("🔑 Alterar Minha Senha"):
+        with st.form("form_alterar_propria_senha", clear_on_submit=True):
+            s_atual = st.text_input("Senha atual *", type="password")
+            s_nova = st.text_input("Nova senha (mín. 4 caract.) *", type="password")
+            s_conf = st.text_input("Confirmar nova senha *", type="password")
+            if st.form_submit_button("💾 Atualizar Senha", use_container_width=True):
+                u_prop = carregar_usuario_db(usuario_atual)
+                if not u_prop or not verificar_senha_hash(s_atual, u_prop["senha_hash"]):
+                    st.error("❌ Senha atual incorreta.")
+                elif len(s_nova) < 4:
+                    st.error("❌ A nova senha deve ter pelo menos 4 caracteres.")
+                elif s_nova != s_conf:
+                    st.error("❌ A confirmação da nova senha não confere.")
+                elif s_nova == s_atual:
+                    st.warning("Informe uma senha diferente da atual.")
+                else:
+                    with engine.begin() as conn:
+                        conn.execute(
+                            text("""
+                                UPDATE usuarios_sistema
+                                SET senha_hash = :sh, atualizado_em = NOW()
+                                WHERE LOWER(email) = :e
+                            """),
+                            {"sh": gerar_hash_senha(s_nova), "e": usuario_atual.lower()},
+                        )
+                        registrar_senha_no_cofre(
+                            conn,
+                            usuario_atual,
+                            u_prop["nome"],
+                            s_nova,
+                            usuario_atual,
+                            origem="Alterada pelo próprio usuário",
+                        )
+                    registrar_auditoria("ALTERAR_PROPRIA_SENHA", f"{usuario_atual} alterou a própria senha")
+                    st.success("✅ Senha atualizada com sucesso!")
+
     if st.button("🚪 Sair do Sistema", use_container_width=True):
         st.session_state.clear()
         st.rerun()
@@ -1926,7 +2330,7 @@ if aba_ativa == "📋 1. Nova Proposta & Cliente":
             chaves_cli_ord = ordenar_alfabetico_ptbr(list(opcoes_cli.keys()))
             escolhido = st.selectbox("Selecione o cliente encontrado:", chaves_cli_ord)
             st.button(
-                "📥 Carregar Dados e Imóveis deste Cliente",
+                "📥 Carregar Cadastro e Proposta deste Cliente",
                 on_click=cb_carregar_cliente,
                 args=(opcoes_cli[escolhido],),
             )
@@ -1978,13 +2382,30 @@ if aba_ativa == "📋 1. Nova Proposta & Cliente":
     p1, p2, p3, p4 = st.columns([2.2, 1.4, 1.2, 1.2])
     p1.text_input("Nome Completo do Produtor *", key=preparar_widget("cliente_nome"), on_change=cb_sync_campo, args=("cliente_nome",))
     p2.text_input(
-        "CPF ou CNPJ *",
+        "CPF (11 núm.) ou CNPJ (14 núm.) *",
         key=preparar_widget("cliente_cpf"),
-        help="Digite apenas números e aperte Enter/Tab: os pontos, traço e barra entram automaticamente.",
+        max_chars=18,
+        placeholder="000.000.000-00 ou 00.000.000/0000-00",
+        help="Aceita exclusivamente 11 números (CPF) ou 14 números (CNPJ). Aperte Enter ou Tab para formatar.",
         on_change=cb_sync_campo,
         args=("cliente_cpf", True),
     )
-    p3.text_input("Telefone / WhatsApp", key=preparar_widget("cliente_telefone"), on_change=cb_sync_campo, args=("cliente_telefone",))
+    ok_cpf_ui, msg_cpf_ui, _ = validar_cpf_cnpj(st.session_state.get("_w_cliente_cpf", ""), permitir_vazio=True)
+    if not ok_cpf_ui:
+        p2.error(f"❌ {msg_cpf_ui}")
+
+    p3.text_input(
+        "Telefone / WhatsApp (DDD + 9 núm.)",
+        key=preparar_widget("cliente_telefone"),
+        max_chars=15,
+        placeholder="(32) 99999-9999",
+        help="Aceita exclusivamente DDD (2 dígitos) + 9 números (total de 11 dígitos).",
+        on_change=cb_sync_campo,
+        args=("cliente_telefone", False, False, True),
+    )
+    ok_tel_ui, msg_tel_ui, _ = validar_telefone_br(st.session_state.get("_w_cliente_telefone", ""), permitir_vazio=True)
+    if not ok_tel_ui:
+        p3.error(f"❌ {msg_tel_ui}")
     tcli_raw = list(listas_cat["TIPO_CLIENTE"])
     if st.session_state["tipo_cliente"]:
         tcli_raw.append(st.session_state["tipo_cliente"])
@@ -2259,18 +2680,31 @@ if aba_ativa == "📋 1. Nova Proposta & Cliente":
         st.markdown("#### 🤝 Avalistas (Avalista e Cônjuge)")
         st.text_input("Nome Completo do Avalista", key=preparar_widget("avalista_nome"), on_change=cb_sync_campo, args=("avalista_nome",))
         st.text_input(
-            "CPF/CNPJ do Avalista",
+            "CPF (11 núm.) ou CNPJ (14 núm.) do Avalista",
             key=preparar_widget("avalista_cpf"),
+            max_chars=18,
+            placeholder="000.000.000-00 ou 00.000.000/0000-00",
+            help="Aceita exclusivamente 11 números (CPF) ou 14 números (CNPJ).",
             on_change=cb_sync_campo,
             args=("avalista_cpf", True),
         )
+        ok_av_ui, msg_av_ui, _ = validar_cpf_cnpj(st.session_state.get("_w_avalista_cpf", ""), permitir_vazio=True)
+        if not ok_av_ui:
+            st.error(f"❌ {msg_av_ui}")
+
         st.text_input("Nome Completo do Cônjuge do Avalista", key=preparar_widget("conjuge_avalista_nome"), on_change=cb_sync_campo, args=("conjuge_avalista_nome",))
         st.text_input(
-            "CPF do Cônjuge do Avalista",
+            "CPF do Cônjuge do Avalista (11 números)",
             key=preparar_widget("conjuge_avalista_cpf"),
+            max_chars=14,
+            placeholder="000.000.000-00",
+            help="Aceita exclusivamente 11 números (CPF).",
             on_change=cb_sync_campo,
-            args=("conjuge_avalista_cpf", True),
+            args=("conjuge_avalista_cpf", True, False, False, True),
         )
+        ok_cj_ui, msg_cj_ui, _ = validar_cpf_cnpj(st.session_state.get("_w_conjuge_avalista_cpf", ""), permitir_vazio=True, somente_cpf=True)
+        if not ok_cj_ui:
+            st.error(f"❌ {msg_cj_ui}")
 
     # PARECER DA AGÊNCIA BANCÁRIA
     st.divider()
@@ -2283,6 +2717,7 @@ if aba_ativa == "📋 1. Nova Proposta & Cliente":
         height=75,
     )
 
+    executar_salvamento_automatico(origem="edicao")
     renderizar_rodape_navegacao(
         aba_proxima="🌱 2. Análise Produtiva",
         rotulo_prox="Avançar para 2. Produção",
@@ -2423,6 +2858,7 @@ elif aba_ativa == "🌱 2. Análise Produtiva":
         rp2.markdown(f"**Soma Rendas Extras:**\n\n### {fmt_moeda(resumo_prod['soma_rendas_extras']) or '&nbsp;'}")
         rp3.markdown(f"**RENDA BRUTA ANUAL TOTAL:**\n\n### {fmt_moeda(resumo_prod['renda_bruta_anual']) or '&nbsp;'}")
 
+    executar_salvamento_automatico(origem="edicao")
     renderizar_rodape_navegacao(
         aba_anterior="📋 1. Nova Proposta & Cliente",
         rotulo_ant="Voltar: 1. Proposta",
@@ -2550,6 +2986,7 @@ elif aba_ativa == "🧾 3. Ordem de Serviço & LGPD":
     else:
         st.warning("🔒 Seu perfil é Somente Consulta. Peça ao Administrador para liberar permissão de criação/edição.")
 
+    executar_salvamento_automatico(origem="edicao")
     renderizar_rodape_navegacao(
         aba_anterior="🌱 2. Análise Produtiva",
         rotulo_ant="Voltar: 2. Produção",
@@ -2739,9 +3176,14 @@ elif aba_ativa == "🗂️ 5. Histórico & Cadastros":
         with st.form("form_nova_contabilidade", clear_on_submit=True):
             nc1, nc2 = st.columns(2)
             novo_nome_cont = nc1.text_input("Nome do Escritório / Contador")
-            novo_cnpj_cont = nc2.text_input("CNPJ (opcional)")
+            novo_cnpj_cont = nc2.text_input("CNPJ (opcional — 14 números)", max_chars=18, placeholder="00.000.000/0000-00")
             if st.form_submit_button("➕ Salvar Contabilidade"):
-                if novo_nome_cont.strip():
+                ok_cnpj_c, msg_cnpj_c, dig_cnpj_c = validar_cpf_cnpj(novo_cnpj_cont, permitir_vazio=True, somente_cnpj=True)
+                if not novo_nome_cont.strip():
+                    st.warning("Informe o nome da contabilidade.")
+                elif not ok_cnpj_c:
+                    st.error(f"❌ {msg_cnpj_c}")
+                else:
                     with engine.begin() as conn:
                         conn.execute(
                             text("""
@@ -2749,13 +3191,11 @@ elif aba_ativa == "🗂️ 5. Histórico & Cadastros":
                                 VALUES (:n, :c)
                                 ON CONFLICT (nome) DO UPDATE SET cnpj = EXCLUDED.cnpj
                             """),
-                            {"n": novo_nome_cont.strip(), "c": fmt_doc(novo_cnpj_cont.strip())},
+                            {"n": novo_nome_cont.strip(), "c": fmt_doc(dig_cnpj_c) if dig_cnpj_c else ""},
                         )
                     carregar_listas_auxiliares.clear()
                     st.success(f"✅ Contabilidade '{novo_nome_cont.strip()}' cadastrada com sucesso!")
                     st.rerun()
-                else:
-                    st.warning("Informe o nome da contabilidade.")
 
     renderizar_rodape_navegacao(
         aba_anterior="📋 1. Nova Proposta & Cliente",
@@ -3066,6 +3506,14 @@ elif aba_ativa == "🔐 6. Administração (Usuários)" and eh_admin_painel:
                                     "cp": usuario_atual,
                                 },
                             )
+                            registrar_senha_no_cofre(
+                                conn,
+                                novo_email_u,
+                                novo_nome_u.strip(),
+                                nova_senha_u,
+                                usuario_atual,
+                                origem="Criação de usuário",
+                            )
                             registrar_auditoria("CRIAR_USUARIO", f"{novo_email_u} | Perfil: {perfil_novo}")
                             st.session_state["_msg_admin_acao"] = ("ok", f"✅ Usuário '{novo_nome_u.strip()}' ({novo_email_u}) criado com sucesso!")
                             st.rerun()
@@ -3199,6 +3647,14 @@ elif aba_ativa == "🔐 6. Administração (Usuários)" and eh_admin_painel:
                                             "e": email_sel.lower(),
                                         },
                                     )
+                                    registrar_senha_no_cofre(
+                                        conn,
+                                        email_sel,
+                                        edit_nome.strip(),
+                                        edit_nova_senha,
+                                        usuario_atual,
+                                        origem="Redefinição pelo Admin",
+                                    )
                                 else:
                                     conn.execute(
                                         text("""
@@ -3219,7 +3675,7 @@ elif aba_ativa == "🔐 6. Administração (Usuários)" and eh_admin_painel:
                                         },
                                     )
                             limpar_cache_form_admin_usuario(email_sel)
-                            registrar_auditoria("EDITAR_USUARIO", f"{email_sel} | Perfil: {perfil_gravar} | Ativo: {ativo_gravar}")
+                            registrar_auditoria("EDITAR_USUARIO", f"{email_sel} | Perfil: {perfil_gravar} | Ativo: {ativo_gravar}" + (" | Senha redefinida" if edit_nova_senha else ""))
                             st.session_state["_msg_admin_acao"] = ("ok", f"✅ Dados e autorizações de '{email_sel}' atualizados com sucesso!")
                             st.rerun()
 
@@ -3304,10 +3760,11 @@ elif aba_ativa == "⚙️ 7. Configurações do Sistema":
             st.error(txt_cm)
         st.session_state["_msg_cfg_master"] = None
 
-    sub_emp, sub_par, sub_lst, sub_seg, sub_aud = st.tabs([
+    sub_emp, sub_par, sub_lst, sub_cofre, sub_seg, sub_aud = st.tabs([
         "🏢 Dados da Empresa & PDFs",
         "💰 Honorários & Parâmetros",
         "📚 Listas & Linhas de Crédito",
+        "🔐 Cofre de Senhas",
         "👑 Admins Master & Banco",
         "📜 Log de Auditoria",
     ])
@@ -3323,7 +3780,7 @@ elif aba_ativa == "⚙️ 7. Configurações do Sistema":
             cfg_razao = e2.text_input("Razão Social", value=EMPRESA_ATUAL["razao_social"], disabled=not master_liberado)
 
             e3, e4 = st.columns(2)
-            cfg_cnpj = e3.text_input("CNPJ", value=EMPRESA_ATUAL["cnpj"], disabled=not master_liberado)
+            cfg_cnpj = e3.text_input("CNPJ (14 números)", value=EMPRESA_ATUAL["cnpj"], max_chars=18, disabled=not master_liberado)
             cfg_email = e4.text_input("E-mail Institucional", value=EMPRESA_ATUAL["email"], disabled=not master_liberado)
 
             cfg_end = st.text_input("Endereço Completo (aparece no Termo LGPD e Checklist)", value=EMPRESA_ATUAL["endereco_completo"], disabled=not master_liberado)
@@ -3344,6 +3801,10 @@ elif aba_ativa == "⚙️ 7. Configurações do Sistema":
             cfg_cx_nome = b5.text_input("Caixa — Nome Agência Padrão", value=EMPRESA_ATUAL["caixa_nome_agencia"], disabled=not master_liberado)
 
             if st.form_submit_button("💾 Salvar Dados da Empresa", type="primary", disabled=not master_liberado, use_container_width=True):
+                ok_emp_cnpj, msg_emp_cnpj, dig_emp_cnpj = validar_cpf_cnpj(cfg_cnpj, permitir_vazio=False, somente_cnpj=True)
+                if not ok_emp_cnpj:
+                    st.error(f"❌ {msg_emp_cnpj}")
+                    st.stop()
                 novo_emp = {
                     "nome_fantasia": cfg_nome_fant.strip(),
                     "razao_social": cfg_razao.strip(),
@@ -3592,7 +4053,133 @@ elif aba_ativa == "⚙️ 7. Configurações do Sistema":
                     st.rerun()
 
     # ========================================================================
-    # SUB-ABA 7.4: CONTROLE DE ADMINS MASTER, SAÚDE DO BANCO E RESTAURAÇÃO
+    # SUB-ABA 7.4: COFRE DE SENHAS DOS USUÁRIOS (100% EXCLUSIVO ADMIN MASTER)
+    # ========================================================================
+    with sub_cofre:
+        st.markdown("#### 🔐 Cofre de Senhas dos Usuários (Exclusivo Admin Master)")
+        st.caption(
+            "Sempre que uma senha for criada, alterada pelo próprio usuário ou redefinida na Aba 6, "
+            "ela é armazenada de forma criptografada neste cofre exclusivo do Admin Master (`regularizesulmg@gmail.com`)."
+        )
+
+        if not master_liberado:
+            st.warning(
+                "🔒 **Cofre Bloqueado:** Digite a **Senha do Administrador Master** no topo desta Aba 7 e clique em "
+                "**👑 Desbloquear Sistema** para consultar as senhas atuais e o histórico de alterações."
+            )
+        else:
+            revelar_senhas = st.toggle(
+                "👁️ Revelar senhas na tela",
+                value=False,
+                key="master_revelar_senhas_cofre",
+                help="Por segurança, as senhas ficam ocultas como •••••••• até você ativar esta chave.",
+            )
+
+            # 1. Senha atual de cada usuário
+            try:
+                with engine.connect() as conn:
+                    df_cofre_u = pd.read_sql(
+                        text("""
+                            SELECT email, nome, perfil, ativo, senha_cofre, senha_alterada_em, senha_alterada_por
+                            FROM usuarios_sistema
+                            ORDER BY LOWER(email)
+                        """),
+                        conn,
+                    )
+                    df_hist_s = pd.read_sql(
+                        text("""
+                            SELECT id, usuario_email, usuario_nome, senha_cofre, alterado_por, origem, alterado_em
+                            FROM historico_senhas_cofre
+                            ORDER BY id DESC
+                            LIMIT 200
+                        """),
+                        conn,
+                    )
+
+                if not df_cofre_u.empty:
+                    # Consulta rápida com botão de copiar (1 clique)
+                    emails_cofre = ordenar_alfabetico_ptbr(df_cofre_u["email"].tolist())
+                    sel_u_cofre = st.selectbox(
+                        "🔎 Consultar / copiar senha de um usuário específico:",
+                        options=emails_cofre,
+                        key="master_cofre_sel_u",
+                    )
+                    row_sel = df_cofre_u[df_cofre_u["email"].str.lower() == sel_u_cofre.lower()].iloc[0]
+                    senha_dec_sel = descriptografar_senha_cofre_master(row_sel.get("senha_cofre"))
+                    if senha_dec_sel:
+                        if revelar_senhas:
+                            st.markdown(f"**Senha atual de `{sel_u_cofre}` (clique no ícone à direita para copiar):**")
+                            st.code(senha_dec_sel, language="text")
+                        else:
+                            st.info(f"🔐 Senha registrada no cofre para `{sel_u_cofre}`. Ative **👁️ Revelar senhas na tela** acima para visualizar ou copiar.")
+                    else:
+                        st.caption(
+                            f"ℹ️ A senha de `{sel_u_cofre}` ainda não foi registrada no cofre (usuário criado antes da v20). "
+                            "Ela aparecerá aqui automaticamente assim que for alterada pelo usuário ou redefinida na Aba 6."
+                        )
+
+                    st.divider()
+                    st.markdown("##### 👥 Senha Atual de Todos os Usuários")
+                    linhas_cofre = []
+                    for _, rc in df_cofre_u.iterrows():
+                        s_dec = descriptografar_senha_cofre_master(rc.get("senha_cofre"))
+                        if s_dec:
+                            senha_exib = s_dec if revelar_senhas else "••••••••"
+                        else:
+                            senha_exib = "Disponível após próxima alteração"
+
+                        dt_alt = rc.get("senha_alterada_em")
+                        if pd.notna(dt_alt):
+                            dt_v = pd.to_datetime(dt_alt)
+                            if dt_v.tzinfo is None:
+                                dt_v = dt_v.tz_localize("UTC")
+                            dt_alt_txt = dt_v.astimezone(FUSO_BRASILIA).strftime("%d/%m/%Y %H:%M")
+                        else:
+                            dt_alt_txt = ""
+
+                        linhas_cofre.append({
+                            "Nome": rc["nome"] or "",
+                            "E-mail": rc["email"],
+                            "Perfil": "👑 ADMIN MASTER" if eh_admin_master(rc["email"]) else rc["perfil"],
+                            "Status": "✅ Ativo" if (eh_admin_master(rc["email"]) or rc["ativo"]) else "⛔ Desativado",
+                            "Senha Atual": senha_exib,
+                            "Alterada em (Brasília)": dt_alt_txt,
+                            "Alterada por": rc.get("senha_alterada_por") or "",
+                        })
+                    st.dataframe(pd.DataFrame(linhas_cofre), use_container_width=True, hide_index=True)
+
+                st.divider()
+                st.markdown("##### 🕒 Histórico de Alterações de Senha")
+                if not df_hist_s.empty:
+                    linhas_hs = []
+                    for _, rh in df_hist_s.iterrows():
+                        s_h_dec = descriptografar_senha_cofre_master(rh.get("senha_cofre"))
+                        if s_h_dec:
+                            senha_h_exib = s_h_dec if revelar_senhas else "••••••••"
+                        else:
+                            senha_h_exib = "(indisponível)"
+
+                        dt_h = pd.to_datetime(rh["alterado_em"])
+                        if dt_h.tzinfo is None:
+                            dt_h = dt_h.tz_localize("UTC")
+                        dt_h_txt = dt_h.astimezone(FUSO_BRASILIA).strftime("%d/%m/%Y %H:%M:%S")
+
+                        linhas_hs.append({
+                            "Data / Hora (Brasília)": dt_h_txt,
+                            "Usuário": rh["usuario_email"],
+                            "Nome": rh.get("usuario_nome") or "",
+                            "Nova Senha": senha_h_exib,
+                            "Alterada por": rh["alterado_por"],
+                            "Origem": rh.get("origem") or "",
+                        })
+                    st.dataframe(pd.DataFrame(linhas_hs), use_container_width=True, hide_index=True)
+                else:
+                    st.info("Ainda não há alterações de senha registradas no histórico. Toda nova criação ou troca de senha aparecerá aqui automaticamente.")
+            except Exception as exc_cofre:
+                st.warning(f"Erro ao carregar o cofre de senhas: {exc_cofre}")
+
+    # ========================================================================
+    # SUB-ABA 7.5: CONTROLE DE ADMINS MASTER, SAÚDE DO BANCO E RESTAURAÇÃO
     # ========================================================================
     with sub_seg:
         st.markdown("#### 👑 Hierarquia de Segurança — Admin Master vs Admin Operacional")

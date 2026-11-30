@@ -1,5 +1,5 @@
 # ============================================================================
-# ARQUIVO: pdf_generator.py (Versão 17.0 — Regularize Assessoria Rural)
+# ARQUIVO: pdf_generator.py (Versão 20.0 — Regularize Assessoria Rural)
 # O QUE ESTE ARQUIVO FAZ:
 #   Gera TODOS os 23 documentos oficiais em PDF (100% Preto e Branco):
 #   - Margens confortáveis (1,4 cm nas laterais e 1,3 cm no topo/rodapé)
@@ -187,6 +187,18 @@ def fmt_doc(cpf_cnpj):
     if len(d) == 14:
         return f"{d[:2]}.{d[2:5]}.{d[5:8]}/{d[8:12]}-{d[12:]}"
     return str(cpf_cnpj).strip()
+
+
+def fmt_telefone(telefone):
+    """Formata telefone brasileiro com DDD + 9 números: '(32) 99999-9999'. Vazio -> ''."""
+    if not telefone:
+        return ""
+    d = "".join(ch for ch in str(telefone) if ch.isdigit())
+    if not d:
+        return ""
+    if len(d) == 11:
+        return f"({d[:2]}) {d[2:7]}-{d[7:]}"
+    return str(telefone).strip()
 
 
 def fmt_cep(cep):
@@ -507,7 +519,7 @@ def doc_nova_proposta(d, est):
             ],
             [
                 Paragraph(f"<b>CPF/CNPJ:</b> {fmt_doc(d.get('cliente_cpf'))}", est["normal"]),
-                Paragraph(f"<b>Telefone:</b> {safe(d.get('cliente_telefone'))}", est["normal"]),
+                Paragraph(f"<b>Telefone:</b> {safe(fmt_telefone(d.get('cliente_telefone')))}", est["normal"]),
             ],
         ], [11.2 * cm, 7.0 * cm], est, pad_v=2.5),
     ]
@@ -701,7 +713,7 @@ def doc_producao(d, est):
         ],
         [
             Paragraph(f"<b>CPF/CNPJ:</b> {fmt_doc(d.get('cliente_cpf'))}", est["normal"]),
-            Paragraph(f"<b>Telefone:</b> {safe(d.get('cliente_telefone'))}", est["normal"]),
+            Paragraph(f"<b>Telefone:</b> {safe(fmt_telefone(d.get('cliente_telefone')))}", est["normal"]),
         ],
         [
             Paragraph(f"<b>Localidade/Comunidade:</b> {safe(d.get('localidade'))}", est["normal"]),
@@ -844,7 +856,7 @@ def doc_ordem_servico(d, est):
                 Paragraph(f"<b>CPF/CNPJ:</b> {fmt_doc(d.get('cliente_cpf'))}", est["normal"]),
             ],
             [
-                Paragraph(f"<b>Celular:</b> {safe(d.get('cliente_telefone'))}", est["normal"]),
+                Paragraph(f"<b>Celular:</b> {safe(fmt_telefone(d.get('cliente_telefone')))}", est["normal"]),
                 Paragraph(f"<b>Endereço/Localidade:</b> {safe(d.get('localidade') or d.get('rua'))}", est["normal"]),
             ],
             [
@@ -1158,7 +1170,7 @@ def doc_checklist_documentos(d, est):
             ],
             [
                 Paragraph(f"<b>CPF/CNPJ:</b> {fmt_doc(d.get('cliente_cpf'))}", est["normal"]),
-                Paragraph(f"<b>Telefone / WhatsApp:</b> {safe(d.get('cliente_telefone'))}", est["normal"]),
+                Paragraph(f"<b>Telefone / WhatsApp:</b> {safe(fmt_telefone(d.get('cliente_telefone')))}", est["normal"]),
             ],
             [
                 Paragraph(f"<b>Linha / Serviço:</b> {linha_serv}", est["normal"]),
