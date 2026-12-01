@@ -1,5 +1,5 @@
 # ============================================================================
-# ARQUIVO: app.py (Versão 23.0 — Regularize Assessoria Rural)
+# ARQUIVO: app.py (Versão 24.0 — Regularize Assessoria Rural)
 # O QUE ESTE ARQUIVO FAZ:
 #   Sistema web multiusuário em Português do Brasil (PT-BR) conectado ao
 #   PostgreSQL (Supabase), com:
@@ -208,6 +208,10 @@ def conectar_banco():
             conn.execute(text("ALTER TABLE propostas ADD COLUMN IF NOT EXISTS valor_cheio_os NUMERIC(15,2) DEFAULT 0"))
             conn.execute(text("ALTER TABLE propostas ADD COLUMN IF NOT EXISTS desconto_faixa NUMERIC(15,2) DEFAULT 0"))
             conn.execute(text("ALTER TABLE propostas ADD COLUMN IF NOT EXISTS desconto_extra NUMERIC(15,2) DEFAULT 0"))
+            conn.execute(text("ALTER TABLE propostas ADD COLUMN IF NOT EXISTS atualizado_em TIMESTAMP DEFAULT NOW()"))
+            conn.execute(text("ALTER TABLE propostas ADD COLUMN IF NOT EXISTS atualizado_por VARCHAR(180) DEFAULT ''"))
+            conn.execute(text("UPDATE propostas SET atualizado_em = COALESCE(atualizado_em, criado_em, NOW()) WHERE atualizado_em IS NULL"))
+            conn.execute(text("UPDATE propostas SET atualizado_por = COALESCE(NULLIF(atualizado_por, ''), criado_por, '') WHERE COALESCE(atualizado_por, '') = ''"))
             conn.execute(text(
                 "INSERT INTO aux_listas_gerais (categoria, valor) VALUES ('CARENCIA', 'SIM (1 ano)') "
                 "ON CONFLICT (categoria, valor) DO NOTHING"
@@ -879,6 +883,8 @@ def excluir_propostas_historico_db(lista_ids, apagar_clientes_orfaos=False):
     if pid_aberto and int(pid_aberto) in ids_limpos:
         st.session_state["proposta_id_edicao"] = None
         st.session_state["proposta_criado_por"] = ""
+        st.session_state["proposta_atualizado_em"] = ""
+        st.session_state["proposta_atualizado_por"] = ""
         st.session_state["_ultimo_hash_salvo"] = ""
 
     detalhes_log = (
@@ -976,6 +982,31 @@ if SISTEMA_ATUAL.get("modo_manutencao") and not eh_admin_master(usuario_atual):
 # ============================================================================
 def apenas_digitos(valor):
     return re.sub(r"\D", "", str(valor or ""))
+
+
+def fmt_dt_brasilia(valor, com_segundos=False):
+    """Converte timestamp (UTC do PostgreSQL ou tz-aware) para Horário de Brasília (UTC-3)."""
+    if valor is None or pd.isna(valor):
+        return ""
+    try:
+        dt_v = pd.to_datetime(valor)
+        if pd.isna(dt_v):
+            return ""
+        if dt_v.tzinfo is None:
+            dt_v = dt_v.tz_localize("UTC")
+        dt_br = dt_v.tz_convert(FUSO_BRASILIA)
+        return dt_br.strftime("%d/%m/%Y %H:%M:%S" if com_segundos else "%d/%m/%Y %H:%M")
+    except Exception:
+        return str(valor)
+
+
+def fmt_usuario_historico(email_val, nome_val=""):
+    """Exibe 'Nome (email)' quando o nome estiver cadastrado, ou apenas o e-mail."""
+    em = str(email_val or "").strip().lower()
+    nm = str(nome_val or "").strip()
+    if nm and em and nm.lower() != em:
+        return f"{nm} ({em})"
+    return nm or em
 
 
 def validar_cpf_cnpj(valor, permitir_vazio=False, somente_cpf=False, somente_cnpj=False):
@@ -1251,6 +1282,8 @@ def inicializar_estado_proposta():
     padrao = {
         "proposta_id_edicao": None,
         "proposta_criado_por": None,
+        "proposta_atualizado_em": "",
+        "proposta_atualizado_por": "",
         "desconto_liberado_por_admin": False,
         "auto_save_ativo": bool(SISTEMA_ATUAL.get("auto_save_padrao", True)),
         "_ultimo_hash_salvo": None,
@@ -1706,7 +1739,14 @@ def cb_carregar_proposta(proposta_id):
     """Carrega uma proposta salva do histórico para edição ou reimpressão."""
     with engine.connect() as conn:
         row = conn.execute(
-            text("SELECT * FROM propostas WHERE id = :pid"),
+            text("""
+                SELECT p.*,
+                       COALESCE(u_upd.nome, '') AS atualizado_por_nome
+                FROM propostas p
+                LEFT JOIN usuarios_sistema u_upd
+                       ON LOWER(u_upd.email) = LOWER(COALESCE(NULLIF(p.atualizado_por, ''), p.criado_por))
+                WHERE p.id = :pid
+            """),
             {"pid": int(proposta_id)},
         ).mappings().first()
 
@@ -1717,6 +1757,10 @@ def cb_carregar_proposta(proposta_id):
     limpar_chaves_widgets()
     st.session_state["proposta_id_edicao"] = row["id"]
     st.session_state["proposta_criado_por"] = row.get("criado_por") or ""
+    dt_ult_raw = row.get("atualizado_em") or row.get("criado_em")
+    email_ult_raw = row.get("atualizado_por") or row.get("criado_por") or ""
+    st.session_state["proposta_atualizado_em"] = fmt_dt_brasilia(dt_ult_raw)
+    st.session_state["proposta_atualizado_por"] = fmt_usuario_historico(email_ult_raw, row.get("atualizado_por_nome") or "")
     st.session_state["desconto_liberado_por_admin"] = False
     st.session_state["data_proposta"] = row["data_proposta"]
     st.session_state["local_emissao"] = row["local_emissao"] or EMPRESA_ATUAL["cidade_padrao"]
@@ -2083,6 +2127,7 @@ def salvar_tudo_no_banco(silencioso=False):
             "dados_producao": json.dumps(d["dados_producao"], ensure_ascii=False),
             "renda_bruta_anual": float(d["renda_bruta_anual"] or 0),
             "criado_por": usuario_atual,
+            "atualizado_por": usuario_atual,
         }
 
         pid_edit = st.session_state.get("proposta_id_edicao")
@@ -2138,7 +2183,8 @@ def salvar_tudo_no_banco(silencioso=False):
                         checklist_docs = CAST(:checklist_docs AS jsonb),
                         dados_producao = CAST(:dados_producao AS jsonb),
                         renda_bruta_anual = :renda_bruta_anual,
-                        atualizado_em = NOW()
+                        atualizado_em = NOW(),
+                        atualizado_por = :atualizado_por
                     WHERE id = :pid
                 """),
                 params_prop,
@@ -2159,7 +2205,8 @@ def salvar_tudo_no_banco(silencioso=False):
                         conjuge_avalista_nome, conjuge_avalista_cpf,
                         credito_tipo, credito_valor, beneficio_valor,
                         parcela_consorcio, num_parcelas_consorcio, parecer_agencia,
-                        checklist_docs, dados_producao, renda_bruta_anual, criado_por
+                        checklist_docs, dados_producao, renda_bruta_anual, criado_por,
+                        atualizado_em, atualizado_por
                     ) VALUES (
                         :data_proposta, :local_emissao, :parceiro, :banco_destino, :banco_municipio,
                         :cliente_cpf_cnpj, :propriedade_beneficiada_id, :imovel_beneficiado_texto,
@@ -2173,7 +2220,8 @@ def salvar_tudo_no_banco(silencioso=False):
                         :credito_tipo, :credito_valor, :beneficio_valor,
                         :parcela_consorcio, :num_parcelas_consorcio, :parecer_agencia,
                         CAST(:checklist_docs AS jsonb), CAST(:dados_producao AS jsonb),
-                        :renda_bruta_anual, :criado_por
+                        :renda_bruta_anual, :criado_por,
+                        NOW(), :atualizado_por
                     ) RETURNING id
                 """),
                 params_prop,
@@ -2182,7 +2230,13 @@ def salvar_tudo_no_banco(silencioso=False):
             st.session_state["proposta_criado_por"] = usuario_atual
 
     st.session_state["_ultimo_hash_salvo"] = _calcular_hash_proposta(d)
-    hora_agora = datetime.now(FUSO_BRASILIA).strftime("%H:%M:%S")
+    agora_br = datetime.now(FUSO_BRASILIA)
+    hora_agora = agora_br.strftime("%H:%M:%S")
+    st.session_state["proposta_atualizado_em"] = agora_br.strftime("%d/%m/%Y %H:%M")
+    st.session_state["proposta_atualizado_por"] = fmt_usuario_historico(
+        usuario_atual,
+        st.session_state.get("usuario_nome") or "",
+    )
     st.session_state["_ultimo_autosave_txt"] = f"Proposta #{pid_final} salva às {hora_agora}"
     return pid_final
 
@@ -2295,7 +2349,12 @@ with st.sidebar:
         st.caption(f"🛡️ Perfil: **{perfil_exib_user}**")
 
     if st.session_state.get("proposta_id_edicao"):
-        st.info(f"✏️ Editando Proposta **#{st.session_state['proposta_id_edicao']}**")
+        ult_em_sb = st.session_state.get("proposta_atualizado_em") or ""
+        ult_por_sb = st.session_state.get("proposta_atualizado_por") or ""
+        detalhe_sb = f"\n\n🕒 Última atualização: **{ult_em_sb}**" if ult_em_sb else ""
+        if ult_por_sb:
+            detalhe_sb += f"\n\n👤 Por: `{ult_por_sb}`"
+        st.info(f"✏️ Editando Proposta **#{st.session_state['proposta_id_edicao']}**{detalhe_sb}")
     else:
         st.success("🆕 Nova Proposta")
 
@@ -3230,13 +3289,20 @@ elif aba_ativa == "🗂️ 5. Histórico & Cadastros":
         SELECT p.id, p.data_proposta, c.nome AS cliente, p.cliente_cpf_cnpj AS cpf_cnpj,
                p.banco_destino AS banco, COALESCE(p.banco_municipio, '') AS banco_municipio, p.tipo_servico AS servico,
                p.item_financiado AS item, p.valor_proposto, p.valor_total_os,
-               p.criado_por, p.criado_em
+               p.criado_por, COALESCE(u_cri.nome, '') AS criado_por_nome, p.criado_em,
+               COALESCE(p.atualizado_em, p.criado_em) AS ultima_atualizacao,
+               COALESCE(NULLIF(p.atualizado_por, ''), p.criado_por, '') AS atualizado_por,
+               COALESCE(u_upd.nome, '') AS atualizado_por_nome
         FROM propostas p
         JOIN clientes c ON c.cpf_cnpj = p.cliente_cpf_cnpj
+        LEFT JOIN usuarios_sistema u_cri
+               ON LOWER(u_cri.email) = LOWER(p.criado_por)
+        LEFT JOIN usuarios_sistema u_upd
+               ON LOWER(u_upd.email) = LOWER(COALESCE(NULLIF(p.atualizado_por, ''), p.criado_por))
         WHERE (:busca = '' OR UPPER(c.nome) LIKE :termo OR p.cliente_cpf_cnpj LIKE :termo_num)
           AND (:banco = 'TODOS' OR p.banco_destino = :banco)
-          AND (:ver_todos = TRUE OR LOWER(p.criado_por) = :usuario_atual)
-        ORDER BY p.id DESC
+          AND (:ver_todos = TRUE OR LOWER(p.criado_por) = :usuario_atual OR LOWER(COALESCE(p.atualizado_por, '')) = :usuario_atual)
+        ORDER BY COALESCE(p.atualizado_em, p.criado_em) DESC, p.id DESC
         LIMIT :lim
     """)
     with engine.connect() as conn:
@@ -3260,12 +3326,22 @@ elif aba_ativa == "🗂️ 5. Histórico & Cadastros":
         df_exibir["data_proposta"] = pd.to_datetime(df_exibir["data_proposta"]).dt.strftime("%d/%m/%Y")
         df_exibir["valor_proposto_fmt"] = df_exibir["valor_proposto"].apply(lambda x: fmt_moeda(x))
         df_exibir["valor_total_os_fmt"] = df_exibir["valor_total_os"].apply(lambda x: fmt_moeda(x))
-        df_exibir["criado_em"] = pd.to_datetime(df_exibir["criado_em"]).dt.strftime("%d/%m/%Y %H:%M")
+        df_exibir["criado_por_fmt"] = [
+            fmt_usuario_historico(em, nm)
+            for em, nm in zip(df_exibir["criado_por"], df_exibir["criado_por_nome"])
+        ]
+        df_exibir["criado_em_fmt"] = df_exibir["criado_em"].apply(fmt_dt_brasilia)
+        df_exibir["ultima_atualizacao_fmt"] = df_exibir["ultima_atualizacao"].apply(fmt_dt_brasilia)
+        df_exibir["atualizado_por_fmt"] = [
+            fmt_usuario_historico(em, nm)
+            for em, nm in zip(df_exibir["atualizado_por"], df_exibir["atualizado_por_nome"])
+        ]
 
         df_tabela = df_exibir[[
             "id", "data_proposta", "cliente", "cpf_cnpj", "banco", "banco_municipio",
             "servico", "item", "valor_proposto_fmt", "valor_total_os_fmt",
-            "criado_por", "criado_em",
+            "ultima_atualizacao_fmt", "atualizado_por_fmt",
+            "criado_por_fmt", "criado_em_fmt",
         ]].fillna("").rename(columns={
             "id": "Nº",
             "data_proposta": "Data",
@@ -3277,8 +3353,10 @@ elif aba_ativa == "🗂️ 5. Histórico & Cadastros":
             "item": "Item Financiado",
             "valor_proposto_fmt": "Valor Proposto",
             "valor_total_os_fmt": "Total OS",
-            "criado_por": "Atendente",
-            "criado_em": "Salvo em",
+            "ultima_atualizacao_fmt": "Última Atualização",
+            "atualizado_por_fmt": "Atualizado por",
+            "criado_por_fmt": "Criado por",
+            "criado_em_fmt": "Criado em",
         })
         st.dataframe(df_tabela, use_container_width=True, hide_index=True)
 
