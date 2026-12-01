@@ -1,5 +1,5 @@
 # ============================================================================
-# ARQUIVO: app.py (Versão 20.0 — Regularize Assessoria Rural)
+# ARQUIVO: app.py (Versão 21.0 — Regularize Assessoria Rural)
 # O QUE ESTE ARQUIVO FAZ:
 #   Sistema web multiusuário em Português do Brasil (PT-BR) conectado ao
 #   PostgreSQL (Supabase), com:
@@ -781,19 +781,115 @@ def validar_senha_admin(senha_digitada):
     return False
 
 
+def eh_admin_sistema():
+    """Verdadeiro exclusivamente para ADMIN MASTER ou usuário com perfil ADMIN."""
+    if eh_admin_master(st.session_state.get("usuario_logado")):
+        return True
+    return str(st.session_state.get("usuario_perfil") or "").strip().upper() == "ADMIN"
+
+
+def eh_admin_ou_supervisor():
+    """Verdadeiro exclusivamente para ADMIN MASTER, ADMIN ou SUPERVISOR."""
+    if eh_admin_sistema():
+        return True
+    return str(st.session_state.get("usuario_perfil") or "").strip().upper() == "SUPERVISOR"
+
+
 def tem_permissao(chave):
     """Verifica se o usuário logado possui determinada autorização."""
     if eh_admin_master(st.session_state.get("usuario_logado")):
         return True
     if st.session_state.get("usuario_perfil") == "ADMIN":
         return True
+    if chave == "aplicar_desconto_os":
+        if not eh_admin_ou_supervisor():
+            return False
     perms = st.session_state.get("usuario_permissoes") or {}
     return bool(perms.get(chave, False))
 
 
 def pode_dar_desconto_os():
-    """Verdadeiro se o usuário tem autorização de desconto OU se o Admin liberou por senha nesta proposta."""
-    return tem_permissao("aplicar_desconto_os") or bool(st.session_state.get("desconto_liberado_por_admin", False))
+    """
+    Verdadeiro EXCLUSIVAMENTE para Admins (Master ou Operacional) e Supervisores.
+    Atendentes e outros perfis nunca têm acesso aos campos de desconto na Ordem de Serviço.
+    """
+    if eh_admin_sistema():
+        return True
+    if str(st.session_state.get("usuario_perfil") or "").strip().upper() == "SUPERVISOR":
+        perms = st.session_state.get("usuario_permissoes") or {}
+        return bool(perms.get("aplicar_desconto_os", True))
+    return False
+
+
+def excluir_propostas_historico_db(lista_ids, apagar_clientes_orfaos=False):
+    """
+    Apaga uma ou mais propostas do Histórico no PostgreSQL.
+    TRAVA DE SEGURANÇA NO BACKEND: permitida EXCLUSIVAMENTE para Administradores
+    (ADMIN MASTER ou perfil ADMIN). Registra tudo no Log de Auditoria.
+    """
+    if not eh_admin_sistema():
+        raise PermissionError("Apenas Administradores têm permissão para apagar dados do histórico.")
+
+    ids_limpos = sorted({int(i) for i in (lista_ids or []) if i is not None})
+    if not ids_limpos:
+        return 0, 0
+
+    clientes_afetados = set()
+    resumo_auditoria = []
+    qtd_propostas_apagadas = 0
+    qtd_clientes_apagados = 0
+
+    with engine.begin() as conn:
+        for pid in ids_limpos:
+            row_info = conn.execute(
+                text("""
+                    SELECT p.id, p.cliente_cpf_cnpj, COALESCE(c.nome, '') AS cliente_nome,
+                           COALESCE(p.banco_destino, '') AS banco, COALESCE(p.valor_proposto, 0) AS valor
+                    FROM propostas p
+                    LEFT JOIN clientes c ON c.cpf_cnpj = p.cliente_cpf_cnpj
+                    WHERE p.id = :pid
+                """),
+                {"pid": pid},
+            ).mappings().first()
+            if not row_info:
+                continue
+
+            conn.execute(text("DELETE FROM propostas WHERE id = :pid"), {"pid": pid})
+            qtd_propostas_apagadas += 1
+            cpf_r = str(row_info["cliente_cpf_cnpj"] or "").strip()
+            if cpf_r:
+                clientes_afetados.add(cpf_r)
+            resumo_auditoria.append(
+                f"#{pid} ({row_info['cliente_nome'] or cpf_r} | {row_info['banco'] or 'S/Banco'} | {fmt_moeda(row_info['valor']) or 'R$ 0,00'})"
+            )
+
+        if apagar_clientes_orfaos and clientes_afetados:
+            for cpf_c in clientes_afetados:
+                restantes = conn.execute(
+                    text("SELECT COUNT(*) FROM propostas WHERE cliente_cpf_cnpj = :cpf"),
+                    {"cpf": cpf_c},
+                ).scalar() or 0
+                if int(restantes) == 0:
+                    conn.execute(text("DELETE FROM propriedades WHERE cliente_cpf_cnpj = :cpf"), {"cpf": cpf_c})
+                    conn.execute(text("DELETE FROM clientes WHERE cpf_cnpj = :cpf"), {"cpf": cpf_c})
+                    qtd_clientes_apagados += 1
+
+    # Se a proposta aberta em edição foi apagada, limpa o ID ativo da sessão
+    pid_aberto = st.session_state.get("proposta_id_edicao")
+    if pid_aberto and int(pid_aberto) in ids_limpos:
+        st.session_state["proposta_id_edicao"] = None
+        st.session_state["proposta_criado_por"] = ""
+        st.session_state["_ultimo_hash_salvo"] = ""
+
+    detalhes_log = (
+        f"Excluídas {qtd_propostas_apagadas} proposta(s): "
+        + "; ".join(resumo_auditoria[:15])
+        + (" ..." if len(resumo_auditoria) > 15 else "")
+    )
+    if qtd_clientes_apagados:
+        detalhes_log += f" | Clientes órfãos removidos: {qtd_clientes_apagados}"
+    registrar_auditoria("EXCLUIR_HISTORICO", detalhes_log)
+    return qtd_propostas_apagadas, qtd_clientes_apagados
 
 
 def verificar_login():
@@ -1818,8 +1914,25 @@ def salvar_tudo_no_banco(silencioso=False):
         return None
 
     if not pode_dar_desconto_os():
-        definir_campo("faixa_honorario_idx", 2, atualizar_widget=False)
-        definir_campo("desconto_extra", None, atualizar_widget=False)
+        if pid_edit_check:
+            try:
+                with engine.connect() as conn_desc:
+                    row_desc = conn_desc.execute(
+                        text("SELECT faixa_honorario_idx, desconto_extra FROM propostas WHERE id = :pid"),
+                        {"pid": int(pid_edit_check)},
+                    ).mappings().first()
+                if row_desc:
+                    definir_campo("faixa_honorario_idx", int(row_desc["faixa_honorario_idx"] or 2), atualizar_widget=False)
+                    definir_campo("desconto_extra", num_float_ou_none(row_desc["desconto_extra"]), atualizar_widget=False)
+                else:
+                    definir_campo("faixa_honorario_idx", 2, atualizar_widget=False)
+                    definir_campo("desconto_extra", None, atualizar_widget=False)
+            except Exception:
+                definir_campo("faixa_honorario_idx", 2, atualizar_widget=False)
+                definir_campo("desconto_extra", None, atualizar_widget=False)
+        else:
+            definir_campo("faixa_honorario_idx", 2, atualizar_widget=False)
+            definir_campo("desconto_extra", None, atualizar_widget=False)
 
     d = montar_dicionario_proposta()
     ok_cpf, msg_cpf, _ = validar_cpf_cnpj(d["cliente_cpf"], permitir_vazio=False)
@@ -2872,10 +2985,18 @@ elif aba_ativa == "🌱 2. Análise Produtiva":
 # ----------------------------------------------------------------------------
 elif aba_ativa == "🧾 3. Ordem de Serviço & LGPD":
     st.subheader("🧾 Ordem de Serviço")
-    st.caption(
-        "Configure abaixo a faixa de honorários, eventuais descontos ou acréscimos e a forma de pagamento. "
-        "Na impressão, o cliente verá apenas o Subtotal, a porcentagem de Desconto concedida e o Total a Pagar."
-    )
+    liberado_desconto = pode_dar_desconto_os()
+
+    if liberado_desconto:
+        st.caption(
+            "Configure abaixo a faixa de honorários, eventuais descontos ou acréscimos e a forma de pagamento. "
+            "Na impressão, o cliente verá apenas o Subtotal, a porcentagem de Desconto concedida e o Total a Pagar."
+        )
+    else:
+        st.caption(
+            "Configure abaixo eventuais acréscimos e a forma de pagamento da Ordem de Serviço. "
+            "Os honorários seguem a tabela padrão do escritório."
+        )
 
     st.text_area(
         "Descrição do Serviço (preenchida automaticamente pela Linha + Serviço escolhidos na Aba 1):",
@@ -2885,57 +3006,63 @@ elif aba_ativa == "🧾 3. Ordem de Serviço & LGPD":
         height=95,
     )
 
-    liberado_desconto = pode_dar_desconto_os()
-    if not liberado_desconto:
-        definir_campo("faixa_honorario_idx", 2)
-        definir_campo("desconto_extra", None)
+    if liberado_desconto:
+        # Visível EXCLUSIVAMENTE para Admins (Master / Operacional) e Supervisores
+        os1, os2, os3 = st.columns([2.2, 1.1, 1.1])
+        opcoes_faixa_chaves = sorted(
+            list(FAIXAS_HONORARIOS_ATUAL.keys()),
+            key=lambda k: chave_alfabetica_ptbr(FAIXAS_HONORARIOS_ATUAL[k]["rotulo"]),
+        )
+        os1.selectbox(
+            "Faixa de Honorários (Define a porcentagem de desconto)",
+            options=opcoes_faixa_chaves,
+            format_func=lambda k: FAIXAS_HONORARIOS_ATUAL[k]["rotulo"],
+            key=preparar_widget_lista("faixa_honorario_idx", opcoes_faixa_chaves),
+            on_change=cb_sync_campo,
+            args=("faixa_honorario_idx",),
+        )
+        os2.text_input(
+            "Desconto Extra Manual (R$)",
+            key=preparar_widget_moeda("desconto_extra"),
+            on_change=cb_sync_campo,
+            args=("desconto_extra", False, True),
+            placeholder="Ex.: 500,00",
+        )
+        os3.text_input(
+            "Acréscimos (R$)",
+            key=preparar_widget_moeda("acrescimos"),
+            on_change=cb_sync_campo,
+            args=("acrescimos", False, True),
+            placeholder="Ex.: 500,00",
+        )
+    else:
+        # Atendentes e outros perfis NÃO visualizam nem acessam campos de desconto
+        if not st.session_state.get("proposta_id_edicao"):
+            definir_campo("faixa_honorario_idx", 2, atualizar_widget=False)
+            definir_campo("desconto_extra", None, atualizar_widget=False)
 
-    os1, os2, os3 = st.columns([2.2, 1.1, 1.1])
-    opcoes_faixa_chaves = sorted(
-        list(FAIXAS_HONORARIOS_ATUAL.keys()),
-        key=lambda k: chave_alfabetica_ptbr(FAIXAS_HONORARIOS_ATUAL[k]["rotulo"]),
-    )
-    os1.selectbox(
-        "Faixa de Honorários (Define a porcentagem de desconto)",
-        options=opcoes_faixa_chaves,
-        format_func=lambda k: FAIXAS_HONORARIOS_ATUAL[k]["rotulo"],
-        key=preparar_widget_lista("faixa_honorario_idx", opcoes_faixa_chaves),
-        on_change=cb_sync_campo,
-        args=("faixa_honorario_idx",),
-        disabled=not liberado_desconto,
-    )
-    os2.text_input(
-        "Desconto Extra Manual (R$)",
-        key=preparar_widget_moeda("desconto_extra"),
-        on_change=cb_sync_campo,
-        args=("desconto_extra", False, True),
-        placeholder="Ex.: 500,00",
-        disabled=not liberado_desconto,
-    )
-    os3.text_input(
-        "Acréscimos (R$)",
-        key=preparar_widget_moeda("acrescimos"),
-        on_change=cb_sync_campo,
-        args=("acrescimos", False, True),
-        placeholder="Ex.: 500,00",
-    )
+        os_ac, os_fp = st.columns([1.2, 2.8])
+        os_ac.text_input(
+            "Acréscimos (R$)",
+            key=preparar_widget_moeda("acrescimos"),
+            on_change=cb_sync_campo,
+            args=("acrescimos", False, True),
+            placeholder="Ex.: 500,00",
+        )
+        os_fp.text_input(
+            "Forma de Pagamento",
+            key=preparar_widget("forma_pagamento"),
+            on_change=cb_sync_campo,
+            args=("forma_pagamento",),
+        )
 
-    if not tem_permissao("aplicar_desconto_os"):
-        if st.session_state.get("desconto_liberado_por_admin"):
-            st.success("🔓 Desconto na Ordem de Serviço liberado pelo Administrador para esta proposta.")
-        else:
-            with st.expander("🔑 Precisa conceder desconto? Liberação pontual com senha do Administrador"):
-                with st.form("form_liberar_desconto_admin", clear_on_submit=True):
-                    senha_adm_desc = st.text_input("Senha do Administrador", type="password")
-                    if st.form_submit_button("🔓 Liberar Desconto nesta Proposta"):
-                        if validar_senha_admin(senha_adm_desc):
-                            st.session_state["desconto_liberado_por_admin"] = True
-                            st.success("✅ Desconto liberado pelo Administrador!")
-                            st.rerun()
-                        else:
-                            st.error("❌ Senha do Administrador inválida.")
-
-    st.text_input("Forma de Pagamento", key=preparar_widget("forma_pagamento"), on_change=cb_sync_campo, args=("forma_pagamento",))
+    if liberado_desconto:
+        st.text_input(
+            "Forma de Pagamento",
+            key=preparar_widget("forma_pagamento"),
+            on_change=cb_sync_campo,
+            args=("forma_pagamento",),
+        )
 
     # Painel financeiro espaçoso e bem organizado
     d_calc = montar_dicionario_proposta()
@@ -2959,10 +3086,13 @@ elif aba_ativa == "🧾 3. Ordem de Serviço & LGPD":
         r1b.markdown(f"**Subtotal (Honorários {fmt_pct_br(TAXA_CHEIA_ATUAL * 100)}):**\n\n### {fmt_moeda(d_calc['valor_cheio_os']) or '—'}")
 
         st.divider()
-        r2a, r2b, r2c = st.columns(3)
-        r2a.markdown(f"**Porcentagem de Desconto (sai na OS):**\n\n#### {txt_pct_desc_vis}")
-        r2b.markdown(f"**Desconto em Reais (controle interno):**\n\n#### {('- ' + fmt_moeda(d_calc['desconto'])) if d_calc['desconto'] else '—'}")
-        r2c.markdown(f"**Acréscimos:**\n\n#### {fmt_moeda(d_calc['acrescimos']) or '—'}")
+        if liberado_desconto:
+            r2a, r2b, r2c = st.columns(3)
+            r2a.markdown(f"**Porcentagem de Desconto (sai na OS):**\n\n#### {txt_pct_desc_vis}")
+            r2b.markdown(f"**Desconto em Reais (controle interno):**\n\n#### {('- ' + fmt_moeda(d_calc['desconto'])) if d_calc['desconto'] else '—'}")
+            r2c.markdown(f"**Acréscimos:**\n\n#### {fmt_moeda(d_calc['acrescimos']) or '—'}")
+        else:
+            st.markdown(f"**Acréscimos:**\n\n#### {fmt_moeda(d_calc['acrescimos']) or '—'}")
 
         st.divider()
         st.success(f"### ✅ TOTAL A PAGAR NA ORDEM DE SERVIÇO:  {tot_txt}")
@@ -3072,6 +3202,15 @@ elif aba_ativa == "🖨️ 4. Imprimir / PDFs (P&B)":
 # ----------------------------------------------------------------------------
 elif aba_ativa == "🗂️ 5. Histórico & Cadastros":
     st.subheader("🗂️ Histórico de Propostas Salvas")
+    if st.session_state.get("_msg_hist_acao"):
+        tipo_mh, txt_mh = st.session_state["_msg_hist_acao"]
+        if tipo_mh == "ok":
+            st.success(txt_mh)
+        elif tipo_mh == "warn":
+            st.warning(txt_mh)
+        else:
+            st.error(txt_mh)
+        st.session_state["_msg_hist_acao"] = None
     f1, f2, f3 = st.columns([2, 1.5, 1])
     busca_hist = f1.text_input("Filtrar por Nome ou CPF/CNPJ:", placeholder="")
     banco_hist = f2.selectbox("Filtrar por Banco:", ["TODOS"] + ordenar_alfabetico_ptbr(listas_cat["BANCO"]))
@@ -3167,6 +3306,129 @@ elif aba_ativa == "🗂️ 5. Histórico & Cadastros":
             c_exp.caption("🔒 Exportação em Excel restrita ao Admin/Supervisor.")
     else:
         st.info("Nenhuma proposta salva encontrada para os filtros informados.")
+
+    # ========================================================================
+    # EXCLUSÃO DE DADOS DO HISTÓRICO (ACESSO EXCLUSIVO PARA ADMINISTRADORES)
+    # ========================================================================
+    if eh_admin_sistema() and not df_hist.empty:
+        st.divider()
+        with st.expander("🗑️ Apagar Dados do Histórico (Acesso Exclusivo de Administradores)", expanded=False):
+            st.warning(
+                "⚠️ **Atenção (Somente Administradores):** A exclusão remove permanentemente as propostas "
+                "selecionadas do banco de dados PostgreSQL e fica registrada no **Log de Auditoria**."
+            )
+
+            tab_del_sel, tab_del_lote = st.tabs([
+                "🎯 Apagar Propostas Selecionadas",
+                "🧹 Limpar por Cliente ou Data Limite",
+            ])
+
+            with tab_del_sel:
+                with st.form("form_admin_excluir_propostas_sel", clear_on_submit=True):
+                    sel_excluir = st.multiselect(
+                        "Selecione uma ou mais propostas do histórico para apagar:",
+                        options=chaves_props_ord,
+                        placeholder="Escolha as propostas que deseja excluir...",
+                    )
+                    apagar_cli_orfao_1 = st.checkbox(
+                        "Também apagar o cadastro do cliente (e imóveis) caso ele não tenha nenhuma outra proposta salva",
+                        value=False,
+                    )
+                    conf_del_1 = st.checkbox("Confirmo que desejo excluir permanentemente a(s) proposta(s) selecionada(s).")
+                    senha_adm_del_1 = st.text_input(
+                        "🔑 Senha do Administrador (obrigatória para excluir) *",
+                        type="password",
+                    )
+                    if st.form_submit_button("🗑️ Apagar Proposta(s) Selecionada(s)", type="primary", use_container_width=True):
+                        if not sel_excluir:
+                            st.error("❌ Selecione pelo menos uma proposta para excluir.")
+                        elif not conf_del_1:
+                            st.error("❌ Marque a caixa de confirmação antes de excluir.")
+                        elif not validar_senha_admin(senha_adm_del_1):
+                            st.error("❌ Senha do Administrador incorreta! Nenhum dado foi apagado.")
+                        else:
+                            ids_del = [op_props[k] for k in sel_excluir if k in op_props]
+                            n_prop, n_cli = excluir_propostas_historico_db(ids_del, apagar_clientes_orfaos=apagar_cli_orfao_1)
+                            msg_ok = f"🗑️ {n_prop} proposta(s) apagada(s) do histórico com sucesso!"
+                            if n_cli:
+                                msg_ok += f" ({n_cli} cadastro(s) de cliente sem outras propostas também removido(s))."
+                            st.session_state["_msg_hist_acao"] = ("ok", msg_ok)
+                            st.rerun()
+
+            with tab_del_lote:
+                modo_lote = st.radio(
+                    "Critério para limpeza em lote:",
+                    options=["Por Cliente Específico", "Por Data (até uma data limite)"],
+                    horizontal=True,
+                    key="adm_hist_modo_lote",
+                )
+
+                ids_lote_preview = []
+                desc_lote_preview = ""
+                if modo_lote == "Por Cliente Específico":
+                    clientes_hist_map = {}
+                    for _, rh in df_hist.iterrows():
+                        rot_cli = f"{rh['cliente']} | {fmt_doc(rh['cpf_cnpj'])}"
+                        clientes_hist_map[rot_cli] = str(rh["cpf_cnpj"])
+                    cli_del_ord = [""] + ordenar_alfabetico_ptbr(list(clientes_hist_map.keys()))
+                    cli_del_sel = st.selectbox(
+                        "Selecione o cliente para apagar TODAS as propostas dele no histórico:",
+                        options=cli_del_ord,
+                        key="adm_hist_cli_del_sel",
+                    )
+                    if cli_del_sel:
+                        cpf_alvo_del = clientes_hist_map[cli_del_sel]
+                        with engine.connect() as conn:
+                            rows_c_del = conn.execute(
+                                text("SELECT id FROM propostas WHERE cliente_cpf_cnpj = :cpf ORDER BY id"),
+                                {"cpf": cpf_alvo_del},
+                            ).fetchall()
+                        ids_lote_preview = [int(r[0]) for r in rows_c_del]
+                        desc_lote_preview = f"todas as **{len(ids_lote_preview)} proposta(s)** de **{cli_del_sel}**"
+                else:
+                    dt_lim_del = st.date_input(
+                        "Apagar todas as propostas com data igual ou anterior a:",
+                        value=date.today() - timedelta(days=30),
+                        format="DD/MM/YYYY",
+                        key="adm_hist_dt_lim_del",
+                    )
+                    with engine.connect() as conn:
+                        rows_dt_del = conn.execute(
+                            text("SELECT id FROM propostas WHERE data_proposta <= :dt ORDER BY id"),
+                            {"dt": dt_lim_del},
+                        ).fetchall()
+                    ids_lote_preview = [int(r[0]) for r in rows_dt_del]
+                    desc_lote_preview = f"**{len(ids_lote_preview)} proposta(s)** com data até **{dt_lim_del.strftime('%d/%m/%Y')}**"
+
+                if ids_lote_preview:
+                    st.info(f"🔎 Prévia da limpeza: serão removidas {desc_lote_preview}.")
+                else:
+                    st.caption("Nenhuma proposta encontrada para o critério selecionado.")
+
+                with st.form("form_admin_excluir_propostas_lote", clear_on_submit=True):
+                    apagar_cli_orfao_2 = st.checkbox(
+                        "Também apagar o cadastro do(s) cliente(s) e imóveis caso não restem outras propostas",
+                        value=False,
+                    )
+                    conf_del_2 = st.checkbox("Confirmo que revisei a prévia acima e desejo apagar esses registros permanentemente.")
+                    senha_adm_del_2 = st.text_input(
+                        "🔑 Senha do Administrador (obrigatória para confirmar) *",
+                        type="password",
+                    )
+                    if st.form_submit_button("🧹 Confirmar Limpeza do Histórico", type="primary", use_container_width=True):
+                        if not ids_lote_preview:
+                            st.warning("Não há propostas correspondentes ao critério selecionado.")
+                        elif not conf_del_2:
+                            st.error("❌ Marque a caixa de confirmação antes de apagar.")
+                        elif not validar_senha_admin(senha_adm_del_2):
+                            st.error("❌ Senha do Administrador incorreta! Nenhum dado foi apagado.")
+                        else:
+                            n_prop, n_cli = excluir_propostas_historico_db(ids_lote_preview, apagar_clientes_orfaos=apagar_cli_orfao_2)
+                            msg_ok = f"🧹 Limpeza concluída: {n_prop} proposta(s) apagada(s) do histórico!"
+                            if n_cli:
+                                msg_ok += f" ({n_cli} cadastro(s) de cliente sem outras propostas também removido(s))."
+                            st.session_state["_msg_hist_acao"] = ("ok", msg_ok)
+                            st.rerun()
 
     st.divider()
     st.subheader("🏢 Cadastrar Nova Contabilidade")
@@ -3447,6 +3709,9 @@ elif aba_ativa == "🔐 6. Administração (Usuários)" and eh_admin_painel:
                 elif chave_p == "gerenciar_usuarios" and not eh_master_painel:
                     st.checkbox(desc_p + " (somente Admin Master)", value=False, disabled=True, key=f"adm_new_p_{perfil_novo}_{chave_p}")
                     perms_escolhidas_novo[chave_p] = False
+                elif chave_p == "aplicar_desconto_os" and perfil_novo not in ("ADMIN", "SUPERVISOR"):
+                    st.checkbox(desc_p + " (somente Admin e Supervisor)", value=False, disabled=True, key=f"adm_new_p_{perfil_novo}_{chave_p}")
+                    perms_escolhidas_novo[chave_p] = False
                 else:
                     perms_escolhidas_novo[chave_p] = st.checkbox(
                         desc_p,
@@ -3584,6 +3849,9 @@ elif aba_ativa == "🔐 6. Administração (Usuários)" and eh_admin_painel:
                         if trava_admin:
                             st.checkbox(desc_p, value=True, disabled=True, key=f"adm_ed_{email_sel}_{perfil_edit}_{chave_p}")
                             perms_edit_marcadas[chave_p] = True
+                        elif chave_p == "aplicar_desconto_os" and perfil_edit not in ("ADMIN", "SUPERVISOR"):
+                            st.checkbox(desc_p + " (somente Admin e Supervisor)", value=False, disabled=True, key=f"adm_ed_{email_sel}_{perfil_edit}_{chave_p}")
+                            perms_edit_marcadas[chave_p] = False
                         else:
                             perms_edit_marcadas[chave_p] = st.checkbox(
                                 desc_p,

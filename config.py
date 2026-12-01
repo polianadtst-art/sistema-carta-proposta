@@ -1,5 +1,5 @@
 # ============================================================================
-# ARQUIVO: config.py (Versão 20.0 — Regularize Assessoria Rural)
+# ARQUIVO: config.py (Versão 21.0 — Regularize Assessoria Rural)
 # O QUE ESTE ARQUIVO FAZ:
 #   Centraliza TODAS as configurações da Regularize Assessoria Rural com
 #   todas as listas selecionáveis organizadas em ORDEM ALFABÉTICA (A–Z, PT-BR):
@@ -702,7 +702,7 @@ CONFIG_SISTEMA_PADRAO = {
 
 PERMISSOES_DESCRICAO = {
     'criar_editar_proposta': 'Criar e editar propostas / clientes / análise produtiva',
-    'aplicar_desconto_os': 'Conceder desconto na Ordem de Serviço (faixa abaixo da taxa cheia ou desconto manual)',
+    'aplicar_desconto_os': 'Conceder desconto na Ordem de Serviço (visível exclusivamente para Admin e Supervisor)',
     'gerar_pdf': 'Gerar e baixar PDFs (pacotes bancários, documentos avulsos e checklist)',
     'ver_historico_todos': 'Ver propostas de TODA a equipe no Histórico (desmarcado = vê apenas as próprias)',
     'editar_proposta_outros': 'Abrir e editar propostas criadas por outros atendentes',
@@ -726,7 +726,7 @@ PERFIS_AUTORIZACAO = {
         },
     },
     'ATENDENTE': {
-        'rotulo': 'Atendente Padrão (Cria propostas e PDFs; desconto só com liberação do Admin)',
+        'rotulo': 'Atendente Padrão (Cria propostas e PDFs; sem acesso a descontos na OS)',
         'permissoes': {
             'criar_editar_proposta': True,
             'aplicar_desconto_os': False,
