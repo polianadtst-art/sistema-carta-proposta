@@ -1,5 +1,5 @@
 # ============================================================================
-# ARQUIVO: app.py (Versão 24.0 — Regularize Assessoria Rural)
+# ARQUIVO: app.py (Versão 25.0 — Regularize Assessoria Rural)
 # O QUE ESTE ARQUIVO FAZ:
 #   Sistema web multiusuário em Português do Brasil (PT-BR) conectado ao
 #   PostgreSQL (Supabase), com:
@@ -2379,6 +2379,43 @@ with st.sidebar:
         st.warning("🔒 Modo Somente Consulta")
 
     st.divider()
+    with st.expander("✏️ Alterar Meu Nome"):
+        with st.form("form_alterar_proprio_nome"):
+            novo_nome_prop = st.text_input(
+                "Nome de exibição *",
+                value=nome_exib_user,
+                max_chars=120,
+                placeholder="Ex.: Maria Silva",
+                help="Este nome aparece na barra lateral, no Histórico (Criado por / Atualizado por) e na lista da equipe.",
+            )
+            if st.form_submit_button("💾 Atualizar Nome", use_container_width=True):
+                nome_limpo = normalizar_espacos(novo_nome_prop)
+                nome_anterior = str(st.session_state.get("usuario_nome") or "").strip()
+                if len(nome_limpo) < 2:
+                    st.error("❌ Informe um nome válido com pelo menos 2 caracteres.")
+                elif nome_limpo == nome_anterior:
+                    st.info("O nome digitado já é o seu nome atual.")
+                else:
+                    with engine.begin() as conn:
+                        conn.execute(
+                            text("""
+                                UPDATE usuarios_sistema
+                                SET nome = :n, atualizado_em = NOW()
+                                WHERE LOWER(email) = :e
+                            """),
+                            {"n": nome_limpo, "e": usuario_atual.lower()},
+                        )
+                    st.session_state["usuario_nome"] = nome_limpo
+                    if usuario_atual.lower() in str(st.session_state.get("proposta_atualizado_por") or "").lower():
+                        st.session_state["proposta_atualizado_por"] = fmt_usuario_historico(usuario_atual, nome_limpo)
+                    limpar_cache_form_admin_usuario(usuario_atual)
+                    registrar_auditoria(
+                        "ALTERAR_PROPRIO_NOME",
+                        f"{usuario_atual}: '{nome_anterior}' -> '{nome_limpo}'",
+                    )
+                    st.session_state["_toast_autosave"] = f"✅ Nome atualizado para '{nome_limpo}'!"
+                    st.rerun()
+
     with st.expander("🔑 Alterar Minha Senha"):
         with st.form("form_alterar_propria_senha", clear_on_submit=True):
             s_atual = st.text_input("Senha atual *", type="password")
