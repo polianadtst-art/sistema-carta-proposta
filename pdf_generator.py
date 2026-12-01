@@ -1,5 +1,5 @@
 # ============================================================================
-# ARQUIVO: pdf_generator.py (Versão 25.0 — Regularize Assessoria Rural)
+# ARQUIVO: pdf_generator.py (Versão 26.0 — Regularize Assessoria Rural)
 # O QUE ESTE ARQUIVO FAZ:
 #   Gera TODOS os 23 documentos oficiais em PDF (100% Preto e Branco):
 #   - Margens confortáveis (1,4 cm nas laterais e 1,3 cm no topo/rodapé)
@@ -144,6 +144,100 @@ def fmt_moeda(valor, vazio_se_zero=True):
 def fmt_input_moeda_br(valor):
     """Formata valor monetário no padrão brasileiro COM R$ para campos de tela: ex. 'R$ 10.000,00'. Vazio/zero -> ''."""
     return fmt_moeda(valor, vazio_se_zero=True)
+
+
+def _extenso_ate_999(n):
+    unidades = [
+        "", "um", "dois", "três", "quatro", "cinco", "seis", "sete", "oito", "nove",
+        "dez", "onze", "doze", "treze", "quatorze", "quinze", "dezesseis", "dezessete", "dezoito", "dezenove",
+    ]
+    dezenas = ["", "", "vinte", "trinta", "quarenta", "cinquenta", "sessenta", "setenta", "oitenta", "noventa"]
+    centenas = [
+        "", "cento", "duzentos", "trezentos", "quatrocentos",
+        "quinhentos", "seiscentos", "setecentos", "oitocentos", "novecentos",
+    ]
+    n = int(n)
+    if n == 0:
+        return ""
+    if n == 100:
+        return "cem"
+    c = n // 100
+    r = n % 100
+    partes = []
+    if c:
+        partes.append(centenas[c])
+    if r:
+        if r < 20:
+            partes.append(unidades[r])
+        else:
+            d_v = r // 10
+            u_v = r % 10
+            partes.append(dezenas[d_v] + (f" e {unidades[u_v]}" if u_v else ""))
+    return " e ".join(partes)
+
+
+def _inteiro_por_extenso(n):
+    n = int(n)
+    if n == 0:
+        return "zero"
+    grupos_def = [
+        (1_000_000_000, "bilhão", "bilhões"),
+        (1_000_000, "milhão", "milhões"),
+        (1_000, "mil", "mil"),
+        (1, "", ""),
+    ]
+    partes = []
+    resto = n
+    for div, sing, plur in grupos_def:
+        q = resto // div
+        resto %= div
+        if not q:
+            continue
+        if div == 1_000 and q == 1:
+            partes.append((div, q, "mil"))
+        elif div == 1:
+            partes.append((div, q, _extenso_ate_999(q)))
+        else:
+            suf = sing if q == 1 else plur
+            partes.append((div, q, f"{_extenso_ate_999(q)} {suf}"))
+
+    texto = ""
+    for i, (div, q, txt) in enumerate(partes):
+        if i == 0:
+            texto = txt
+        else:
+            if div == 1 and (q < 100 or q % 100 == 0):
+                texto += " e " + txt
+            elif i == len(partes) - 1 and div == 1_000 and q < 100:
+                texto += " e " + txt
+            else:
+                texto += ", " + txt
+    return texto
+
+
+def valor_por_extenso_br(valor):
+    """Converte valor numérico (ex.: 2150.50) para 'dois mil, cento e cinquenta reais e cinquenta centavos'."""
+    v = parse_moeda_br(valor)
+    if v is None:
+        return "zero reais"
+    v = abs(round(float(v), 2))
+    reais = int(v)
+    centavos = int(round((v - reais) * 100))
+    if centavos == 100:
+        reais += 1
+        centavos = 0
+
+    partes = []
+    if reais > 0:
+        ext_r = _inteiro_por_extenso(reais)
+        if reais >= 1_000_000 and reais % 1_000_000 == 0:
+            partes.append(f"{ext_r} de reais")
+        else:
+            partes.append(f"{ext_r} {'real' if reais == 1 else 'reais'}")
+    if centavos > 0:
+        ext_c = _inteiro_por_extenso(centavos)
+        partes.append(f"{ext_c} {'centavo' if centavos == 1 else 'centavos'}")
+    return " e ".join(partes) if partes else "zero reais"
 
 
 def fmt_pct_br(valor_pct):
@@ -547,7 +641,22 @@ def doc_nova_proposta(d, est):
                 Paragraph(f"<b>Cultura:</b> {safe(d.get('cultura'))} &nbsp;|&nbsp; <b>Carência:</b> {safe(d.get('carencia'))}", est["normal"]),
                 Paragraph(f"<b>Valor Proposto:</b> <b>{fmt_moeda(d.get('valor_proposto'))}</b>", est["normal"]),
             ],
-        ], [10.6 * cm, 7.6 * cm], est, pad_v=2.5),
+            [
+                Paragraph(f"<b>Garantia Real:</b> {safe(d.get('garantia_real_tipo'))}", est["compacto"]),
+                Paragraph(
+                    "<b>Imóvel / Matrícula (Garantia):</b> "
+                    + (
+                        f"{safe(d.get('garantia_real_imovel'))} — Mat. {safe(d.get('garantia_real_matricula'))}"
+                        if (safe(d.get("garantia_real_imovel")) and safe(d.get("garantia_real_matricula")))
+                        else (
+                            safe(d.get("garantia_real_imovel"))
+                            or (f"Mat. {safe(d.get('garantia_real_matricula'))}" if safe(d.get("garantia_real_matricula")) else "")
+                        )
+                    ),
+                    est["compacto"],
+                ),
+            ],
+        ], [10.6 * cm, 7.6 * cm], est, pad_v=1.8),
     ]
 
     # DOCUMENTOS (sem traços quando vazio!)
@@ -579,7 +688,7 @@ def doc_nova_proposta(d, est):
         ])
     g_docs = [
         faixa_secao("DOCUMENTOS", est),
-        tabela_pb(linhas_chk, [6.8 * cm, 6.2 * cm, 5.2 * cm], est, cabecalho_cinza=True, pad_v=1.8),
+        tabela_pb(linhas_chk, [6.8 * cm, 6.2 * cm, 5.2 * cm], est, cabecalho_cinza=True, pad_v=1.4),
     ]
 
     # MARGEM CRÉDITO PESSOAL (Opções para marcar X + Valor com R$ apenas + Consórcio melhorado)
@@ -646,19 +755,19 @@ def doc_nova_proposta(d, est):
     ]))
     g_parecer = [faixa_secao("PARECER DA AGÊNCIA BANCÁRIA", est), t_par]
 
-    # ASSINATURAS (GRADE 2x2 SEM TRAÇOS NOS CAMPOS VAZIOS!)
-    def _cel_ass(rotulo, nome="", cpf="", modo_banco=False):
+    # ASSINATURAS (GRADE 2x2 — DADOS OFICIAIS DA REGULARIZE NO LUGAR DA ANÁLISE DO BANCO!)
+    def _cel_ass(rotulo, nome="", cpf="", modo_regularize=False):
         linhas = [
             "<br/>",
             "___________________________________________",
             f"<b>{safe(rotulo)}</b>",
         ]
-        if not modo_banco:
+        if not modo_regularize:
             linhas.append(f"Nome: {safe(nome)}")
             linhas.append(f"CPF/CNPJ: {fmt_doc(cpf)}")
         else:
-            linhas.append("Nome Legível:")
-            linhas.append("Matrícula / Carimbo:")
+            linhas.append(f"{safe(EMPRESA['razao_social'])}")
+            linhas.append(f"CNPJ: {safe(EMPRESA['cnpj'])} | {safe(EMPRESA['telefones'])}")
         return Paragraph("<br/>".join(linhas), est["centro"])
 
     t_ass = Table(
@@ -668,7 +777,7 @@ def doc_nova_proposta(d, est):
                 _cel_ass("Avalista", d.get("avalista_nome"), d.get("avalista_cpf")),
             ],
             [
-                _cel_ass("Análise do Banco (Nome Legível)", modo_banco=True),
+                _cel_ass(EMPRESA["nome_fantasia"], modo_regularize=True),
                 _cel_ass("Cônjuge do Avalista", d.get("conjuge_avalista_nome"), d.get("conjuge_avalista_cpf")),
             ],
         ],
@@ -687,7 +796,7 @@ def doc_nova_proposta(d, est):
     elementos = distribuir_secoes_equilibrado(
         [g_cab, g_cli, g_prop, g_docs, g_margem, g_parecer, g_ass],
         peso_lacunas=[1, 1, 1, 1, 1, 1],
-        max_lacuna_cm=0.55,
+        max_lacuna_cm=0.38,
     )
     return [enquadrar_uma_folha(elementos)]
 
@@ -929,7 +1038,16 @@ def doc_ordem_servico(d, est):
                 Paragraph("<b>PROJETO TÉCNICO</b>", est["normal"]),
                 Paragraph(fmt_moeda(val_cheio), est["direita"]),
             ],
-            ["2", Paragraph("&nbsp;", est["normal"]), ""],
+            [
+                "2",
+                Paragraph(
+                    f"<b>NATUREZA DOS ACRÉSCIMOS / TAXAS ADICIONAIS:</b> {safe(d.get('descricao_acrescimos'))}"
+                    if safe(d.get("descricao_acrescimos"))
+                    else "&nbsp;",
+                    est["compacto"] if safe(d.get("descricao_acrescimos")) else est["normal"],
+                ),
+                "",
+            ],
         ], [1.3 * cm, 13.1 * cm, 3.8 * cm], est, cabecalho_cinza=True, pad_v=4.0),
         Table([
             [
@@ -1065,12 +1183,31 @@ def doc_protecao_dados(d, est):
         f"pode ser recusada ou revogada a qualquer momento pelo e-mail {EMPRESA['email']}, sem prejuízo dos serviços. "
         "A imagem não será divulgada junto com documentos ou dados pessoais desnecessários."
     )
+    p_gov = (
+        "<b>Acesso ao Portal Gov.br (Opcional):</b> Autorizo a equipe da Regularize Assessoria Rural a utilizar as "
+        "credenciais abaixo exclusivamente para consulta, emissão e protocolo de documentos vinculados aos serviços "
+        "contratados (CAF/DAP, CAR, ITR, CCIR, certidões e sistemas oficiais), comprometendo-me a alterar minha senha "
+        "após a conclusão do atendimento."
+    )
+    t_gov = tabela_pb([
+        [
+            Paragraph(f"<b>CPF (Login Gov.br):</b> {fmt_doc(d.get('cliente_cpf'))}", est["normal"]),
+            Paragraph(f"<b>Senha Gov.br:</b> {safe(d.get('senha_gov_br'))}", est["normal"]),
+        ],
+    ], [9.1 * cm, 9.1 * cm], est, pad_v=6.0)
+
     g_corpo = [
-        Paragraph(safe(p2), est["justificado_grande"]),
+        Paragraph(safe(p2), est["justificado_medio"]),
+        Spacer(1, 5),
+        Paragraph(safe(p3), est["justificado_medio"]),
         Spacer(1, 6),
-        Paragraph(safe(p3), est["justificado_grande"]),
-        Spacer(1, 10),
-        Paragraph("[  ]  Li e aceito o tratamento dos meus dados para as finalidades descritas neste termo.", est["normal_bold"]),
+        faixa_secao("CREDENCIAIS DE ACESSO GOV.BR (PARA DOCUMENTAÇÃO DO PROCESSO)", est),
+        tabela_pb([[Paragraph(p_gov, est["justificado_compacto"])]], [LARGURA_UTIL], est, pad_v=4.0),
+        t_gov,
+        Spacer(1, 8),
+        Paragraph("[  ]  Li e aceito o tratamento dos meus dados pessoais e uso de imagem para as finalidades descritas neste termo.", est["normal_bold"]),
+        Spacer(1, 3),
+        Paragraph("[  ]  Autorizo o uso temporário do acesso Gov.br exclusivamente para os serviços contratados.", est["normal_bold"]),
     ]
 
     g_ass = bloco_assinatura_padrao(
@@ -1080,8 +1217,8 @@ def doc_protecao_dados(d, est):
 
     elementos = distribuir_secoes_equilibrado(
         [g_cab, g_p1, g_tab, g_corpo, g_ass],
-        peso_lacunas=[0.8, 0.8, 1.0, 1.6],
-        max_lacuna_cm=1.8,
+        peso_lacunas=[0.6, 0.7, 0.8, 1.2],
+        max_lacuna_cm=1.2,
     )
     return [enquadrar_uma_folha(elementos)]
 
@@ -1244,6 +1381,189 @@ def doc_checklist_documentos(d, est):
         [g_cab, g_id, g_prop, g_imov, g_coob, g_rod],
         peso_lacunas=[0.6, 0.8, 0.8, 0.8, 1.0],
         max_lacuna_cm=0.7,
+    )
+    return [enquadrar_uma_folha(elementos)]
+
+
+# ============================================================================
+# 5C. RECIBO DE PAGAMENTO / QUITAÇÃO (ANEXADO À PROPOSTA FINALIZADA — 1 FOLHA A4)
+#     Gerado nos moldes P&B do sistema com Data de Baixa e Histórico de Pagamento.
+#     Impresso exclusivamente sob demanda quando solicitado pelo usuário.
+# ============================================================================
+def doc_recibo_pagamento(d, est):
+    W = LARGURA_UTIL
+    rec_info = d.get("recibo_anexado") or {}
+    pid = d.get("proposta_id") or rec_info.get("proposta_id") or ""
+    num_rec = safe(rec_info.get("numero_recibo")) or (f"REC-{int(pid):05d}" if str(pid).isdigit() else "REC-00001")
+    data_baixa_raw = rec_info.get("data_baixa") or d.get("data_baixa") or d.get("data_proposta")
+    data_baixa_br = fmt_data_br(data_baixa_raw)
+
+    hist_pag = rec_info.get("historico_pagamento")
+    if hist_pag is None:
+        hist_pag = d.get("historico_pagamento") or []
+
+    total_os_num = parse_moeda_br(rec_info.get("valor_total_os"))
+    if total_os_num is None:
+        total_os_num = parse_moeda_br(d.get("valor_total_os")) or 0.0
+
+    soma_pagos = round(sum((parse_moeda_br(item.get("valor")) or 0.0) for item in hist_pag if isinstance(item, dict)), 2)
+    valor_recibo = soma_pagos if soma_pagos > 0 else total_os_num
+    extenso_recibo = valor_por_extenso_br(valor_recibo)
+
+    subtitulo_rec = f"Recibo Nº {num_rec}" + (f" — Proposta #{pid}" if pid else "") + (f" | Data de Baixa: {data_baixa_br}" if data_baixa_br else "")
+    g_cab = bloco_cabecalho_planilha("RECIBO DE PAGAMENTO / QUITAÇÃO", est, subtitulo_rec)
+
+    g_partes = [
+        faixa_secao("DADOS DO PAGADOR E DO RECEBEDOR", est),
+        tabela_pb([
+            [
+                Paragraph(f"<b>Pagador (Produtor / Cliente):</b> {safe(d.get('cliente_nome'))}", est["normal"]),
+                Paragraph(f"<b>CPF/CNPJ:</b> {fmt_doc(d.get('cliente_cpf'))}", est["normal"]),
+            ],
+            [
+                Paragraph(f"<b>Telefone / WhatsApp:</b> {safe(fmt_telefone(d.get('cliente_telefone')))}", est["normal"]),
+                Paragraph(f"<b>Data de Baixa:</b> <b>{data_baixa_br}</b>", est["normal"]),
+            ],
+            [
+                Paragraph(f"<b>Recebedor:</b> {safe(EMPRESA['razao_social'])}", est["normal"]),
+                Paragraph(f"<b>CNPJ:</b> {safe(EMPRESA['cnpj'])}", est["normal"]),
+            ],
+            [
+                Paragraph(f"<b>Endereço:</b> {safe(EMPRESA['endereco_completo'])}", est["compacto"]),
+                Paragraph(f"<b>Contatos:</b> {safe(EMPRESA['telefones'])}", est["compacto"]),
+            ],
+        ], [11.2 * cm, 7.0 * cm], est, pad_v=3.6),
+    ]
+
+    serv_txt = safe(d.get("tipo_servico"))
+    item_txt = safe(d.get("item_financiado"))
+    serv_full = f"{serv_txt} — {item_txt}" if (serv_txt and item_txt) else (serv_txt or item_txt)
+    banco_txt = safe(d.get("banco_destino"))
+    banco_mun = safe(d.get("banco_municipio"))
+    banco_full = f"{banco_txt} — {banco_mun}" if (banco_txt and banco_mun) else (banco_txt or banco_mun)
+
+    g_ref = [
+        faixa_secao("REFERENTE AOS SERVIÇOS PRESTADOS", est),
+        tabela_pb([
+            [
+                Paragraph(f"<b>Linha / Serviço:</b> {serv_full}", est["normal"]),
+                Paragraph(f"<b>Banco / Cooperativa:</b> {banco_full}", est["normal"]),
+            ],
+            [
+                Paragraph(f"<b>Imóvel Beneficiado:</b> {safe(d.get('imovel_beneficiado_texto'))}", est["normal"]),
+                Paragraph(f"<b>Valor da Operação:</b> {fmt_moeda(d.get('valor_proposto'))}", est["normal"]),
+            ],
+            [
+                Paragraph(f"<b>Valor Total da Ordem de Serviço:</b> <b>{fmt_moeda(total_os_num, vazio_se_zero=False)}</b>", est["normal"]),
+                Paragraph(f"<b>Total Recebido / Quitado:</b> <b>{fmt_moeda(valor_recibo, vazio_se_zero=False)}</b>", est["normal"]),
+            ],
+        ], [10.6 * cm, 7.6 * cm], est, pad_v=3.6),
+    ]
+
+    decl_html = (
+        f"Recebemos de <b>{safe(d.get('cliente_nome')) or '______________________________'}</b>, "
+        f"inscrito(a) no CPF/CNPJ nº <b>{fmt_doc(d.get('cliente_cpf')) or '__________________'}</b>, "
+        f"a importância total de <b>{fmt_moeda(valor_recibo, vazio_se_zero=False)}</b> "
+        f"(<b>{safe(extenso_recibo)}</b>), referente à prestação de serviços de assessoria técnica e "
+        f"instrução de crédito rural descritos na Ordem de Serviço vinculada à Proposta"
+        f"{f' nº {pid}' if pid else ''}, dando-lhe plena, geral e irrevogável quitação dos valores abaixo "
+        f"discriminados na data de baixa de <b>{data_baixa_br or '____/____/________'}</b>."
+    )
+    g_decl = [
+        faixa_secao("DECLARAÇÃO DE RECEBIMENTO E QUITAÇÃO", est),
+        tabela_pb([[Paragraph(decl_html, est["justificado_medio"])]], [W], est, pad_v=6.0),
+    ]
+
+    linhas_pag = [[
+        Paragraph("<b>#</b>", est["centro_bold"]),
+        Paragraph("<b>Data</b>", est["centro_bold"]),
+        Paragraph("<b>Forma de Pagamento</b>", est["normal_bold"]),
+        Paragraph("<b>Observação / Referência</b>", est["normal_bold"]),
+        Paragraph("<b>Valor Pago</b>", est["direita_bold"]),
+    ]]
+    if hist_pag:
+        for idx_p, pg in enumerate(hist_pag, start=1):
+            if not isinstance(pg, dict):
+                continue
+            dt_pg = fmt_data_br(pg.get("data"))
+            frm_pg = safe(pg.get("forma"))
+            obs_pg = safe(pg.get("observacao"))
+            val_pg = fmt_moeda(pg.get("valor"), vazio_se_zero=False)
+            linhas_pag.append([
+                Paragraph(str(idx_p), est["centro"]),
+                Paragraph(dt_pg, est["centro"]),
+                Paragraph(frm_pg, est["normal"]),
+                Paragraph(obs_pg, est["compacto"]),
+                Paragraph(val_pg, est["direita"]),
+            ])
+    else:
+        linhas_pag.append([
+            Paragraph("1", est["centro"]),
+            Paragraph(data_baixa_br, est["centro"]),
+            Paragraph(safe(d.get("forma_pagamento")) or "Quitação integral", est["normal"]),
+            Paragraph("Baixa / Quitação da Ordem de Serviço", est["compacto"]),
+            Paragraph(fmt_moeda(valor_recibo, vazio_se_zero=False), est["direita"]),
+        ])
+
+    linhas_pag.append([
+        Paragraph("", est["normal"]),
+        Paragraph("", est["normal"]),
+        Paragraph("", est["normal"]),
+        Paragraph("<b>TOTAL PAGO / QUITADO</b>", est["direita_bold"]),
+        Paragraph(f"<b>{fmt_moeda(valor_recibo, vazio_se_zero=False)}</b>", est["direita_bold"]),
+    ])
+
+    t_pag = Table(linhas_pag, colWidths=[1.0 * cm, 2.5 * cm, 4.3 * cm, 7.0 * cm, 3.4 * cm])
+    t_pag.setStyle(TableStyle([
+        ("GRID", (0, 0), (-1, -1), 0.55, est["cor_borda"]),
+        ("BACKGROUND", (0, 0), (-1, 0), est["cor_faixa"]),
+        ("BACKGROUND", (0, len(linhas_pag) - 1), (-1, len(linhas_pag) - 1), est["cor_faixa"]),
+        ("SPAN", (0, len(linhas_pag) - 1), (2, len(linhas_pag) - 1)),
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+        ("LEFTPADDING", (0, 0), (-1, -1), 4.5),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 4.5),
+        ("TOPPADDING", (0, 0), (-1, -1), 3.6),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 3.6),
+        ("TEXTCOLOR", (0, 0), (-1, -1), colors.black),
+    ]))
+    g_hist = [faixa_secao("HISTÓRICO DE PAGAMENTOS", est), t_pag]
+
+    loc = safe(d.get("local_emissao")) or EMPRESA["cidade_padrao"]
+    dt_ext = fmt_data_extenso(data_baixa_raw)
+    t_ass_rec = Table([
+        [
+            Paragraph(
+                f"<br/><br/>____________________________________________<br/>"
+                f"<b>{safe(EMPRESA['razao_social'])}</b><br/>"
+                f"CNPJ: {safe(EMPRESA['cnpj'])}<br/>"
+                f"{safe(EMPRESA['telefones'])}",
+                est["centro"],
+            ),
+            Paragraph(
+                f"<br/><br/>____________________________________________<br/>"
+                f"<b>{safe(d.get('cliente_nome')) or 'Produtor / Cliente'}</b><br/>"
+                f"CPF/CNPJ: {fmt_doc(d.get('cliente_cpf'))}<br/>"
+                "Recebi a 2ª via deste Recibo",
+                est["centro"],
+            ),
+        ],
+    ], colWidths=[W / 2.0, W / 2.0])
+    t_ass_rec.setStyle(TableStyle([
+        ("VALIGN", (0, 0), (-1, -1), "BOTTOM"),
+        ("TOPPADDING", (0, 0), (-1, -1), 4),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+    ]))
+
+    g_ass = [
+        Paragraph(f"{loc}, {dt_ext}.", est["direita"]),
+        Spacer(1, 6),
+        t_ass_rec,
+    ]
+
+    elementos = distribuir_secoes_equilibrado(
+        [g_cab, g_partes, g_ref, g_decl, g_hist, g_ass],
+        peso_lacunas=[0.7, 0.7, 0.8, 0.9, 1.3],
+        max_lacuna_cm=1.1,
     )
     return [enquadrar_uma_folha(elementos)]
 
@@ -1620,6 +1940,8 @@ def _gerar_pdf_bytes_interno(dados_proposta, lista_documentos):
             story.extend(doc_galpao_graos(dados_proposta, est))
         elif nome_doc == "CHECKLIST DE DOCUMENTOS":
             story.extend(doc_checklist_documentos(dados_proposta, est))
+        elif nome_doc == "RECIBO DE PAGAMENTO":
+            story.extend(doc_recibo_pagamento(dados_proposta, est))
         elif nome_doc == "SICOOB BNDES":
             story.extend(doc_sicoob_bndes(dados_proposta, est))
         elif nome_doc == "AUTORIZAÇÃO SICOOB":

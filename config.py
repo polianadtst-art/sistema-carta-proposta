@@ -1,5 +1,5 @@
 # ============================================================================
-# ARQUIVO: config.py (Versão 25.0 — Regularize Assessoria Rural)
+# ARQUIVO: config.py (Versão 26.0 — Regularize Assessoria Rural)
 # O QUE ESTE ARQUIVO FAZ:
 #   Centraliza TODAS as configurações da Regularize Assessoria Rural com
 #   todas as listas selecionáveis organizadas em ORDEM ALFABÉTICA (A–Z, PT-BR):
@@ -408,6 +408,57 @@ TIPOS_ENVIO_PADRAO = [
     'DIGITAL/E-MAIL',
     'FÍSICO',
 ]
+
+# Tipos de Garantia Real (ordem alfabética A–Z)
+TIPOS_GARANTIA_REAL_PADRAO = [
+    'ALIENAÇÃO FIDUCIÁRIA DE IMÓVEL RURAL',
+    'ALIENAÇÃO FIDUCIÁRIA DE MÁQUINAS / VEÍCULOS',
+    'CESSÃO FIDUCIÁRIA DE DIREITOS / RECEBÍVEIS',
+    'HIPOTECA DE IMÓVEL RURAL',
+    'OUTRA GARANTIA REAL',
+    'PENHOR AGRÍCOLA / SAFRA',
+    'PENHOR CEDULAR / PECUÁRIO',
+    'PENHOR DE MÁQUINAS E EQUIPAMENTOS',
+    'SEM GARANTIA REAL (APENAS AVAL / GARANTIA PESSOAL)',
+]
+
+# Formas de pagamento disponíveis para o Histórico de Pagamento e Recibo (A–Z)
+FORMAS_PAGAMENTO_RECIBO_PADRAO = [
+    'BOLETO BANCÁRIO',
+    'CARTÃO DE CRÉDITO',
+    'CARTÃO DE DÉBITO',
+    'CHEQUE',
+    'DEPÓSITO BANCÁRIO',
+    'DINHEIRO',
+    'OUTRA FORMA',
+    'PIX',
+    'TRANSFERÊNCIA / TED',
+]
+
+# Palavras-chave que identificam itens/serviços que exigem demarcação de glebas (plantio / reformas)
+PALAVRAS_CHAVE_GLEBA_KML = (
+    'PLANTIO',
+    'REFORMA',
+    'FORMACAO',
+    'RENOVACAO',
+    'LAVOURA',
+    'PASTAGEM',
+    'RECUPERACAO',
+    'FLORESTA',
+    'IRRIGACAO',
+    'IMPLANTACAO',
+    'CULTIVO',
+    'CUSTEIO AGR',
+    'CORRECAO',
+    'SOLO',
+    'TERRACEAMENTO',
+    'CONSTRUCAO',
+    'GALPAO',
+    'TERREIRO',
+    'CAFE',
+    'SILVICULTURA',
+    'FRUTICULTURA',
+)
 
 # ============================================================================
 # 7. CHECKLIST DE DOCUMENTOS DA CARTA-PROPOSTA (PADRÃO DA PLANILHA)

@@ -1,5 +1,5 @@
 # ============================================================================
-# ARQUIVO: app.py (Versão 25.0 — Regularize Assessoria Rural)
+# ARQUIVO: app.py (Versão 26.0 — Regularize Assessoria Rural)
 # O QUE ESTE ARQUIVO FAZ:
 #   Sistema web multiusuário em Português do Brasil (PT-BR) conectado ao
 #   PostgreSQL (Supabase), com:
@@ -26,10 +26,13 @@ import hashlib
 import hmac
 import io
 import json
+import math
 import re
 import secrets
 import unicodedata
 import urllib.request
+import xml.etree.ElementTree as ET
+import zipfile
 from datetime import date, datetime, timedelta, timezone
 
 import pandas as pd
@@ -50,14 +53,17 @@ from config import (
     DOCUMENTOS_CLIENTE_PADRAO,
     EMPRESA,
     FAIXAS_HONORARIOS,
+    FORMAS_PAGAMENTO_RECIBO_PADRAO,
     MUNICIPIOS_BANCOS_150KM_DIVINO,
     PACOTES_BANCOS,
+    PALAVRAS_CHAVE_GLEBA_KML,
     PERFIS_AUTORIZACAO,
     PERMISSOES_DESCRICAO,
     TAXA_HONORARIO_CHEIA,
     TIPOS_CLIENTE_PADRAO,
     TIPOS_CREDITO_PESSOAL_PADRAO,
     TIPOS_ENVIO_PADRAO,
+    TIPOS_GARANTIA_REAL_PADRAO,
     TODOS_OS_DOCUMENTOS,
 )
 from pdf_generator import fmt_cep, fmt_doc, fmt_input_moeda_br, fmt_moeda, fmt_pct_br, fmt_telefone, gerar_pdf_bytes, parse_moeda_br
@@ -210,6 +216,18 @@ def conectar_banco():
             conn.execute(text("ALTER TABLE propostas ADD COLUMN IF NOT EXISTS desconto_extra NUMERIC(15,2) DEFAULT 0"))
             conn.execute(text("ALTER TABLE propostas ADD COLUMN IF NOT EXISTS atualizado_em TIMESTAMP DEFAULT NOW()"))
             conn.execute(text("ALTER TABLE propostas ADD COLUMN IF NOT EXISTS atualizado_por VARCHAR(180) DEFAULT ''"))
+            conn.execute(text("ALTER TABLE propostas ADD COLUMN IF NOT EXISTS status_proposta VARCHAR(30) DEFAULT 'EM ANDAMENTO'"))
+            conn.execute(text("ALTER TABLE propostas ADD COLUMN IF NOT EXISTS data_baixa DATE"))
+            conn.execute(text("ALTER TABLE propostas ADD COLUMN IF NOT EXISTS historico_pagamento JSONB DEFAULT '[]'::jsonb"))
+            conn.execute(text("ALTER TABLE propostas ADD COLUMN IF NOT EXISTS recibo_anexado JSONB DEFAULT '{}'::jsonb"))
+            conn.execute(text("ALTER TABLE propostas ADD COLUMN IF NOT EXISTS senha_gov_br VARCHAR(180) DEFAULT ''"))
+            conn.execute(text("ALTER TABLE propostas ADD COLUMN IF NOT EXISTS observacoes_internas TEXT DEFAULT ''"))
+            conn.execute(text("ALTER TABLE propostas ADD COLUMN IF NOT EXISTS garantia_real_tipo VARCHAR(150) DEFAULT ''"))
+            conn.execute(text("ALTER TABLE propostas ADD COLUMN IF NOT EXISTS garantia_real_imovel VARCHAR(200) DEFAULT ''"))
+            conn.execute(text("ALTER TABLE propostas ADD COLUMN IF NOT EXISTS garantia_real_matricula VARCHAR(120) DEFAULT ''"))
+            conn.execute(text("ALTER TABLE propostas ADD COLUMN IF NOT EXISTS descricao_acrescimos TEXT DEFAULT ''"))
+            conn.execute(text("ALTER TABLE propostas ADD COLUMN IF NOT EXISTS glebas_kml JSONB DEFAULT '[]'::jsonb"))
+            conn.execute(text("UPDATE propostas SET status_proposta = 'EM ANDAMENTO' WHERE COALESCE(status_proposta, '') = ''"))
             conn.execute(text("UPDATE propostas SET atualizado_em = COALESCE(atualizado_em, criado_em, NOW()) WHERE atualizado_em IS NULL"))
             conn.execute(text("UPDATE propostas SET atualizado_por = COALESCE(NULLIF(atualizado_por, ''), criado_por, '') WHERE COALESCE(atualizado_por, '') = ''"))
             conn.execute(text(
@@ -1009,12 +1027,45 @@ def fmt_usuario_historico(email_val, nome_val=""):
     return nm or em
 
 
+def cpf_digitos_reais(dig):
+    """Confere se um CPF (11 dígitos) é matematicamente real (algoritmo oficial da Receita Federal)."""
+    if len(dig) != 11 or not dig.isdigit() or len(set(dig)) == 1:
+        return False
+    nums = [int(c) for c in dig]
+    soma1 = sum(nums[i] * (10 - i) for i in range(9))
+    dv1 = (soma1 * 10) % 11
+    if dv1 == 10:
+        dv1 = 0
+    if nums[9] != dv1:
+        return False
+    soma2 = sum(nums[i] * (11 - i) for i in range(10))
+    dv2 = (soma2 * 10) % 11
+    if dv2 == 10:
+        dv2 = 0
+    return nums[10] == dv2
+
+
+def cnpj_digitos_reais(dig):
+    """Confere se um CNPJ (14 dígitos) é matematicamente real (algoritmo oficial da Receita Federal)."""
+    if len(dig) != 14 or not dig.isdigit() or len(set(dig)) == 1:
+        return False
+    nums = [int(c) for c in dig]
+    pesos1 = [5, 4, 3, 2, 9, 8, 7, 6, 5, 4, 3, 2]
+    r1 = sum(nums[i] * pesos1[i] for i in range(12)) % 11
+    dv1 = 0 if r1 < 2 else (11 - r1)
+    if nums[12] != dv1:
+        return False
+    pesos2 = [6, 5, 4, 3, 2, 9, 8, 7, 6, 5, 4, 3, 2]
+    r2 = sum(nums[i] * pesos2[i] for i in range(13)) % 11
+    dv2 = 0 if r2 < 2 else (11 - r2)
+    return nums[13] == dv2
+
+
 def validar_cpf_cnpj(valor, permitir_vazio=False, somente_cpf=False, somente_cnpj=False):
     """
-    Validação estrita de quantidade de números:
-    - CPF: exatamente 11 números (000.000.000-00)
-    - CNPJ: exatamente 14 números (00.000.000/0000-00)
-    Não aceita nenhuma outra quantidade.
+    Validação estrita + conferência matemática REAL (Receita Federal):
+    - CPF: exatamente 11 números + dígitos verificadores válidos (rejeita 111.111.111-11, etc.)
+    - CNPJ: exatamente 14 números + dígitos verificadores válidos
     """
     dig = apenas_digitos(valor)
     if not dig:
@@ -1029,20 +1080,466 @@ def validar_cpf_cnpj(valor, permitir_vazio=False, somente_cpf=False, somente_cnp
     if somente_cpf:
         if len(dig) != 11:
             return False, f"CPF inválido: deve conter exatamente 11 números (você digitou {len(dig)}).", dig
+        if not cpf_digitos_reais(dig):
+            return False, "CPF inexistente/inválido: os dígitos verificadores não conferem. Verifique a digitação.", dig
         return True, "", dig
 
     if somente_cnpj:
         if len(dig) != 14:
             return False, f"CNPJ inválido: deve conter exatamente 14 números (você digitou {len(dig)}).", dig
+        if not cnpj_digitos_reais(dig):
+            return False, "CNPJ inexistente/inválido: os dígitos verificadores não conferem. Verifique a digitação.", dig
         return True, "", dig
 
-    if len(dig) not in (11, 14):
+    if len(dig) == 11:
+        if not cpf_digitos_reais(dig):
+            return False, "CPF inexistente/inválido: os dígitos verificadores não conferem. Verifique a digitação.", dig
+        return True, "", dig
+
+    if len(dig) == 14:
+        if not cnpj_digitos_reais(dig):
+            return False, "CNPJ inexistente/inválido: os dígitos verificadores não conferem. Verifique a digitação.", dig
+        return True, "", dig
+
+    return (
+        False,
+        f"Quantidade inválida: CPF deve ter exatamente 11 números e CNPJ exatamente 14 números (você digitou {len(dig)}).",
+        dig,
+    )
+
+
+def item_exige_gleba_kml(tipo_servico="", item_financiado="", cultura=""):
+    """Retorna True se o serviço ou item financiado envolver plantio, reformas ou atividades com gleba."""
+    texto = f"{tipo_servico or ''} {item_financiado or ''} {cultura or ''}"
+    norm = "".join(
+        ch for ch in unicodedata.normalize("NFKD", texto.upper())
+        if not unicodedata.combining(ch)
+    )
+    return any(pal in norm for pal in PALAVRAS_CHAVE_GLEBA_KML)
+
+
+def _haversine_metros(lat1, lon1, lat2, lon2):
+    """Distância geodésica em metros entre duas coordenadas (WGS84)."""
+    R = 6371008.8
+    phi1, phi2 = math.radians(lat1), math.radians(lat2)
+    dphi = math.radians(lat2 - lat1)
+    dlmb = math.radians(lon2 - lon1)
+    a = math.sin(dphi / 2.0) ** 2 + math.cos(phi1) * math.cos(phi2) * math.sin(dlmb / 2.0) ** 2
+    return 2.0 * R * math.atan2(math.sqrt(a), math.sqrt(max(0.0, 1.0 - a)))
+
+
+def calcular_metricas_gleba(coords_lat_lon, tipo="Polígono"):
+    """
+    Calcula área em hectares (ha), perímetro em metros e centroide (lat, lon)
+    a partir de uma lista de pares [lat, lon].
+    """
+    pts = []
+    for p in (coords_lat_lon or []):
+        try:
+            pts.append([round(float(p[0]), 7), round(float(p[1]), 7)])
+        except (TypeError, ValueError, IndexError):
+            continue
+    if not pts:
+        return 0.0, 0.0, None, None
+
+    # Remove ponto de fechamento duplicado para contagem real de vértices
+    if len(pts) > 2 and pts[0] == pts[-1]:
+        pts_unicos = pts[:-1]
+    else:
+        pts_unicos = pts
+
+    lat0 = sum(p[0] for p in pts_unicos) / len(pts_unicos)
+    lon0 = sum(p[1] for p in pts_unicos) / len(pts_unicos)
+
+    if len(pts_unicos) < 2:
+        return 0.0, 0.0, round(lat0, 6), round(lon0, 6)
+
+    # Perímetro / comprimento geodésico
+    perim = 0.0
+    for i in range(len(pts_unicos) - 1):
+        perim += _haversine_metros(pts_unicos[i][0], pts_unicos[i][1], pts_unicos[i + 1][0], pts_unicos[i + 1][1])
+    if tipo == "Polígono" and len(pts_unicos) >= 3:
+        perim += _haversine_metros(pts_unicos[-1][0], pts_unicos[-1][1], pts_unicos[0][0], pts_unicos[0][1])
+
+    # Área em m² -> hectares (projeção equiretangular local em torno do centroide — alta precisão para glebas rurais)
+    area_ha = 0.0
+    if tipo == "Polígono" and len(pts_unicos) >= 3:
+        m_por_grau_lat = 111132.92 - 559.82 * math.cos(2 * math.radians(lat0)) + 1.175 * math.cos(4 * math.radians(lat0))
+        m_por_grau_lon = 111412.84 * math.cos(math.radians(lat0)) - 93.5 * math.cos(3 * math.radians(lat0))
+        xy = [((p[1] - lon0) * m_por_grau_lon, (p[0] - lat0) * m_por_grau_lat) for p in pts_unicos]
+        soma = 0.0
+        for i in range(len(xy)):
+            x1, y1 = xy[i]
+            x2, y2 = xy[(i + 1) % len(xy)]
+            soma += (x1 * y2 - x2 * y1)
+        area_m2 = abs(soma) / 2.0
+        area_ha = area_m2 / 10000.0
+
+    return round(area_ha, 4), round(perim, 2), round(lat0, 6), round(lon0, 6)
+
+
+def _parse_kml_coordinates_text(texto_coords):
+    """Converte string KML 'lon,lat,alt lon,lat,alt ...' em lista [[lat, lon], ...]."""
+    pts = []
+    for token in re.split(r"\s+", str(texto_coords or "").strip()):
+        if not token:
+            continue
+        partes = token.split(",")
+        if len(partes) >= 2:
+            try:
+                lon = float(partes[0])
+                lat = float(partes[1])
+                if -90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0:
+                    pts.append([round(lat, 7), round(lon, 7)])
+            except ValueError:
+                continue
+    return pts
+
+
+def importar_arquivo_kml_kmz(nome_arquivo, conteudo_bytes):
+    """
+    Lê arquivos .KML ou .KMZ (Google Earth) usando apenas biblioteca padrão Python,
+    extraindo todas as glebas (Polígonos, Linhas e Pontos) com área (ha) e perímetro (m).
+    """
+    kml_bytes = conteudo_bytes
+    if str(nome_arquivo or "").lower().endswith(".kmz"):
+        with zipfile.ZipFile(io.BytesIO(conteudo_bytes), "r") as zf:
+            kml_names = [n for n in zf.namelist() if n.lower().endswith(".kml")]
+            if not kml_names:
+                raise ValueError("O arquivo KMZ não contém nenhum arquivo .kml interno.")
+            kml_bytes = zf.read(kml_names[0])
+
+    # Decodifica tolerando BOM UTF-8 ou Latin-1
+    try:
+        kml_txt = kml_bytes.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        kml_txt = kml_bytes.decode("latin-1", errors="ignore")
+
+    root = ET.fromstring(kml_txt)
+
+    def _tag_local(el):
+        return el.tag.split("}", 1)[-1] if "}" in el.tag else el.tag
+
+    glebas = []
+    idx_auto = 1
+    for elem in root.iter():
+        if _tag_local(elem) != "Placemark":
+            continue
+
+        nome_g = ""
+        desc_g = ""
+        for ch in elem:
+            tl = _tag_local(ch)
+            if tl == "name" and ch.text:
+                nome_g = ch.text.strip()
+            elif tl == "description" and ch.text:
+                desc_g = re.sub(r"<[^>]+>", " ", ch.text).strip()
+
+        encontrou_geom = False
+        # Polígonos
+        for sub in elem.iter():
+            tl_sub = _tag_local(sub)
+            if tl_sub == "Polygon":
+                coord_el = None
+                for c_sub in sub.iter():
+                    if _tag_local(c_sub) == "outerBoundaryIs":
+                        for c2 in c_sub.iter():
+                            if _tag_local(c2) == "coordinates" and c2.text:
+                                coord_el = c2
+                                break
+                        if coord_el is not None:
+                            break
+                if coord_el is None:
+                    for c_sub in sub.iter():
+                        if _tag_local(c_sub) == "coordinates" and c_sub.text:
+                            coord_el = c_sub
+                            break
+                if coord_el is not None:
+                    pts = _parse_kml_coordinates_text(coord_el.text)
+                    if len(pts) >= 3:
+                        area_ha, perim_m, clat, clon = calcular_metricas_gleba(pts, "Polígono")
+                        pts_clean = pts[:-1] if (len(pts) > 2 and pts[0] == pts[-1]) else pts
+                        glebas.append({
+                            "nome": nome_g or f"Gleba {idx_auto}",
+                            "tipo": "Polígono",
+                            "area_ha": area_ha,
+                            "perimetro_m": perim_m,
+                            "centro_lat": clat,
+                            "centro_lon": clon,
+                            "vertices": len(pts_clean),
+                            "coordenadas": pts_clean,
+                            "observacao": desc_g[:200],
+                            "arquivo_origem": str(nome_arquivo or ""),
+                        })
+                        idx_auto += 1
+                        encontrou_geom = True
+            elif tl_sub == "LineString":
+                for c_sub in sub.iter():
+                    if _tag_local(c_sub) == "coordinates" and c_sub.text:
+                        pts = _parse_kml_coordinates_text(c_sub.text)
+                        if len(pts) >= 2:
+                            area_ha, perim_m, clat, clon = calcular_metricas_gleba(pts, "Linha")
+                            glebas.append({
+                                "nome": nome_g or f"Traçado {idx_auto}",
+                                "tipo": "Linha",
+                                "area_ha": 0.0,
+                                "perimetro_m": perim_m,
+                                "centro_lat": clat,
+                                "centro_lon": clon,
+                                "vertices": len(pts),
+                                "coordenadas": pts,
+                                "observacao": desc_g[:200],
+                                "arquivo_origem": str(nome_arquivo or ""),
+                            })
+                            idx_auto += 1
+                            encontrou_geom = True
+                        break
+            elif tl_sub == "Point":
+                for c_sub in sub.iter():
+                    if _tag_local(c_sub) == "coordinates" and c_sub.text:
+                        pts = _parse_kml_coordinates_text(c_sub.text)
+                        if pts:
+                            _, _, clat, clon = calcular_metricas_gleba(pts, "Ponto")
+                            glebas.append({
+                                "nome": nome_g or f"Ponto {idx_auto}",
+                                "tipo": "Ponto",
+                                "area_ha": 0.0,
+                                "perimetro_m": 0.0,
+                                "centro_lat": clat,
+                                "centro_lon": clon,
+                                "vertices": 1,
+                                "coordenadas": pts[:1],
+                                "observacao": desc_g[:200],
+                                "arquivo_origem": str(nome_arquivo or ""),
+                            })
+                            idx_auto += 1
+                            encontrou_geom = True
+                        break
+        if not encontrou_geom:
+            # Fallback para coordenadas soltas no Placemark
+            for c_sub in elem.iter():
+                if _tag_local(c_sub) == "coordinates" and c_sub.text:
+                    pts = _parse_kml_coordinates_text(c_sub.text)
+                    if pts:
+                        tipo_fb = "Polígono" if len(pts) >= 3 else ("Linha" if len(pts) == 2 else "Ponto")
+                        area_ha, perim_m, clat, clon = calcular_metricas_gleba(pts, tipo_fb)
+                        pts_clean = pts[:-1] if (tipo_fb == "Polígono" and len(pts) > 2 and pts[0] == pts[-1]) else pts
+                        glebas.append({
+                            "nome": nome_g or f"Gleba {idx_auto}",
+                            "tipo": tipo_fb,
+                            "area_ha": area_ha,
+                            "perimetro_m": perim_m,
+                            "centro_lat": clat,
+                            "centro_lon": clon,
+                            "vertices": len(pts_clean),
+                            "coordenadas": pts_clean,
+                            "observacao": desc_g[:200],
+                            "arquivo_origem": str(nome_arquivo or ""),
+                        })
+                        idx_auto += 1
+                    break
+
+    return glebas
+
+
+def gerar_kml_google_earth(glebas, titulo_doc="Glebas Demarcadas — Regularize Assessoria Rural"):
+    """Exporta a lista de glebas para um arquivo .KML padrão pronto para abrir no Google Earth."""
+    def _esc_xml(txt):
         return (
-            False,
-            f"Quantidade inválida: CPF deve ter exatamente 11 números e CNPJ exatamente 14 números (você digitou {len(dig)}).",
-            dig,
+            str(txt or "")
+            .replace("&", "&amp;")
+            .replace("<", "&lt;")
+            .replace(">", "&gt;")
+            .replace('"', "&quot;")
         )
-    return True, "", dig
+
+    placemarks = []
+    for g in (glebas or []):
+        coords = g.get("coordenadas") or []
+        if not coords:
+            continue
+        tipo = g.get("tipo", "Polígono")
+        nome = _esc_xml(g.get("nome") or "Gleba")
+        desc = _esc_xml(
+            f"Área: {float(g.get('area_ha') or 0.0):.4f} ha | "
+            f"Perímetro: {float(g.get('perimetro_m') or 0.0):.2f} m"
+            + (f" | Obs: {g.get('observacao')}" if g.get("observacao") else "")
+        )
+        if tipo == "Polígono" and len(coords) >= 3:
+            ring = list(coords)
+            if ring[0] != ring[-1]:
+                ring.append(ring[0])
+            coords_str = " ".join(f"{p[1]},{p[0]},0" for p in ring)
+            geom_xml = f"""
+      <Polygon>
+        <tessellate>1</tessellate>
+        <outerBoundaryIs>
+          <LinearRing>
+            <coordinates>{coords_str}</coordinates>
+          </LinearRing>
+        </outerBoundaryIs>
+      </Polygon>"""
+        elif tipo == "Linha" and len(coords) >= 2:
+            coords_str = " ".join(f"{p[1]},{p[0]},0" for p in coords)
+            geom_xml = f"""
+      <LineString>
+        <tessellate>1</tessellate>
+        <coordinates>{coords_str}</coordinates>
+      </LineString>"""
+        else:
+            p0 = coords[0]
+            geom_xml = f"""
+      <Point>
+        <coordinates>{p0[1]},{p0[0]},0</coordinates>
+      </Point>"""
+
+        placemarks.append(f"""    <Placemark>
+      <name>{nome}</name>
+      <description>{desc}</description>
+      <styleUrl>#glebaRegularize</styleUrl>{geom_xml}
+    </Placemark>""")
+
+    kml_out = f"""<?xml version="1.0" encoding="UTF-8"?>
+<kml xmlns="http://www.opengis.net/kml/2.2">
+  <Document>
+    <name>{_esc_xml(titulo_doc)}</name>
+    <Style id="glebaRegularize">
+      <LineStyle>
+        <color>ff00ff00</color>
+        <width>3</width>
+      </LineStyle>
+      <PolyStyle>
+        <color>66166534</color>
+      </PolyStyle>
+    </Style>
+{chr(10).join(placemarks)}
+  </Document>
+</kml>
+"""
+    return kml_out.encode("utf-8")
+
+
+def montar_html_mapa_satelite_glebas(glebas):
+    """
+    Gera um mapa de satélite interativo (Leaflet + Esri World Imagery / Google Earth style)
+    mostrando todas as glebas demarcadas e permitindo clicar no mapa para capturar coordenadas
+    de novos vértices e copiar direto para o formulário de demarcação.
+    """
+    dados_js = json.dumps(glebas or [], ensure_ascii=False)
+    return f"""
+    <!DOCTYPE html>
+    <html>
+    <head>
+      <meta charset="utf-8" />
+      <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+      <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+      <style>
+        html, body {{ margin: 0; padding: 0; font-family: Arial, sans-serif; }}
+        #map {{ width: 100%; height: 390px; border-radius: 10px; border: 1px solid #CBD5E1; }}
+        #painel-coords {{
+          margin-top: 6px; padding: 8px 10px; background: #F8FAFC; border: 1px solid #CBD5E1;
+          border-radius: 8px; font-size: 12px; color: #1E293B; display: flex; gap: 8px; align-items: center; flex-wrap: wrap;
+        }}
+        #txt-pontos {{
+          flex: 1; min-width: 240px; font-family: monospace; font-size: 11px; padding: 4px 6px;
+          border: 1px solid #94A3B8; border-radius: 6px; background: #FFFFFF;
+        }}
+        .btn-m {{
+          background: #166534; color: #FFFFFF; border: none; border-radius: 6px;
+          padding: 5px 10px; font-size: 12px; cursor: pointer; font-weight: 600;
+        }}
+        .btn-m-sec {{
+          background: #E2E8F0; color: #1E293B; border: none; border-radius: 6px;
+          padding: 5px 10px; font-size: 12px; cursor: pointer; font-weight: 600;
+        }}
+      </style>
+    </head>
+    <body>
+      <div id="map"></div>
+      <div id="painel-coords">
+        <span><b>📍 Demarcar no mapa:</b> clique nos cantos da gleba e clique em <b>Copiar Coordenadas</b> para colar abaixo:</span>
+        <input id="txt-pontos" type="text" readonly placeholder="Clique no mapa de satélite para capturar pontos (lat, lon)..." />
+        <button class="btn-m" onclick="copiarPontos()">📋 Copiar Coordenadas</button>
+        <button class="btn-m-sec" onclick="limparRascunho()">🧹 Limpar Pontos</button>
+      </div>
+      <script>
+        const glebas = {dados_js};
+        const satelite = L.tileLayer(
+          'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{{z}}/{{y}}/{{x}}',
+          {{ maxZoom: 19, attribution: 'Satélite © Esri' }}
+        );
+        const ruas = L.tileLayer(
+          'https://{{s}}.tile.openstreetmap.org/{{z}}/{{x}}/{{y}}.png',
+          {{ maxZoom: 19, attribution: '© OpenStreetMap' }}
+        );
+        const map = L.map('map', {{ center: [-20.612, -42.152], zoom: 12, layers: [satelite] }});
+        L.control.layers({{ '🛰️ Satélite': satelite, '🗺️ Mapa': ruas }}).addTo(map);
+
+        const grupo = L.featureGroup().addTo(map);
+        glebas.forEach(function(g, idx) {{
+          const pts = g.coordenadas || [];
+          if (!pts.length) return;
+          const popup = '<b>' + (g.nome || ('Gleba ' + (idx + 1))) + '</b><br/>'
+            + 'Tipo: ' + (g.tipo || 'Polígono') + '<br/>'
+            + 'Área: <b>' + Number(g.area_ha || 0).toFixed(4) + ' ha</b><br/>'
+            + 'Perímetro: ' + Number(g.perimetro_m || 0).toFixed(1) + ' m';
+          if (g.tipo === 'Polígono' && pts.length >= 3) {{
+            L.polygon(pts, {{ color: '#22C55E', weight: 3, fillColor: '#166534', fillOpacity: 0.35 }}).bindPopup(popup).addTo(grupo);
+          }} else if (g.tipo === 'Linha' && pts.length >= 2) {{
+            L.polyline(pts, {{ color: '#FACC15', weight: 4 }}).bindPopup(popup).addTo(grupo);
+          }} else {{
+            L.marker(pts[0]).bindPopup(popup).addTo(grupo);
+          }}
+        }});
+
+        if (grupo.getLayers().length > 0) {{
+          map.fitBounds(grupo.getBounds(), {{ padding: [25, 25], maxZoom: 17 }});
+        }}
+
+        let rascunhoPts = [];
+        const rascunhoGrupo = L.featureGroup().addTo(map);
+        let rascunhoPoly = null;
+
+        function atualizarRascunho() {{
+          rascunhoGrupo.clearLayers();
+          rascunhoPts.forEach(function(pt, i) {{
+            L.circleMarker(pt, {{ radius: 5, color: '#EF4444', fillColor: '#FFFFFF', fillOpacity: 1, weight: 2 }})
+              .bindTooltip('V' + (i + 1))
+              .addTo(rascunhoGrupo);
+          }});
+          if (rascunhoPts.length >= 3) {{
+            rascunhoPoly = L.polygon(rascunhoPts, {{ color: '#EF4444', weight: 2, dashArray: '5,5', fillColor: '#EF4444', fillOpacity: 0.2 }}).addTo(rascunhoGrupo);
+          }} else if (rascunhoPts.length === 2) {{
+            rascunhoPoly = L.polyline(rascunhoPts, {{ color: '#EF4444', weight: 2, dashArray: '5,5' }}).addTo(rascunhoGrupo);
+          }}
+          const txt = rascunhoPts.map(p => p[0].toFixed(6) + ', ' + p[1].toFixed(6)).join(' ; ');
+          document.getElementById('txt-pontos').value = txt;
+        }}
+
+        map.on('click', function(e) {{
+          rascunhoPts.push([e.latlng.lat, e.latlng.lng]);
+          atualizarRascunho();
+        }});
+
+        function limparRascunho() {{
+          rascunhoPts = [];
+          atualizarRascunho();
+        }}
+
+        function copiarPontos() {{
+          const el = document.getElementById('txt-pontos');
+          if (!el.value) return;
+          if (navigator.clipboard && navigator.clipboard.writeText) {{
+            navigator.clipboard.writeText(el.value);
+          }} else {{
+            el.select();
+            document.execCommand('copy');
+          }}
+        }}
+      </script>
+    </body>
+    </html>
+    """
 
 
 def validar_telefone_br(valor, permitir_vazio=True):
@@ -1227,6 +1724,7 @@ def carregar_listas_auxiliares():
         "TIPO_CLIENTE": _aplicar_cat("TIPO_CLIENTE", TIPOS_CLIENTE_PADRAO),
         "TIPO_CREDITO": _aplicar_cat("TIPO_CREDITO", TIPOS_CREDITO_PESSOAL_PADRAO),
         "TIPO_ENVIO": _aplicar_cat("TIPO_ENVIO", TIPOS_ENVIO_PADRAO),
+        "GARANTIA_REAL": _aplicar_cat("GARANTIA_REAL", TIPOS_GARANTIA_REAL_PADRAO),
         "TODOS_ITENS": _unir(
             [it for v in catalogo_completo.values() for it in v.get("itens", [])],
             listas_db.get("ITEM", []),
@@ -1256,10 +1754,11 @@ CAMPOS_ESCALARES = [
     "filtro_linha_credito", "tipo_servico", "descricao_servico",
     "item_financiado", "item_financiado_custom", "cultura", "carencia",
     "valor_proposto", "tipo_envio_docs", "data_envio_docs",
-    "faixa_honorario_idx", "desconto_extra", "acrescimos", "forma_pagamento",
+    "garantia_real_tipo", "garantia_real_imovel", "garantia_real_matricula",
+    "faixa_honorario_idx", "desconto_extra", "acrescimos", "descricao_acrescimos", "forma_pagamento",
     "avalista_nome", "avalista_cpf", "conjuge_avalista_nome", "conjuge_avalista_cpf",
     "credito_modalidades", "credito_valor", "parcela_consorcio", "num_parcelas_consorcio",
-    "parecer_agencia",
+    "parecer_agencia", "observacoes_internas", "senha_gov_br",
     "renda_extra_1_desc", "renda_extra_1_val",
     "renda_extra_2_desc", "renda_extra_2_val", "bens",
 ]
@@ -1334,7 +1833,18 @@ def inicializar_estado_proposta():
         "beneficio_valor": None,
         "parcela_consorcio": None,
         "num_parcelas_consorcio": None,
+        "garantia_real_tipo": "",
+        "garantia_real_imovel": "",
+        "garantia_real_matricula": "",
+        "descricao_acrescimos": "",
         "parecer_agencia": "",
+        "observacoes_internas": "",
+        "senha_gov_br": "",
+        "status_proposta": "EM ANDAMENTO",
+        "data_baixa": None,
+        "historico_pagamento": [],
+        "recibo_anexado": {},
+        "glebas_kml": [],
         "checklist_docs": {},
         "propriedades_lista": [_propriedade_vazia()],
         "semoventes": {
@@ -1650,6 +2160,20 @@ def cb_aplicar_imovel_salvo():
         executar_salvamento_automatico(origem="edicao")
 
 
+def cb_aplicar_imovel_garantia():
+    esc = st.session_state.get("_w_seletor_imovel_garantia", "")
+    if not esc:
+        return
+    if " | Mat. " in esc:
+        nome_g, mat_g = esc.split(" | Mat. ", 1)
+    else:
+        nome_g, mat_g = esc, ""
+    definir_campo("garantia_real_imovel", nome_g.strip())
+    if mat_g.strip():
+        definir_campo("garantia_real_matricula", mat_g.strip())
+    executar_salvamento_automatico(origem="edicao")
+
+
 def cb_carregar_cliente(cpf_cnpj, carregar_ultima_proposta=True):
     """
     Carrega cliente + propriedades + contabilidade do PostgreSQL.
@@ -1795,7 +2319,21 @@ def cb_carregar_proposta(proposta_id):
     st.session_state["beneficio_valor"] = num_float_ou_none(row["beneficio_valor"])
     st.session_state["parcela_consorcio"] = num_float_ou_none(row["parcela_consorcio"])
     st.session_state["num_parcelas_consorcio"] = num_int_ou_none(row["num_parcelas_consorcio"])
+    st.session_state["garantia_real_tipo"] = row.get("garantia_real_tipo") or ""
+    st.session_state["garantia_real_imovel"] = row.get("garantia_real_imovel") or ""
+    st.session_state["garantia_real_matricula"] = row.get("garantia_real_matricula") or ""
+    st.session_state["descricao_acrescimos"] = row.get("descricao_acrescimos") or ""
     st.session_state["parecer_agencia"] = row.get("parecer_agencia") or ""
+    st.session_state["observacoes_internas"] = row.get("observacoes_internas") or ""
+    st.session_state["senha_gov_br"] = row.get("senha_gov_br") or ""
+    st.session_state["status_proposta"] = row.get("status_proposta") or "EM ANDAMENTO"
+    st.session_state["data_baixa"] = row.get("data_baixa")
+    hp_raw = row.get("historico_pagamento")
+    st.session_state["historico_pagamento"] = list(hp_raw) if isinstance(hp_raw, list) else []
+    rec_raw = row.get("recibo_anexado")
+    st.session_state["recibo_anexado"] = dict(rec_raw) if isinstance(rec_raw, dict) else {}
+    gl_raw = row.get("glebas_kml")
+    st.session_state["glebas_kml"] = list(gl_raw) if isinstance(gl_raw, list) else []
     st.session_state["checklist_docs"] = dict(row["checklist_docs"] or {})
 
     prod = dict(row["dados_producao"] or {})
@@ -1877,6 +2415,7 @@ def montar_dicionario_proposta():
     credito_tipo_final = ", ".join(mods_sel) if mods_sel else st.session_state.get("credito_tipo", "")
 
     return {
+        "proposta_id": st.session_state.get("proposta_id_edicao"),
         "local_emissao": st.session_state["local_emissao"],
         "data_proposta": st.session_state["data_proposta"],
         "parceiro": st.session_state["parceiro"],
@@ -1925,7 +2464,18 @@ def montar_dicionario_proposta():
         "beneficio_valor": parse_moeda_br(st.session_state.get("beneficio_valor")),
         "parcela_consorcio": parse_moeda_br(st.session_state.get("parcela_consorcio")),
         "num_parcelas_consorcio": num_int_ou_none(st.session_state.get("num_parcelas_consorcio")),
+        "garantia_real_tipo": st.session_state.get("garantia_real_tipo", "").strip(),
+        "garantia_real_imovel": st.session_state.get("garantia_real_imovel", "").strip(),
+        "garantia_real_matricula": st.session_state.get("garantia_real_matricula", "").strip(),
+        "descricao_acrescimos": st.session_state.get("descricao_acrescimos", "").strip(),
         "parecer_agencia": st.session_state.get("parecer_agencia", "").strip(),
+        "observacoes_internas": st.session_state.get("observacoes_internas", "").strip(),
+        "senha_gov_br": st.session_state.get("senha_gov_br", "").strip(),
+        "status_proposta": st.session_state.get("status_proposta") or "EM ANDAMENTO",
+        "data_baixa": st.session_state.get("data_baixa"),
+        "historico_pagamento": st.session_state.get("historico_pagamento") or [],
+        "recibo_anexado": st.session_state.get("recibo_anexado") or {},
+        "glebas_kml": st.session_state.get("glebas_kml") or [],
         "checklist_docs": st.session_state.get("checklist_docs", {}),
         "dados_producao": {
             "propriedades": props,
@@ -2122,7 +2672,14 @@ def salvar_tudo_no_banco(silencioso=False):
             "beneficio_valor": float(d["beneficio_valor"] or 0),
             "parcela_consorcio": float(d["parcela_consorcio"] or 0),
             "num_parcelas_consorcio": int(d["num_parcelas_consorcio"] or 0),
+            "garantia_real_tipo": d["garantia_real_tipo"],
+            "garantia_real_imovel": d["garantia_real_imovel"],
+            "garantia_real_matricula": d["garantia_real_matricula"],
+            "descricao_acrescimos": d["descricao_acrescimos"],
             "parecer_agencia": d["parecer_agencia"],
+            "observacoes_internas": d["observacoes_internas"],
+            "senha_gov_br": d["senha_gov_br"],
+            "glebas_kml": json.dumps(d["glebas_kml"], ensure_ascii=False),
             "checklist_docs": json.dumps(d["checklist_docs"], ensure_ascii=False),
             "dados_producao": json.dumps(d["dados_producao"], ensure_ascii=False),
             "renda_bruta_anual": float(d["renda_bruta_anual"] or 0),
@@ -2179,7 +2736,14 @@ def salvar_tudo_no_banco(silencioso=False):
                         beneficio_valor = :beneficio_valor,
                         parcela_consorcio = :parcela_consorcio,
                         num_parcelas_consorcio = :num_parcelas_consorcio,
+                        garantia_real_tipo = :garantia_real_tipo,
+                        garantia_real_imovel = :garantia_real_imovel,
+                        garantia_real_matricula = :garantia_real_matricula,
+                        descricao_acrescimos = :descricao_acrescimos,
                         parecer_agencia = :parecer_agencia,
+                        observacoes_internas = :observacoes_internas,
+                        senha_gov_br = :senha_gov_br,
+                        glebas_kml = CAST(:glebas_kml AS jsonb),
                         checklist_docs = CAST(:checklist_docs AS jsonb),
                         dados_producao = CAST(:dados_producao AS jsonb),
                         renda_bruta_anual = :renda_bruta_anual,
@@ -2204,7 +2768,10 @@ def salvar_tudo_no_banco(silencioso=False):
                         num_parcelas, valor_parcela, avalista_nome, avalista_cpf,
                         conjuge_avalista_nome, conjuge_avalista_cpf,
                         credito_tipo, credito_valor, beneficio_valor,
-                        parcela_consorcio, num_parcelas_consorcio, parecer_agencia,
+                        parcela_consorcio, num_parcelas_consorcio,
+                        garantia_real_tipo, garantia_real_imovel, garantia_real_matricula,
+                        descricao_acrescimos, parecer_agencia, observacoes_internas,
+                        senha_gov_br, glebas_kml,
                         checklist_docs, dados_producao, renda_bruta_anual, criado_por,
                         atualizado_em, atualizado_por
                     ) VALUES (
@@ -2218,7 +2785,10 @@ def salvar_tudo_no_banco(silencioso=False):
                         :num_parcelas, :valor_parcela, :avalista_nome, :avalista_cpf,
                         :conjuge_avalista_nome, :conjuge_avalista_cpf,
                         :credito_tipo, :credito_valor, :beneficio_valor,
-                        :parcela_consorcio, :num_parcelas_consorcio, :parecer_agencia,
+                        :parcela_consorcio, :num_parcelas_consorcio,
+                        :garantia_real_tipo, :garantia_real_imovel, :garantia_real_matricula,
+                        :descricao_acrescimos, :parecer_agencia, :observacoes_internas,
+                        :senha_gov_br, CAST(:glebas_kml AS jsonb),
                         CAST(:checklist_docs AS jsonb), CAST(:dados_producao AS jsonb),
                         :renda_bruta_anual, :criado_por,
                         NOW(), :atualizado_por
@@ -2239,6 +2809,230 @@ def salvar_tudo_no_banco(silencioso=False):
     )
     st.session_state["_ultimo_autosave_txt"] = f"Proposta #{pid_final} salva às {hora_agora}"
     return pid_final
+
+
+def carregar_dados_proposta_para_recibo(proposta_id):
+    """Carrega dados completos da proposta + cliente do banco para imprimir o Recibo Anexado sob demanda."""
+    with engine.connect() as conn:
+        row = conn.execute(
+            text("""
+                SELECT p.*,
+                       c.nome AS cli_nome,
+                       c.telefone AS cli_telefone,
+                       c.tipo_cliente AS cli_tipo
+                FROM propostas p
+                LEFT JOIN clientes c ON c.cpf_cnpj = p.cliente_cpf_cnpj
+                WHERE p.id = :pid
+            """),
+            {"pid": int(proposta_id)},
+        ).mappings().first()
+    if not row:
+        return None
+
+    hist_p = row.get("historico_pagamento")
+    hist_p = list(hist_p) if isinstance(hist_p, list) else []
+    rec_a = row.get("recibo_anexado")
+    rec_a = dict(rec_a) if isinstance(rec_a, dict) else {}
+
+    return {
+        "proposta_id": int(row["id"]),
+        "local_emissao": row.get("local_emissao") or EMPRESA_ATUAL["cidade_padrao"],
+        "data_proposta": row.get("data_proposta"),
+        "banco_destino": row.get("banco_destino") or "",
+        "banco_municipio": row.get("banco_municipio") or "",
+        "cliente_nome": row.get("cli_nome") or "",
+        "cliente_cpf": row.get("cliente_cpf_cnpj") or "",
+        "cliente_telefone": row.get("cli_telefone") or "",
+        "tipo_cliente": row.get("cli_tipo") or "",
+        "imovel_beneficiado_texto": row.get("imovel_beneficiado_texto") or "",
+        "tipo_servico": row.get("tipo_servico") or "",
+        "item_financiado": row.get("item_financiado") or "",
+        "valor_proposto": num_float_ou_none(row.get("valor_proposto")),
+        "valor_total_os": num_float_ou_none(row.get("valor_total_os")) or 0.0,
+        "forma_pagamento": row.get("forma_pagamento") or "",
+        "status_proposta": row.get("status_proposta") or "EM ANDAMENTO",
+        "data_baixa": row.get("data_baixa"),
+        "historico_pagamento": hist_p,
+        "recibo_anexado": rec_a,
+    }
+
+
+def salvar_historico_pagamento_db(proposta_id, lista_pagamentos):
+    """Atualiza o histórico de pagamentos de uma proposta (e mantém o recibo sincronizado se já finalizada)."""
+    pid = int(proposta_id)
+    lista_limpa = []
+    for item in (lista_pagamentos or []):
+        if not isinstance(item, dict):
+            continue
+        val_n = parse_moeda_br(item.get("valor")) or 0.0
+        if val_n <= 0:
+            continue
+        lista_limpa.append({
+            "data": str(item.get("data") or date.today().isoformat()),
+            "forma": str(item.get("forma") or "PIX").strip(),
+            "valor": round(val_n, 2),
+            "observacao": str(item.get("observacao") or "").strip(),
+            "registrado_por": str(item.get("registrado_por") or usuario_atual).strip().lower(),
+        })
+
+    with engine.begin() as conn:
+        row_cur = conn.execute(
+            text("SELECT status_proposta, data_baixa, valor_total_os, recibo_anexado FROM propostas WHERE id = :pid"),
+            {"pid": pid},
+        ).mappings().first()
+        rec_upd = dict(row_cur["recibo_anexado"] or {}) if (row_cur and isinstance(row_cur.get("recibo_anexado"), dict)) else {}
+        if row_cur and row_cur.get("status_proposta") == "FINALIZADA":
+            soma_p = round(sum(p["valor"] for p in lista_limpa), 2)
+            rec_upd.update({
+                "numero_recibo": rec_upd.get("numero_recibo") or f"REC-{pid:05d}",
+                "proposta_id": pid,
+                "data_baixa": str(row_cur.get("data_baixa") or date.today().isoformat()),
+                "valor_total_os": float(row_cur.get("valor_total_os") or 0.0),
+                "total_pago": soma_p if soma_p > 0 else float(row_cur.get("valor_total_os") or 0.0),
+                "historico_pagamento": lista_limpa,
+                "anexado": True,
+                "atualizado_em": datetime.now(FUSO_BRASILIA).strftime("%d/%m/%Y %H:%M"),
+            })
+        conn.execute(
+            text("""
+                UPDATE propostas
+                SET historico_pagamento = CAST(:hp AS jsonb),
+                    recibo_anexado = CAST(:rec AS jsonb),
+                    atualizado_em = NOW(),
+                    atualizado_por = :u
+                WHERE id = :pid
+            """),
+            {
+                "hp": json.dumps(lista_limpa, ensure_ascii=False),
+                "rec": json.dumps(rec_upd, ensure_ascii=False),
+                "u": usuario_atual,
+                "pid": pid,
+            },
+        )
+
+    if st.session_state.get("proposta_id_edicao") == pid:
+        st.session_state["historico_pagamento"] = lista_limpa
+        if rec_upd:
+            st.session_state["recibo_anexado"] = rec_upd
+    return lista_limpa
+
+
+def finalizar_proposta_e_anexar_recibo_db(proposta_id, data_baixa, forma_padrao="PIX", obs_baixa=""):
+    """
+    Marca a proposta como FINALIZADA com a respectiva Data de Baixa, garante o registro
+    no histórico de pagamentos e gera/anexa automaticamente o Recibo oficial à proposta
+    (para impressão apenas quando solicitado).
+    """
+    pid = int(proposta_id)
+    dt_b = data_baixa if isinstance(data_baixa, date) else date.today()
+    dt_b_iso = dt_b.isoformat()
+
+    with engine.begin() as conn:
+        row = conn.execute(
+            text("""
+                SELECT p.id, p.valor_total_os, p.forma_pagamento, p.historico_pagamento,
+                       COALESCE(c.nome, '') AS cli_nome
+                FROM propostas p
+                LEFT JOIN clientes c ON c.cpf_cnpj = p.cliente_cpf_cnpj
+                WHERE p.id = :pid
+            """),
+            {"pid": pid},
+        ).mappings().first()
+        if not row:
+            return None
+
+        val_os = round(float(row.get("valor_total_os") or 0.0), 2)
+        hist_p = list(row.get("historico_pagamento") or []) if isinstance(row.get("historico_pagamento"), list) else []
+        soma_ja_pago = round(sum((parse_moeda_br(x.get("valor")) or 0.0) for x in hist_p if isinstance(x, dict)), 2)
+
+        # Se ainda não há pagamentos lançados (ou há saldo remanescente na quitação), cria o lançamento da baixa automaticamente
+        if not hist_p and val_os > 0:
+            hist_p.append({
+                "data": dt_b_iso,
+                "forma": str(forma_padrao or row.get("forma_pagamento") or "PIX").strip(),
+                "valor": val_os,
+                "observacao": str(obs_baixa or "Quitação integral — Baixa da Proposta").strip(),
+                "registrado_por": usuario_atual,
+            })
+            soma_ja_pago = val_os
+        elif val_os > 0 and soma_ja_pago < val_os and obs_baixa != "__NAO_COMPLETAR__":
+            saldo_rest = round(val_os - soma_ja_pago, 2)
+            if saldo_rest >= 0.01:
+                hist_p.append({
+                    "data": dt_b_iso,
+                    "forma": str(forma_padrao or "PIX").strip(),
+                    "valor": saldo_rest,
+                    "observacao": str(obs_baixa or "Quitação do saldo na Data de Baixa").strip(),
+                    "registrado_por": usuario_atual,
+                })
+                soma_ja_pago = round(soma_ja_pago + saldo_rest, 2)
+
+        num_recibo = f"REC-{pid:05d}"
+        agora_br_txt = datetime.now(FUSO_BRASILIA).strftime("%d/%m/%Y %H:%M")
+        recibo_json = {
+            "numero_recibo": num_recibo,
+            "proposta_id": pid,
+            "data_baixa": dt_b_iso,
+            "valor_total_os": val_os,
+            "total_pago": soma_ja_pago if soma_ja_pago > 0 else val_os,
+            "historico_pagamento": hist_p,
+            "finalizado_por": usuario_atual,
+            "finalizado_em": agora_br_txt,
+            "anexado": True,
+        }
+
+        conn.execute(
+            text("""
+                UPDATE propostas
+                SET status_proposta = 'FINALIZADA',
+                    data_baixa = :dt_b,
+                    historico_pagamento = CAST(:hp AS jsonb),
+                    recibo_anexado = CAST(:rec AS jsonb),
+                    atualizado_em = NOW(),
+                    atualizado_por = :u
+                WHERE id = :pid
+            """),
+            {
+                "dt_b": dt_b,
+                "hp": json.dumps(hist_p, ensure_ascii=False),
+                "rec": json.dumps(recibo_json, ensure_ascii=False),
+                "u": usuario_atual,
+                "pid": pid,
+            },
+        )
+
+    if st.session_state.get("proposta_id_edicao") == pid:
+        st.session_state["status_proposta"] = "FINALIZADA"
+        st.session_state["data_baixa"] = dt_b
+        st.session_state["historico_pagamento"] = hist_p
+        st.session_state["recibo_anexado"] = recibo_json
+
+    registrar_auditoria(
+        "FINALIZAR_PROPOSTA_RECIBO",
+        f"Proposta #{pid} ({row['cli_nome']}) finalizada | Data de Baixa: {dt_b.strftime('%d/%m/%Y')} | Recibo: {num_recibo} | Pago: {fmt_moeda(recibo_json['total_pago'], vazio_se_zero=False)}",
+    )
+    return recibo_json
+
+
+def reabrir_proposta_db(proposta_id):
+    """Permite ao Administrador reabrir uma proposta finalizada para 'EM ANDAMENTO'."""
+    if not eh_admin_sistema():
+        raise PermissionError("Apenas Administradores podem reabrir propostas finalizadas.")
+    pid = int(proposta_id)
+    with engine.begin() as conn:
+        conn.execute(
+            text("""
+                UPDATE propostas
+                SET status_proposta = 'EM ANDAMENTO',
+                    atualizado_em = NOW(),
+                    atualizado_por = :u
+                WHERE id = :pid
+            """),
+            {"u": usuario_atual, "pid": pid},
+        )
+    if st.session_state.get("proposta_id_edicao") == pid:
+        st.session_state["status_proposta"] = "EM ANDAMENTO"
+    registrar_auditoria("REABRIR_PROPOSTA", f"Proposta #{pid} reaberta para EM ANDAMENTO")
 
 
 def executar_salvamento_automatico(origem="edicao"):
@@ -2773,6 +3567,207 @@ if aba_ativa == "📋 1. Nova Proposta & Cliente":
     )
     st.session_state["contabilidade_cnpj"] = fmt_doc(mapa_cnpj.get(st.session_state["contabilidade_nome"], ""))
 
+    # ========================================================================
+    # GARANTIA REAL (TIPO, NOME DO IMÓVEL E NÚMERO DA MATRÍCULA)
+    # ========================================================================
+    st.markdown("#### 🛡️ Garantia Real da Operação")
+    gar_raw = list(listas_cat.get("GARANTIA_REAL", TIPOS_GARANTIA_REAL_PADRAO))
+    if st.session_state.get("garantia_real_tipo"):
+        gar_raw.append(st.session_state["garantia_real_tipo"])
+    opcoes_garantia = [""] + ordenar_alfabetico_ptbr(gar_raw)
+
+    opcoes_imov_gar = ordenar_alfabetico_ptbr([
+        f"{p['nome']} | Mat. {p['matricula']}".strip() if p.get("matricula") else p.get("nome", "")
+        for p in props_atuais if p.get("nome")
+    ])
+
+    g1, g2, g3 = st.columns([1.8, 1.6, 1.0])
+    g1.selectbox(
+        "Tipo de Garantia Real",
+        opcoes_garantia,
+        key=preparar_widget_lista("garantia_real_tipo", opcoes_garantia),
+        on_change=cb_sync_campo,
+        args=("garantia_real_tipo",),
+    )
+    g2.text_input(
+        "Nome do Imóvel em Garantia",
+        key=preparar_widget("garantia_real_imovel"),
+        on_change=cb_sync_campo,
+        args=("garantia_real_imovel",),
+        placeholder="Ex.: Fazenda Boa Vista",
+    )
+    g3.text_input(
+        "Nº da Matrícula (Garantia)",
+        key=preparar_widget("garantia_real_matricula"),
+        on_change=cb_sync_campo,
+        args=("garantia_real_matricula",),
+        placeholder="Ex.: 12.345",
+    )
+    if opcoes_imov_gar:
+        st.selectbox(
+            "Preencher Garantia Real a partir de um imóvel salvo do cliente (opcional):",
+            [""] + opcoes_imov_gar,
+            key="_w_seletor_imovel_garantia",
+            on_change=cb_aplicar_imovel_garantia,
+        )
+
+    # ========================================================================
+    # DEMARCAÇÃO GEORREFERENCIADA DE GLEBAS (GOOGLE EARTH / KML E KMZ)
+    # Ativação automática em destaque quando o item/serviço envolve plantio ou reformas!
+    # ========================================================================
+    item_atual_gleba = (
+        st.session_state.get("item_financiado_custom", "")
+        if st.session_state.get("item_financiado") == "OUTRO ITEM (DIGITAR MANUALMENTE)"
+        else st.session_state.get("item_financiado", "")
+    )
+    exige_gleba = item_exige_gleba_kml(
+        st.session_state.get("tipo_servico", ""),
+        item_atual_gleba,
+        st.session_state.get("cultura", ""),
+    )
+    glebas_salvas = list(st.session_state.get("glebas_kml") or [])
+    area_total_ha = round(sum(float(g.get("area_ha") or 0.0) for g in glebas_salvas), 4)
+    titulo_exp_gleba = (
+        f"🛰️ Demarcação Georreferenciada de Glebas (Google Earth / KML) — "
+        f"{len(glebas_salvas)} gleba(s) | {area_total_ha:.4f} ha"
+        if glebas_salvas
+        else (
+            "🛰️ Demarcação Georreferenciada de Glebas (Google Earth / KML) — Recomendada para Plantio / Reformas"
+            if exige_gleba
+            else "🛰️ Demarcação Georreferenciada de Glebas (Google Earth / KML) — Opcional"
+        )
+    )
+
+    with st.expander(titulo_exp_gleba, expanded=bool(exige_gleba or glebas_salvas)):
+        if exige_gleba:
+            st.info(
+                "🌱 **Item de Plantio / Reforma identificado:** importe o arquivo `.kml` ou `.kmz` do **Google Earth** "
+                "ou demarque os vértices diretamente no mapa de satélite abaixo para vincular a gleba georreferenciada à proposta."
+            )
+        else:
+            st.caption(
+                "Importe arquivos `.kml` / `.kmz` gerados no Google Earth ou demarque polígonos no mapa de satélite. "
+                "Os dados das glebas ficam salvos automaticamente junto à proposta."
+            )
+
+        gl_col1, gl_col2 = st.columns([1.4, 1.6])
+        with gl_col1:
+            up_kml = st.file_uploader(
+                "📂 Importar arquivo do Google Earth (.kml ou .kmz)",
+                type=["kml", "kmz"],
+                key="uploader_gleba_kml",
+            )
+            if up_kml is not None:
+                if st.button("📥 Processar e Anexar Glebas do Arquivo KML/KMZ", type="primary", use_container_width=True):
+                    try:
+                        novas_g = importar_arquivo_kml_kmz(up_kml.name, up_kml.getvalue())
+                        if novas_g:
+                            lista_atual_g = list(st.session_state.get("glebas_kml") or [])
+                            lista_atual_g.extend(novas_g)
+                            st.session_state["glebas_kml"] = lista_atual_g
+                            executar_salvamento_automatico(origem="edicao")
+                            st.success(f"✅ {len(novas_g)} gleba(s) importada(s) de '{up_kml.name}'!")
+                            st.rerun()
+                        else:
+                            st.warning("Nenhuma coordenada/polígono encontrada neste arquivo KML/KMZ.")
+                    except Exception as exc_kml:
+                        st.error(f"❌ Erro ao ler o arquivo KML/KMZ: {exc_kml}")
+
+        with gl_col2:
+            with st.form("form_demarcacao_manual_gleba", clear_on_submit=True):
+                st.markdown("**➕ Demarcar Gleba Manualmente (ou colando pontos do mapa abaixo):**")
+                gm1, gm2 = st.columns([1.8, 1.0])
+                nome_nova_g = gm1.text_input("Nome da Gleba / Talhão *", placeholder="Ex.: Talhão 01 - Plantio Café")
+                tipo_nova_g = gm2.selectbox("Geometria", ["Polígono", "Linha", "Ponto"])
+                coords_nova_g = st.text_area(
+                    "Coordenadas (latitude, longitude — uma por linha ou separadas por ';')",
+                    height=68,
+                    placeholder="-20.612100, -42.152300 ; -20.612500, -42.151000 ; -20.613400, -42.151800",
+                )
+                obs_nova_g = st.text_input("Observação técnica da gleba (opcional)", placeholder="Ex.: Lavoura nova espaçamento 3,0 x 0,7m")
+                if st.form_submit_button("📍 Salvar Gleba Demarcada", use_container_width=True):
+                    pts_man = []
+                    for ped in re.split(r"[;\n]+", coords_nova_g or ""):
+                        ped = ped.strip()
+                        if not ped:
+                            continue
+                        partes_c = [x.strip() for x in ped.split(",")]
+                        if len(partes_c) >= 2:
+                            try:
+                                lat_m = float(partes_c[0])
+                                lon_m = float(partes_c[1])
+                                if -90.0 <= lat_m <= 90.0 and -180.0 <= lon_m <= 180.0:
+                                    pts_man.append([round(lat_m, 7), round(lon_m, 7)])
+                            except ValueError:
+                                pass
+                    min_pts = 3 if tipo_nova_g == "Polígono" else (2 if tipo_nova_g == "Linha" else 1)
+                    if not nome_nova_g.strip():
+                        st.error("❌ Informe o Nome da Gleba / Talhão.")
+                    elif len(pts_man) < min_pts:
+                        st.error(f"❌ Para '{tipo_nova_g}', informe pelo menos {min_pts} coordenada(s) válida(s) no formato latitude, longitude.")
+                    else:
+                        a_ha, p_m, clat, clon = calcular_metricas_gleba(pts_man, tipo_nova_g)
+                        lista_atual_g = list(st.session_state.get("glebas_kml") or [])
+                        lista_atual_g.append({
+                            "nome": nome_nova_g.strip(),
+                            "tipo": tipo_nova_g,
+                            "area_ha": a_ha,
+                            "perimetro_m": p_m,
+                            "centro_lat": clat,
+                            "centro_lon": clon,
+                            "vertices": len(pts_man),
+                            "coordenadas": pts_man,
+                            "observacao": obs_nova_g.strip(),
+                            "arquivo_origem": "Demarcação no Sistema",
+                        })
+                        st.session_state["glebas_kml"] = lista_atual_g
+                        executar_salvamento_automatico(origem="edicao")
+                        st.success(f"✅ Gleba '{nome_nova_g.strip()}' salva ({a_ha:.4f} ha)!")
+                        st.rerun()
+
+        # Mapa de Satélite interativo (mostra todas as glebas e captura vértices com clique)
+        components.html(montar_html_mapa_satelite_glebas(glebas_salvas), height=465)
+
+        if glebas_salvas:
+            df_gl = pd.DataFrame([
+                {
+                    "#": idx_g + 1,
+                    "Gleba / Talhão": g.get("nome", ""),
+                    "Tipo": g.get("tipo", "Polígono"),
+                    "Área (ha)": round(float(g.get("area_ha") or 0.0), 4),
+                    "Perímetro (m)": round(float(g.get("perimetro_m") or 0.0), 2),
+                    "Vértices": int(g.get("vertices") or len(g.get("coordenadas") or [])),
+                    "Centro (Lat, Lon)": f"{g.get('centro_lat', '')}, {g.get('centro_lon', '')}",
+                    "Origem": g.get("arquivo_origem", ""),
+                    "Observação": g.get("observacao", ""),
+                }
+                for idx_g, g in enumerate(glebas_salvas)
+            ])
+            st.dataframe(df_gl, use_container_width=True, hide_index=True)
+
+            ga1, ga2, ga3 = st.columns([1.4, 1.3, 1.3])
+            nome_cli_kml = re.sub(r"[^A-Za-z0-9_-]+", "_", st.session_state.get("cliente_nome") or "GLEBAS").strip("_")
+            kml_export_bytes = gerar_kml_google_earth(
+                glebas_salvas,
+                titulo_doc=f"Glebas — {st.session_state.get('cliente_nome') or 'Regularize'}",
+            )
+            ga1.download_button(
+                "🌍 Baixar Arquivo .KML (Google Earth)",
+                data=kml_export_bytes,
+                file_name=f"GLEBAS_{nome_cli_kml}.kml",
+                mime="application/vnd.google-earth.kml+xml",
+                use_container_width=True,
+            )
+            op_rem_g = [f"{i + 1} — {g.get('nome', 'Gleba')}" for i, g in enumerate(glebas_salvas)]
+            sel_rem_g = ga2.selectbox("Remover gleba:", [""] + op_rem_g, key="sel_remover_gleba_kml", label_visibility="collapsed")
+            if ga3.button("🗑️ Remover Gleba Selecionada", use_container_width=True):
+                if sel_rem_g:
+                    idx_rem = int(sel_rem_g.split(" — ", 1)[0]) - 1
+                    nova_lista_g = [g for i, g in enumerate(glebas_salvas) if i != idx_rem]
+                    st.session_state["glebas_kml"] = nova_lista_g
+                    executar_salvamento_automatico(origem="edicao")
+                    st.rerun()
+
     # Checklist de Documentos
     st.markdown("#### ✅ Checklist de Documentos")
     chk = st.session_state.get("checklist_docs", {})
@@ -2925,6 +3920,18 @@ if aba_ativa == "📋 1. Nova Proposta & Cliente":
         on_change=cb_sync_campo,
         args=("parecer_agencia",),
         height=75,
+    )
+
+    # OBSERVAÇÃO INTERNA DA EQUIPE (NÃO IMPRESSA NOS PDFs!)
+    st.divider()
+    st.markdown("#### 📝 Observações Internas da Equipe (NÃO sai na impressão)")
+    st.text_area(
+        "Anotações internas de acompanhamento, pendências ou recados entre a equipe (uso exclusivo no sistema — nunca é impresso em nenhum PDF):",
+        key=preparar_widget("observacoes_internas"),
+        on_change=cb_sync_campo,
+        args=("observacoes_internas",),
+        height=85,
+        placeholder="Ex.: Cliente ficou de enviar CCIR atualizado na quinta-feira; gerente solicitou reforço de garantia...",
     )
 
     executar_salvamento_automatico(origem="edicao")
@@ -3166,6 +4173,15 @@ elif aba_ativa == "🧾 3. Ordem de Serviço & LGPD":
             args=("forma_pagamento",),
         )
 
+    st.text_area(
+        "Detalhamento / Origem dos Acréscimos e Taxas Adicionais (opcional — sai especificado na Ordem de Serviço):",
+        key=preparar_widget("descricao_acrescimos"),
+        on_change=cb_sync_campo,
+        args=("descricao_acrescimos",),
+        height=70,
+        placeholder="Ex.: Emissão de Certidão de Inteiro Teor (R$ 150,00) + Atualização de CAR/CCIR (R$ 200,00)...",
+    )
+
     # Painel financeiro espaçoso e bem organizado
     d_calc = montar_dicionario_proposta()
     val_prop_c = float(d_calc["valor_proposto"] or 0.0)
@@ -3208,6 +4224,13 @@ elif aba_ativa == "🧾 3. Ordem de Serviço & LGPD":
         f"**Titular:** {d_calc['cliente_nome']}  |  **CPF/CNPJ:** {fmt_doc(d_calc['cliente_cpf'])}\n\n"
         f"**Contabilidade:** {cont_linha}\n\n"
         "Este documento é válido para todas as instituições financeiras e cooperativas de crédito."
+    )
+    st.text_input(
+        "🔑 Senha Gov.br do Produtor (opcional — sai no espaço dedicado do Termo de Consentimento / Imagem; deixe vazio para preencher à mão):",
+        key=preparar_widget("senha_gov_br"),
+        on_change=cb_sync_campo,
+        args=("senha_gov_br",),
+        placeholder="Deixe em branco para o cliente anotar à mão no termo impresso",
     )
 
     if tem_permissao("criar_editar_proposta"):
@@ -3291,6 +4314,26 @@ elif aba_ativa == "🖨️ 4. Imprimir / PDFs (P&B)":
                 use_container_width=True,
             )
 
+        # Recibo Anexado (NÃO entra no pacote padrão — impresso exclusivamente quando solicitado!)
+        if d_pdf.get("status_proposta") == "FINALIZADA" and (d_pdf.get("recibo_anexado") or d_pdf.get("data_baixa")):
+            st.divider()
+            rec_a4 = d_pdf.get("recibo_anexado") or {}
+            num_r_a4 = rec_a4.get("numero_recibo") or (f"REC-{int(d_pdf['proposta_id']):05d}" if d_pdf.get("proposta_id") else "RECIBO")
+            dt_b_a4 = fmt_dt_brasilia(d_pdf.get("data_baixa"))[:10] if d_pdf.get("data_baixa") else ""
+            st.success(
+                f"🧾 **Recibo Anexado Disponível ({num_r_a4}):** esta proposta está **FINALIZADA**"
+                + (f" com data de baixa em **{pd.to_datetime(d_pdf['data_baixa']).strftime('%d/%m/%Y')}**." if d_pdf.get("data_baixa") else ".")
+                + " O recibo não é impresso automaticamente — baixe abaixo somente quando desejar imprimir."
+            )
+            pdf_recibo_a4 = gerar_pdf_bytes(d_pdf, ["RECIBO DE PAGAMENTO"], empresa_cfg=EMPRESA_ATUAL, taxa_cheia_cfg=TAXA_CHEIA_ATUAL)
+            st.download_button(
+                label=f"🖨️ Baixar / Imprimir Recibo Anexado ({num_r_a4}) — PDF (P&B)",
+                data=pdf_recibo_a4,
+                file_name=f"RECIBO_{num_r_a4}_{nome_arquivo_base}.pdf",
+                mime="application/pdf",
+                use_container_width=True,
+            )
+
     renderizar_rodape_navegacao(
         aba_anterior="🧾 3. Ordem de Serviço & LGPD",
         rotulo_ant="Voltar: 3. OS & LGPD",
@@ -3313,10 +4356,11 @@ elif aba_ativa == "🗂️ 5. Histórico & Cadastros":
         else:
             st.error(txt_mh)
         st.session_state["_msg_hist_acao"] = None
-    f1, f2, f3 = st.columns([2, 1.5, 1])
+    f1, f2, f3, f4 = st.columns([2.0, 1.3, 1.1, 0.9])
     busca_hist = f1.text_input("Filtrar por Nome ou CPF/CNPJ:", placeholder="")
     banco_hist = f2.selectbox("Filtrar por Banco:", ["TODOS"] + ordenar_alfabetico_ptbr(listas_cat["BANCO"]))
-    limite_hist = f3.number_input("Máximo de registros", min_value=20, max_value=2000, value=200, step=50)
+    status_hist = f3.selectbox("Status da Proposta:", ["TODAS", "EM ANDAMENTO", "FINALIZADA"])
+    limite_hist = f4.number_input("Máximo", min_value=20, max_value=2000, value=200, step=50)
 
     ver_todos = tem_permissao("ver_historico_todos")
     if not ver_todos:
@@ -3326,6 +4370,11 @@ elif aba_ativa == "🗂️ 5. Histórico & Cadastros":
         SELECT p.id, p.data_proposta, c.nome AS cliente, p.cliente_cpf_cnpj AS cpf_cnpj,
                p.banco_destino AS banco, COALESCE(p.banco_municipio, '') AS banco_municipio, p.tipo_servico AS servico,
                p.item_financiado AS item, p.valor_proposto, p.valor_total_os,
+               COALESCE(NULLIF(p.status_proposta, ''), 'EM ANDAMENTO') AS status_proposta,
+               p.data_baixa,
+               COALESCE(p.historico_pagamento, '[]'::jsonb) AS historico_pagamento,
+               COALESCE(p.recibo_anexado, '{}'::jsonb) AS recibo_anexado,
+               COALESCE(p.garantia_real_tipo, '') AS garantia_real_tipo,
                p.criado_por, COALESCE(u_cri.nome, '') AS criado_por_nome, p.criado_em,
                COALESCE(p.atualizado_em, p.criado_em) AS ultima_atualizacao,
                COALESCE(NULLIF(p.atualizado_por, ''), p.criado_por, '') AS atualizado_por,
@@ -3338,6 +4387,7 @@ elif aba_ativa == "🗂️ 5. Histórico & Cadastros":
                ON LOWER(u_upd.email) = LOWER(COALESCE(NULLIF(p.atualizado_por, ''), p.criado_por))
         WHERE (:busca = '' OR UPPER(c.nome) LIKE :termo OR p.cliente_cpf_cnpj LIKE :termo_num)
           AND (:banco = 'TODOS' OR p.banco_destino = :banco)
+          AND (:status = 'TODAS' OR COALESCE(NULLIF(p.status_proposta, ''), 'EM ANDAMENTO') = :status)
           AND (:ver_todos = TRUE OR LOWER(p.criado_por) = :usuario_atual OR LOWER(COALESCE(p.atualizado_por, '')) = :usuario_atual)
         ORDER BY COALESCE(p.atualizado_em, p.criado_em) DESC, p.id DESC
         LIMIT :lim
@@ -3351,6 +4401,7 @@ elif aba_ativa == "🗂️ 5. Histórico & Cadastros":
                 "termo": f"%{busca_hist.strip().upper()}%",
                 "termo_num": f"%{apenas_digitos(busca_hist) or busca_hist.strip()}%",
                 "banco": banco_hist,
+                "status": status_hist,
                 "ver_todos": ver_todos,
                 "usuario_atual": usuario_atual,
                 "lim": int(limite_hist),
@@ -3363,6 +4414,18 @@ elif aba_ativa == "🗂️ 5. Histórico & Cadastros":
         df_exibir["data_proposta"] = pd.to_datetime(df_exibir["data_proposta"]).dt.strftime("%d/%m/%Y")
         df_exibir["valor_proposto_fmt"] = df_exibir["valor_proposto"].apply(lambda x: fmt_moeda(x))
         df_exibir["valor_total_os_fmt"] = df_exibir["valor_total_os"].apply(lambda x: fmt_moeda(x))
+        df_exibir["status_fmt"] = df_exibir["status_proposta"].apply(
+            lambda st_v: "✅ FINALIZADA" if str(st_v).upper() == "FINALIZADA" else "⏳ EM ANDAMENTO"
+        )
+        df_exibir["data_baixa_fmt"] = df_exibir["data_baixa"].apply(
+            lambda x: pd.to_datetime(x).strftime("%d/%m/%Y") if pd.notna(x) else ""
+        )
+        df_exibir["recibo_fmt"] = [
+            (r_rec.get("numero_recibo") or f"REC-{int(pid_r):05d}")
+            if (str(st_r).upper() == "FINALIZADA" and isinstance(r_rec, dict) and r_rec)
+            else ""
+            for pid_r, st_r, r_rec in zip(df_exibir["id"], df_exibir["status_proposta"], df_exibir["recibo_anexado"])
+        ]
         df_exibir["criado_por_fmt"] = [
             fmt_usuario_historico(em, nm)
             for em, nm in zip(df_exibir["criado_por"], df_exibir["criado_por_nome"])
@@ -3375,12 +4438,16 @@ elif aba_ativa == "🗂️ 5. Histórico & Cadastros":
         ]
 
         df_tabela = df_exibir[[
-            "id", "data_proposta", "cliente", "cpf_cnpj", "banco", "banco_municipio",
-            "servico", "item", "valor_proposto_fmt", "valor_total_os_fmt",
+            "id", "status_fmt", "data_baixa_fmt", "recibo_fmt",
+            "data_proposta", "cliente", "cpf_cnpj", "banco", "banco_municipio",
+            "servico", "item", "garantia_real_tipo", "valor_proposto_fmt", "valor_total_os_fmt",
             "ultima_atualizacao_fmt", "atualizado_por_fmt",
             "criado_por_fmt", "criado_em_fmt",
         ]].fillna("").rename(columns={
             "id": "Nº",
+            "status_fmt": "Status",
+            "data_baixa_fmt": "Data de Baixa",
+            "recibo_fmt": "Recibo Anexado",
             "data_proposta": "Data",
             "cliente": "Produtor / Cliente",
             "cpf_cnpj": "CPF/CNPJ",
@@ -3388,6 +4455,7 @@ elif aba_ativa == "🗂️ 5. Histórico & Cadastros":
             "banco_municipio": "Município Banco",
             "servico": "Linha / Serviço",
             "item": "Item Financiado",
+            "garantia_real_tipo": "Garantia Real",
             "valor_proposto_fmt": "Valor Proposto",
             "valor_total_os_fmt": "Total OS",
             "ultima_atualizacao_fmt": "Última Atualização",
@@ -3427,6 +4495,224 @@ elif aba_ativa == "🗂️ 5. Histórico & Cadastros":
             c_exp.caption("🔒 Exportação em Excel restrita ao Admin/Supervisor.")
     else:
         st.info("Nenhuma proposta salva encontrada para os filtros informados.")
+
+    # ========================================================================
+    # PROPOSTAS FINALIZADAS, HISTÓRICO DE PAGAMENTOS & RECIBOS ANEXADOS (SOB DEMANDA)
+    # ========================================================================
+    if not df_hist.empty:
+        st.divider()
+        st.subheader("🧾 Propostas Finalizadas, Pagamentos e Recibos Anexados")
+        st.caption(
+            "Registre o histórico de pagamentos, dê baixa nas propostas concluídas e gere automaticamente o Recibo oficial "
+            "nos moldes da Regularize. O recibo fica anexado à proposta e só é impresso quando você solicitar."
+        )
+
+        tab_fin_list, tab_fin_baixa = st.tabs([
+            "✅ Propostas Finalizadas (Recibos Anexados)",
+            "💰 Registrar Pagamentos & Finalizar Proposta (Dar Baixa)",
+        ])
+
+        # --- SUB-ABA 5.1: TODAS AS PROPOSTAS FINALIZADAS + IMPRESSÃO SOB DEMANDA DO RECIBO ---
+        with tab_fin_list:
+            df_finalizadas = df_hist[df_hist["status_proposta"].str.upper() == "FINALIZADA"].copy()
+            if df_finalizadas.empty:
+                st.info("Nenhuma proposta finalizada para os filtros atuais. Use a aba ao lado para dar baixa e anexar o recibo.")
+            else:
+                linhas_fin = []
+                op_recibos_fin = {}
+                for _, rf in df_finalizadas.iterrows():
+                    pid_f = int(rf["id"])
+                    rec_f = rf["recibo_anexado"] if isinstance(rf["recibo_anexado"], dict) else {}
+                    hp_f = rf["historico_pagamento"] if isinstance(rf["historico_pagamento"], list) else []
+                    num_rec_f = rec_f.get("numero_recibo") or f"REC-{pid_f:05d}"
+                    dt_b_f = pd.to_datetime(rf["data_baixa"]).strftime("%d/%m/%Y") if pd.notna(rf["data_baixa"]) else ""
+                    soma_f = round(sum((parse_moeda_br(x.get("valor")) or 0.0) for x in hp_f if isinstance(x, dict)), 2)
+                    tot_os_f = float(rf["valor_total_os"] or 0.0)
+                    tot_pago_f = soma_f if soma_f > 0 else tot_os_f
+                    linhas_fin.append({
+                        "Proposta": f"#{pid_f}",
+                        "Recibo": num_rec_f,
+                        "Produtor / Cliente": rf["cliente"],
+                        "CPF/CNPJ": fmt_doc(rf["cpf_cnpj"]),
+                        "Banco": rf["banco"] or "",
+                        "Data de Baixa": dt_b_f,
+                        "Pagamentos": len(hp_f),
+                        "Total OS": fmt_moeda(tot_os_f, vazio_se_zero=False),
+                        "Total Pago": fmt_moeda(tot_pago_f, vazio_se_zero=False),
+                    })
+                    rot_rec = f"{rf['cliente']} | Proposta #{pid_f} | {num_rec_f} | Baixa: {dt_b_f or '—'} | {fmt_moeda(tot_pago_f, vazio_se_zero=False)}"
+                    op_recibos_fin[rot_rec] = pid_f
+
+                st.dataframe(pd.DataFrame(linhas_fin), use_container_width=True, hide_index=True)
+
+                chaves_rec_ord = ordenar_alfabetico_ptbr(list(op_recibos_fin.keys()))
+                sel_rec_print = st.selectbox(
+                    "Selecione uma proposta finalizada para visualizar o histórico de pagamento ou imprimir o Recibo Anexado:",
+                    options=chaves_rec_ord,
+                    key="hist_sel_recibo_anexado",
+                )
+                pid_rec_sel = op_recibos_fin[sel_rec_print]
+                dados_rec_pdf = carregar_dados_proposta_para_recibo(pid_rec_sel)
+                if dados_rec_pdf:
+                    hp_sel = dados_rec_pdf.get("historico_pagamento") or []
+                    if hp_sel:
+                        st.markdown("**Histórico de Pagamentos desta Proposta:**")
+                        st.dataframe(
+                            pd.DataFrame([
+                                {
+                                    "Data": pd.to_datetime(p.get("data")).strftime("%d/%m/%Y") if p.get("data") else "",
+                                    "Forma": p.get("forma", ""),
+                                    "Valor": fmt_moeda(p.get("valor"), vazio_se_zero=False),
+                                    "Observação": p.get("observacao", ""),
+                                    "Registrado por": p.get("registrado_por", ""),
+                                }
+                                for p in hp_sel if isinstance(p, dict)
+                            ]),
+                            use_container_width=True,
+                            hide_index=True,
+                        )
+
+                    col_imp_rec, col_reab_rec = st.columns([2.2, 1.0])
+                    if tem_permissao("gerar_pdf"):
+                        num_rec_dl = (dados_rec_pdf.get("recibo_anexado") or {}).get("numero_recibo") or f"REC-{pid_rec_sel:05d}"
+                        nome_cli_dl = re.sub(r"[^A-Za-z0-9_-]+", "_", dados_rec_pdf.get("cliente_nome") or "CLIENTE").strip("_")
+                        bytes_rec = gerar_pdf_bytes(
+                            dados_rec_pdf,
+                            ["RECIBO DE PAGAMENTO"],
+                            empresa_cfg=EMPRESA_ATUAL,
+                            taxa_cheia_cfg=TAXA_CHEIA_ATUAL,
+                        )
+                        col_imp_rec.download_button(
+                            label=f"🖨️ Imprimir / Baixar Recibo Anexado ({num_rec_dl}) — PDF (P&B)",
+                            data=bytes_rec,
+                            file_name=f"RECIBO_{num_rec_dl}_{nome_cli_dl}.pdf",
+                            mime="application/pdf",
+                            type="primary",
+                            use_container_width=True,
+                        )
+                    else:
+                        col_imp_rec.caption("🔒 Seu usuário não tem autorização para gerar PDFs.")
+
+                    if eh_admin_sistema():
+                        if col_reab_rec.button("↩️ Reabrir Proposta (Admin)", key=f"btn_reabrir_prop_{pid_rec_sel}", use_container_width=True):
+                            reabrir_proposta_db(pid_rec_sel)
+                            st.session_state["_msg_hist_acao"] = ("ok", f"↩️ Proposta #{pid_rec_sel} reaberta para EM ANDAMENTO.")
+                            st.rerun()
+
+        # --- SUB-ABA 5.2: REGISTRAR PAGAMENTOS E FINALIZAR PROPOSTA (GERAR/ANEXAR RECIBO) ---
+        with tab_fin_baixa:
+            if not tem_permissao("criar_editar_proposta"):
+                st.warning("🔒 Seu perfil é Somente Consulta e não pode registrar pagamentos ou finalizar propostas.")
+            else:
+                sel_prop_baixa = st.selectbox(
+                    "Selecione a proposta para lançar pagamentos ou finalizar (dar baixa):",
+                    options=chaves_props_ord,
+                    key="hist_sel_prop_baixa",
+                )
+                pid_baixa = op_props[sel_prop_baixa]
+                dados_b = carregar_dados_proposta_para_recibo(pid_baixa)
+                if dados_b:
+                    tot_os_b = float(dados_b.get("valor_total_os") or 0.0)
+                    hp_b = list(dados_b.get("historico_pagamento") or [])
+                    tot_pago_b = round(sum((parse_moeda_br(x.get("valor")) or 0.0) for x in hp_b if isinstance(x, dict)), 2)
+                    saldo_b = max(0.0, round(tot_os_b - tot_pago_b, 2))
+                    st_b = dados_b.get("status_proposta") or "EM ANDAMENTO"
+
+                    mb1, mb2, mb3, mb4 = st.columns(4)
+                    mb1.metric("Status Atual", "✅ FINALIZADA" if st_b == "FINALIZADA" else "⏳ EM ANDAMENTO")
+                    mb2.metric("Valor Total OS", fmt_moeda(tot_os_b, vazio_se_zero=False))
+                    mb3.metric("Total Pago", fmt_moeda(tot_pago_b, vazio_se_zero=False))
+                    mb4.metric("Saldo Restante", fmt_moeda(saldo_b, vazio_se_zero=False))
+
+                    # Histórico de pagamentos já registrados nesta proposta
+                    if hp_b:
+                        st.markdown("**📋 Histórico de Pagamentos Lançados:**")
+                        st.dataframe(
+                            pd.DataFrame([
+                                {
+                                    "#": idx_hp + 1,
+                                    "Data": pd.to_datetime(p.get("data")).strftime("%d/%m/%Y") if p.get("data") else "",
+                                    "Forma": p.get("forma", ""),
+                                    "Valor": fmt_moeda(p.get("valor"), vazio_se_zero=False),
+                                    "Observação": p.get("observacao", ""),
+                                    "Registrado por": p.get("registrado_por", ""),
+                                }
+                                for idx_hp, p in enumerate(hp_b) if isinstance(p, dict)
+                            ]),
+                            use_container_width=True,
+                            hide_index=True,
+                        )
+                        if eh_admin_sistema():
+                            op_rem_p = [
+                                f"#{i + 1} — {pd.to_datetime(p.get('data')).strftime('%d/%m/%Y') if p.get('data') else ''} | {fmt_moeda(p.get('valor'), vazio_se_zero=False)} ({p.get('forma', '')})"
+                                for i, p in enumerate(hp_b) if isinstance(p, dict)
+                            ]
+                            crp1, crp2 = st.columns([2.4, 1.0])
+                            rem_p_sel = crp1.selectbox("Remover lançamento de pagamento (Admin):", [""] + op_rem_p, key=f"rem_pag_sel_{pid_baixa}")
+                            crp2.write("")
+                            crp2.write("")
+                            if crp2.button("🗑️ Remover Lançamento", key=f"btn_rem_pag_{pid_baixa}", use_container_width=True):
+                                if rem_p_sel:
+                                    idx_rm_p = int(rem_p_sel.split(" — ", 1)[0].replace("#", "")) - 1
+                                    nova_hp = [p for i, p in enumerate(hp_b) if i != idx_rm_p]
+                                    salvar_historico_pagamento_db(pid_baixa, nova_hp)
+                                    st.session_state["_msg_hist_acao"] = ("ok", f"🗑️ Lançamento removido da Proposta #{pid_baixa}.")
+                                    st.rerun()
+
+                    cp_add, cp_fin = st.columns(2)
+                    with cp_add:
+                        with st.form(f"form_add_pag_prop_{pid_baixa}", clear_on_submit=True):
+                            st.markdown("**➕ Lançar Pagamento (Parcial ou Integral)**")
+                            dt_pg_in = st.date_input("Data do Pagamento", value=date.today(), format="DD/MM/YYYY")
+                            val_pg_in = st.text_input(
+                                "Valor Pago (R$) *",
+                                value=fmt_input_moeda_br(saldo_b if saldo_b > 0 else tot_os_b),
+                                placeholder="Ex.: R$ 1.500,00",
+                            )
+                            frm_pg_in = st.selectbox("Forma de Pagamento", ordenar_alfabetico_ptbr(FORMAS_PAGAMENTO_RECIBO_PADRAO))
+                            obs_pg_in = st.text_input("Observação / Comprovante", placeholder="Ex.: Entrada PIX / Parcela 1")
+                            if st.form_submit_button("💾 Registrar Pagamento no Histórico", use_container_width=True):
+                                val_pg_num = parse_moeda_br(val_pg_in)
+                                if not val_pg_num or val_pg_num <= 0:
+                                    st.error("❌ Informe um valor de pagamento válido maior que zero.")
+                                else:
+                                    hp_b.append({
+                                        "data": dt_pg_in.isoformat(),
+                                        "forma": frm_pg_in,
+                                        "valor": val_pg_num,
+                                        "observacao": obs_pg_in.strip(),
+                                        "registrado_por": usuario_atual,
+                                    })
+                                    salvar_historico_pagamento_db(pid_baixa, hp_b)
+                                    registrar_auditoria(
+                                        "REGISTRAR_PAGAMENTO",
+                                        f"Proposta #{pid_baixa} | {fmt_moeda(val_pg_num, vazio_se_zero=False)} ({frm_pg_in})",
+                                    )
+                                    st.session_state["_msg_hist_acao"] = ("ok", f"💰 Pagamento de {fmt_moeda(val_pg_num, vazio_se_zero=False)} registrado na Proposta #{pid_baixa}!")
+                                    st.rerun()
+
+                    with cp_fin:
+                        with st.form(f"form_finalizar_prop_{pid_baixa}"):
+                            st.markdown("**✅ Finalizar Proposta (Dar Baixa & Anexar Recibo)**")
+                            dt_b_default = dados_b.get("data_baixa") if isinstance(dados_b.get("data_baixa"), date) else date.today()
+                            dt_baixa_in = st.date_input("Data de Baixa *", value=dt_b_default, format="DD/MM/YYYY")
+                            frm_baixa_in = st.selectbox("Forma de Pagamento da Quitação", ordenar_alfabetico_ptbr(FORMAS_PAGAMENTO_RECIBO_PADRAO))
+                            obs_baixa_in = st.text_input("Observação da Baixa / Quitação", placeholder="Ex.: Quitação integral na emissão da minuta")
+                            st.caption("Ao finalizar, o sistema gera e anexa automaticamente o Recibo à proposta com a Data de Baixa e o Histórico de Pagamentos (impresso só quando solicitado).")
+                            if st.form_submit_button("✅ Finalizar Proposta e Anexar Recibo", type="primary", use_container_width=True):
+                                rec_gerado = finalizar_proposta_e_anexar_recibo_db(
+                                    pid_baixa,
+                                    dt_baixa_in,
+                                    forma_padrao=frm_baixa_in,
+                                    obs_baixa=obs_baixa_in.strip(),
+                                )
+                                if rec_gerado:
+                                    st.session_state["_msg_hist_acao"] = (
+                                        "ok",
+                                        f"✅ Proposta #{pid_baixa} FINALIZADA com Data de Baixa em {dt_baixa_in.strftime('%d/%m/%Y')}! "
+                                        f"Recibo {rec_gerado['numero_recibo']} anexado automaticamente na aba 'Propostas Finalizadas'.",
+                                    )
+                                    st.rerun()
 
     # ========================================================================
     # EXCLUSÃO DE DADOS DO HISTÓRICO (ACESSO EXCLUSIVO PARA ADMINISTRADORES)
@@ -4337,6 +5623,7 @@ elif aba_ativa == "⚙️ 7. Configurações do Sistema":
             "CARENCIA": "Opções de Carência",
             "TIPO_CLIENTE": "Tipos de Cliente / Enquadramento",
             "TIPO_ENVIO": "Tipos de Envio dos Documentos",
+            "GARANTIA_REAL": "Tipos de Garantia Real",
         }
         cat_sel = st.selectbox(
             "Escolha a lista para editar:",
