@@ -1,5 +1,5 @@
 # ============================================================================
-# ARQUIVO: pdf_generator.py (Versão 21.0 — Regularize Assessoria Rural)
+# ARQUIVO: pdf_generator.py (Versão 22.0 — Regularize Assessoria Rural)
 # O QUE ESTE ARQUIVO FAZ:
 #   Gera TODOS os 23 documentos oficiais em PDF (100% Preto e Branco):
 #   - Margens confortáveis (1,4 cm nas laterais e 1,3 cm no topo/rodapé)
@@ -118,8 +118,8 @@ def parse_moeda_br(valor):
     return round(v, 2) if abs(v) >= 0.005 else None
 
 
-def fmt_input_moeda_br(valor):
-    """Formata valor monetário no padrão brasileiro para campos de tela: ex. '10.000,00'. Vazio/zero -> ''."""
+def fmt_valor_sem_rs(valor):
+    """Formata 10000 como '10.000,00' (sem 'R$'). Se vazio ou zero, retorna ''."""
     v = parse_moeda_br(valor)
     if v is None:
         return ""
@@ -141,9 +141,9 @@ def fmt_moeda(valor, vazio_se_zero=True):
     return f"{sinal}R$ {texto}"
 
 
-def fmt_valor_sem_rs(valor):
-    """Formata 10000 como '10.000,00' (sem 'R$'). Se vazio ou zero, retorna ''."""
-    return fmt_input_moeda_br(valor)
+def fmt_input_moeda_br(valor):
+    """Formata valor monetário no padrão brasileiro COM R$ para campos de tela: ex. 'R$ 10.000,00'. Vazio/zero -> ''."""
+    return fmt_moeda(valor, vazio_se_zero=True)
 
 
 def fmt_pct_br(valor_pct):

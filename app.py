@@ -1,5 +1,5 @@
 # ============================================================================
-# ARQUIVO: app.py (Versão 21.0 — Regularize Assessoria Rural)
+# ARQUIVO: app.py (Versão 23.0 — Regularize Assessoria Rural)
 # O QUE ESTE ARQUIVO FAZ:
 #   Sistema web multiusuário em Português do Brasil (PT-BR) conectado ao
 #   PostgreSQL (Supabase), com:
@@ -1233,10 +1233,11 @@ CAMPOS_ESCALARES = [
     "renda_extra_2_desc", "renda_extra_2_val", "bens",
 ]
 
-# Campos monetários no padrão brasileiro (ex.: 10.000,00; quando vazio fica em branco)
+# Campos monetários no padrão brasileiro com R$ (ex.: R$ 10.000,00; quando vazio fica em branco)
 CAMPOS_MONETARIOS_ESCALARES = {
     "valor_proposto",
     "credito_valor",
+    "beneficio_valor",
     "parcela_consorcio",
     "renda_extra_1_val",
     "renda_extra_2_val",
@@ -1357,7 +1358,7 @@ def preparar_widget(chave):
 
 
 def preparar_widget_moeda(chave):
-    """Garante que um campo monetário comece formatado como '10.000,00' ou '' (nunca '0,00')."""
+    """Garante que um campo monetário comece formatado como 'R$ 10.000,00' ou '' (nunca 'R$ 0,00')."""
     wk = f"_w_{chave}"
     if wk not in st.session_state:
         st.session_state[wk] = fmt_input_moeda_br(st.session_state.get(chave))
@@ -1460,7 +1461,7 @@ def cb_sync_campo(chave, formatar_doc=False, formatar_moeda=False, formatar_tel=
 
 
 def cb_sync_prop_moeda(idx, pref, campo_p):
-    """Formata valores monetários de venda nas propriedades (ex.: 10.000,00; vazio -> '') e auto-salva."""
+    """Formata valores monetários de venda nas propriedades (ex.: R$ 10.000,00; vazio -> '') e auto-salva."""
     wk = f"_w_p_{pref}_{idx}"
     if wk in st.session_state:
         num = parse_moeda_br(st.session_state[wk])
@@ -1472,7 +1473,7 @@ def cb_sync_prop_moeda(idx, pref, campo_p):
 
 
 def cb_sync_sem_moeda(campo_s):
-    """Formata valores monetários de semoventes (ex.: 2,45 ou 10.000,00; vazio -> '') e auto-salva."""
+    """Formata valores monetários de semoventes (ex.: R$ 2,45 ou R$ 10.000,00; vazio -> '') e auto-salva."""
     wk = f"_w_sem_{campo_s}"
     if wk in st.session_state:
         num = parse_moeda_br(st.session_state[wk])
@@ -2658,8 +2659,8 @@ if aba_ativa == "📋 1. Nova Proposta & Cliente":
         key=preparar_widget_moeda("valor_proposto"),
         on_change=cb_sync_campo,
         args=("valor_proposto", False, True),
-        placeholder="Ex.: 10.000,00",
-        help="Digite o valor e aperte Enter ou Tab para formatar automaticamente no padrão 10.000,00.",
+        placeholder="Ex.: R$ 10.000,00",
+        help="Digite o valor (com ou sem R$) e aperte Enter ou Tab para formatar automaticamente no padrão R$ 10.000,00.",
     )
 
     cont_raw = df_contabilidades["nome"].tolist()
@@ -2768,7 +2769,7 @@ if aba_ativa == "📋 1. Nova Proposta & Cliente":
             key=preparar_widget_moeda("credito_valor"),
             on_change=cb_sync_campo,
             args=("credito_valor", False, True),
-            placeholder="Ex.: 1.200,00",
+            placeholder="Ex.: R$ 1.200,00",
         )
         st.caption("**Consórcio:**")
         m3, m4 = st.columns(2)
@@ -2777,7 +2778,7 @@ if aba_ativa == "📋 1. Nova Proposta & Cliente":
             key=preparar_widget_moeda("parcela_consorcio"),
             on_change=cb_sync_campo,
             args=("parcela_consorcio", False, True),
-            placeholder="Ex.: 850,00",
+            placeholder="Ex.: R$ 850,00",
         )
         m4.number_input(
             "Quantidade de Parcelas do Consórcio",
@@ -2895,28 +2896,27 @@ elif aba_ativa == "🌱 2. Análise Produtiva":
                 key=f"_w_p_v26_{idx}",
                 on_change=cb_sync_prop_moeda,
                 args=(idx, "v26", "venda_2026"),
-                placeholder="Ex.: 10.000,00",
+                placeholder="Ex.: R$ 10.000,00",
             )
             r4c2.text_input(
                 "Valor de Venda 2025 (R$)",
                 key=f"_w_p_v25_{idx}",
                 on_change=cb_sync_prop_moeda,
                 args=(idx, "v25", "venda_2025"),
-                placeholder="Ex.: 10.000,00",
+                placeholder="Ex.: R$ 10.000,00",
             )
             r4c3.text_input(
                 "Valor de Venda 2024 (R$)",
                 key=f"_w_p_v24_{idx}",
                 on_change=cb_sync_prop_moeda,
                 args=(idx, "v24", "venda_2024"),
-                placeholder="Ex.: 10.000,00",
+                placeholder="Ex.: R$ 10.000,00",
             )
             p["venda_2026"] = parse_moeda_br(st.session_state.get(f"_w_p_v26_{idx}"))
             p["venda_2025"] = parse_moeda_br(st.session_state.get(f"_w_p_v25_{idx}"))
             p["venda_2024"] = parse_moeda_br(st.session_state.get(f"_w_p_v24_{idx}"))
 
     st.divider()
-    st.markdown("#### 🐄 Semoventes, Renda Extra e Bens")
     sem = st.session_state["semoventes"]
     for campo_si in ("vacas_leite", "boi_corte", "novilhas", "bezerros"):
         if f"_w_sem_{campo_si}" not in st.session_state:
@@ -2926,23 +2926,29 @@ elif aba_ativa == "🌱 2. Análise Produtiva":
     if "_w_sem_preco_litro" not in st.session_state:
         st.session_state["_w_sem_preco_litro"] = fmt_input_moeda_br(sem.get("preco_litro"))
 
-    s1, s2, s3 = st.columns(3)
-    sem["vacas_leite"] = s1.number_input("Vacas de Leite (qtd)", min_value=0, step=1, key="_w_sem_vacas_leite", placeholder="")
-    sem["litros_dia"] = s2.number_input("Litros por Dia", min_value=0.0, step=5.0, key="_w_sem_litros_dia", placeholder="")
-    s3.text_input(
-        "Preço por Litro (R$)",
-        key="_w_sem_preco_litro",
-        on_change=cb_sync_sem_moeda,
-        args=("preco_litro",),
-        placeholder="Ex.: 2,45",
+    tem_semoventes = any(
+        bool(sem.get(k))
+        for k in ("vacas_leite", "litros_dia", "preco_litro", "boi_corte", "novilhas", "bezerros")
     )
-    sem["preco_litro"] = parse_moeda_br(st.session_state.get("_w_sem_preco_litro"))
+    with st.expander("🐄 Semoventes (Vacas de Leite, Boi de Corte, Novilhas e Bezerros)", expanded=tem_semoventes):
+        s1, s2, s3 = st.columns(3)
+        sem["vacas_leite"] = s1.number_input("Vacas de Leite (qtd)", min_value=0, step=1, key="_w_sem_vacas_leite", placeholder="")
+        sem["litros_dia"] = s2.number_input("Litros por Dia", min_value=0.0, step=5.0, key="_w_sem_litros_dia", placeholder="")
+        s3.text_input(
+            "Preço por Litro (R$)",
+            key="_w_sem_preco_litro",
+            on_change=cb_sync_sem_moeda,
+            args=("preco_litro",),
+            placeholder="Ex.: R$ 2,45",
+        )
+        sem["preco_litro"] = parse_moeda_br(st.session_state.get("_w_sem_preco_litro"))
 
-    s4, s5, s6 = st.columns(3)
-    sem["boi_corte"] = s4.number_input("Boi de Corte (qtd)", min_value=0, step=1, key="_w_sem_boi_corte", placeholder="")
-    sem["novilhas"] = s5.number_input("Novilhas (qtd)", min_value=0, step=1, key="_w_sem_novilhas", placeholder="")
-    sem["bezerros"] = s6.number_input("Bezerros (qtd)", min_value=0, step=1, key="_w_sem_bezerros", placeholder="")
+        s4, s5, s6 = st.columns(3)
+        sem["boi_corte"] = s4.number_input("Boi de Corte (qtd)", min_value=0, step=1, key="_w_sem_boi_corte", placeholder="")
+        sem["novilhas"] = s5.number_input("Novilhas (qtd)", min_value=0, step=1, key="_w_sem_novilhas", placeholder="")
+        sem["bezerros"] = s6.number_input("Bezerros (qtd)", min_value=0, step=1, key="_w_sem_bezerros", placeholder="")
 
+    st.markdown("#### 💼 Renda Extra e Relação de Bens")
     re1, re2, re3, re4 = st.columns([2, 1, 2, 1])
     re1.text_input("Renda Extra 1 (Descrição)", key=preparar_widget("renda_extra_1_desc"), on_change=cb_sync_campo, args=("renda_extra_1_desc",))
     re2.text_input(
@@ -2950,7 +2956,7 @@ elif aba_ativa == "🌱 2. Análise Produtiva":
         key=preparar_widget_moeda("renda_extra_1_val"),
         on_change=cb_sync_campo,
         args=("renda_extra_1_val", False, True),
-        placeholder="Ex.: 10.000,00",
+        placeholder="Ex.: R$ 10.000,00",
     )
     re3.text_input("Renda Extra 2 (Descrição)", key=preparar_widget("renda_extra_2_desc"), on_change=cb_sync_campo, args=("renda_extra_2_desc",))
     re4.text_input(
@@ -2958,7 +2964,7 @@ elif aba_ativa == "🌱 2. Análise Produtiva":
         key=preparar_widget_moeda("renda_extra_2_val"),
         on_change=cb_sync_campo,
         args=("renda_extra_2_val", False, True),
-        placeholder="Ex.: 10.000,00",
+        placeholder="Ex.: R$ 10.000,00",
     )
 
     st.text_area("Relação de Bens (máquinas, veículos, benfeitorias)", key=preparar_widget("bens"), on_change=cb_sync_campo, args=("bens",), height=80)
@@ -3026,14 +3032,14 @@ elif aba_ativa == "🧾 3. Ordem de Serviço & LGPD":
             key=preparar_widget_moeda("desconto_extra"),
             on_change=cb_sync_campo,
             args=("desconto_extra", False, True),
-            placeholder="Ex.: 500,00",
+            placeholder="Ex.: R$ 500,00",
         )
         os3.text_input(
             "Acréscimos (R$)",
             key=preparar_widget_moeda("acrescimos"),
             on_change=cb_sync_campo,
             args=("acrescimos", False, True),
-            placeholder="Ex.: 500,00",
+            placeholder="Ex.: R$ 500,00",
         )
     else:
         # Atendentes e outros perfis NÃO visualizam nem acessam campos de desconto
@@ -3047,7 +3053,7 @@ elif aba_ativa == "🧾 3. Ordem de Serviço & LGPD":
             key=preparar_widget_moeda("acrescimos"),
             on_change=cb_sync_campo,
             args=("acrescimos", False, True),
-            placeholder="Ex.: 500,00",
+            placeholder="Ex.: R$ 500,00",
         )
         os_fp.text_input(
             "Forma de Pagamento",
