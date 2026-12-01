@@ -1,5 +1,5 @@
 # ============================================================================
-# ARQUIVO: app.py (Versão 27.0 — Regularize Assessoria Rural)
+# ARQUIVO: app.py (Versão 28.0 — Regularize Assessoria Rural)
 # O QUE ESTE ARQUIVO FAZ:
 #   Sistema web multiusuário em Português do Brasil (PT-BR) conectado ao
 #   PostgreSQL (Supabase), com:
@@ -4318,8 +4318,8 @@ elif aba_ativa == "🖨️ 4. Imprimir / PDFs (P&B)":
                 use_container_width=True,
             )
 
-        # Recibo Anexado (EXCLUSIVO Admins e Supervisores — NÃO entra no pacote padrão, impresso só quando solicitado!)
-        if eh_admin_ou_supervisor() and d_pdf.get("status_proposta") == "FINALIZADA" and (d_pdf.get("recibo_anexado") or d_pdf.get("data_baixa")):
+        # Recibo Anexado (VISÍVEL PARA TODOS — NÃO entra no pacote padrão, impresso só quando solicitado!)
+        if d_pdf.get("status_proposta") == "FINALIZADA" and (d_pdf.get("recibo_anexado") or d_pdf.get("data_baixa")):
             st.divider()
             rec_a4 = d_pdf.get("recibo_anexado") or {}
             num_r_a4 = rec_a4.get("numero_recibo") or (f"REC-{int(d_pdf['proposta_id']):05d}" if d_pdf.get("proposta_id") else "RECIBO")
@@ -4451,9 +4451,9 @@ elif aba_ativa == "🗂️ 5. Histórico & Cadastros":
                 "criado_por_fmt", "criado_em_fmt",
             ]
         else:
-            # Demais usuários (Atendente, Consulta, Personalizado) NÃO visualizam valores de faturamento nem recibos
+            # Demais usuários visualizam Status, Data de Baixa e Recibo Anexado (sem coluna Total OS de faturamento)
             colunas_hist_exib = [
-                "id", "status_fmt",
+                "id", "status_fmt", "data_baixa_fmt", "recibo_fmt",
                 "data_proposta", "cliente", "cpf_cnpj", "banco", "banco_municipio",
                 "servico", "item", "garantia_real_tipo", "valor_proposto_fmt",
                 "ultima_atualizacao_fmt", "atualizado_por_fmt",
@@ -4514,115 +4514,125 @@ elif aba_ativa == "🗂️ 5. Histórico & Cadastros":
         st.info("Nenhuma proposta salva encontrada para os filtros informados.")
 
     # ========================================================================
-    # PROPOSTAS FINALIZADAS, HISTÓRICO DE PAGAMENTOS & RECIBOS ANEXADOS
-    # VISÍVEL EXCLUSIVAMENTE PARA ADMINS (MASTER / OPERACIONAL) E SUPERVISORES
-    # (Demais usuários não visualizam faturamento, pagamentos nem recibos!)
+    # PROPOSTAS FINALIZADAS & RECIBOS ANEXADOS (VISÍVEL A TODOS)
+    # + ABA REGISTRAR PAGAMENTOS / DAR BAIXA (EXCLUSIVA ADMINS E SUPERVISORES)
     # ========================================================================
-    if eh_admin_ou_supervisor() and not df_hist.empty:
+    if not df_hist.empty:
         st.divider()
-        st.subheader("🧾 Faturamento: Propostas Finalizadas, Pagamentos e Recibos Anexados")
-        st.caption(
-            "🔒 Área restrita a Administradores e Supervisores. Registre o histórico de pagamentos, dê baixa nas "
-            "propostas concluídas e gere automaticamente o Recibo oficial (impresso somente quando solicitado)."
-        )
+        eh_gestor_fin = eh_admin_ou_supervisor()
 
-        tab_fin_list, tab_fin_baixa = st.tabs([
-            "✅ Propostas Finalizadas (Recibos Anexados)",
-            "💰 Registrar Pagamentos & Finalizar Proposta (Dar Baixa)",
-        ])
-
-        # --- SUB-ABA 5.1: TODAS AS PROPOSTAS FINALIZADAS + IMPRESSÃO SOB DEMANDA DO RECIBO ---
-        with tab_fin_list:
+        def _renderizar_recibos_anexados():
             df_finalizadas = df_hist[df_hist["status_proposta"].str.upper() == "FINALIZADA"].copy()
             if df_finalizadas.empty:
-                st.info("Nenhuma proposta finalizada para os filtros atuais. Use a aba ao lado para dar baixa e anexar o recibo.")
-            else:
-                linhas_fin = []
-                op_recibos_fin = {}
-                for _, rf in df_finalizadas.iterrows():
-                    pid_f = int(rf["id"])
-                    rec_f = rf["recibo_anexado"] if isinstance(rf["recibo_anexado"], dict) else {}
-                    hp_f = rf["historico_pagamento"] if isinstance(rf["historico_pagamento"], list) else []
-                    num_rec_f = rec_f.get("numero_recibo") or f"REC-{pid_f:05d}"
-                    dt_b_f = pd.to_datetime(rf["data_baixa"]).strftime("%d/%m/%Y") if pd.notna(rf["data_baixa"]) else ""
-                    soma_f = round(sum((parse_moeda_br(x.get("valor")) or 0.0) for x in hp_f if isinstance(x, dict)), 2)
-                    tot_os_f = float(rf["valor_total_os"] or 0.0)
-                    tot_pago_f = soma_f if soma_f > 0 else tot_os_f
-                    linhas_fin.append({
-                        "Proposta": f"#{pid_f}",
-                        "Recibo": num_rec_f,
-                        "Produtor / Cliente": rf["cliente"],
-                        "CPF/CNPJ": fmt_doc(rf["cpf_cnpj"]),
-                        "Banco": rf["banco"] or "",
-                        "Data de Baixa": dt_b_f,
-                        "Pagamentos": len(hp_f),
-                        "Total OS": fmt_moeda(tot_os_f, vazio_se_zero=False),
-                        "Total Pago": fmt_moeda(tot_pago_f, vazio_se_zero=False),
-                    })
+                if eh_gestor_fin:
+                    st.info("Nenhuma proposta finalizada para os filtros atuais. Use a aba ao lado para dar baixa e anexar o recibo.")
+                else:
+                    st.info("Nenhuma proposta finalizada com recibo anexado para os filtros atuais.")
+                return
+
+            linhas_fin = []
+            op_recibos_fin = {}
+            for _, rf in df_finalizadas.iterrows():
+                pid_f = int(rf["id"])
+                rec_f = rf["recibo_anexado"] if isinstance(rf["recibo_anexado"], dict) else {}
+                hp_f = rf["historico_pagamento"] if isinstance(rf["historico_pagamento"], list) else []
+                num_rec_f = rec_f.get("numero_recibo") or f"REC-{pid_f:05d}"
+                dt_b_f = pd.to_datetime(rf["data_baixa"]).strftime("%d/%m/%Y") if pd.notna(rf["data_baixa"]) else ""
+                soma_f = round(sum((parse_moeda_br(x.get("valor")) or 0.0) for x in hp_f if isinstance(x, dict)), 2)
+                tot_os_f = float(rf["valor_total_os"] or 0.0)
+                tot_pago_f = soma_f if soma_f > 0 else tot_os_f
+
+                item_linha = {
+                    "Proposta": f"#{pid_f}",
+                    "Recibo": num_rec_f,
+                    "Produtor / Cliente": rf["cliente"],
+                    "CPF/CNPJ": fmt_doc(rf["cpf_cnpj"]),
+                    "Banco": rf["banco"] or "",
+                    "Data de Baixa": dt_b_f,
+                }
+                if eh_gestor_fin:
+                    item_linha["Pagamentos"] = len(hp_f)
+                    item_linha["Total OS"] = fmt_moeda(tot_os_f, vazio_se_zero=False)
+                    item_linha["Total Pago"] = fmt_moeda(tot_pago_f, vazio_se_zero=False)
                     rot_rec = f"{rf['cliente']} | Proposta #{pid_f} | {num_rec_f} | Baixa: {dt_b_f or '—'} | {fmt_moeda(tot_pago_f, vazio_se_zero=False)}"
-                    op_recibos_fin[rot_rec] = pid_f
+                else:
+                    rot_rec = f"{rf['cliente']} | Proposta #{pid_f} | {num_rec_f} | Baixa: {dt_b_f or '—'}"
 
-                st.dataframe(pd.DataFrame(linhas_fin), use_container_width=True, hide_index=True)
+                linhas_fin.append(item_linha)
+                op_recibos_fin[rot_rec] = pid_f
 
-                chaves_rec_ord = ordenar_alfabetico_ptbr(list(op_recibos_fin.keys()))
-                sel_rec_print = st.selectbox(
-                    "Selecione uma proposta finalizada para visualizar o histórico de pagamento ou imprimir o Recibo Anexado:",
-                    options=chaves_rec_ord,
-                    key="hist_sel_recibo_anexado",
-                )
-                pid_rec_sel = op_recibos_fin[sel_rec_print]
-                dados_rec_pdf = carregar_dados_proposta_para_recibo(pid_rec_sel)
-                if dados_rec_pdf:
-                    hp_sel = dados_rec_pdf.get("historico_pagamento") or []
-                    if hp_sel:
-                        st.markdown("**Histórico de Pagamentos desta Proposta:**")
-                        st.dataframe(
-                            pd.DataFrame([
-                                {
-                                    "Data": pd.to_datetime(p.get("data")).strftime("%d/%m/%Y") if p.get("data") else "",
-                                    "Forma": p.get("forma", ""),
-                                    "Valor": fmt_moeda(p.get("valor"), vazio_se_zero=False),
-                                    "Observação": p.get("observacao", ""),
-                                    "Registrado por": p.get("registrado_por", ""),
-                                }
-                                for p in hp_sel if isinstance(p, dict)
-                            ]),
-                            use_container_width=True,
-                            hide_index=True,
-                        )
+            st.dataframe(pd.DataFrame(linhas_fin), use_container_width=True, hide_index=True)
 
-                    col_imp_rec, col_reab_rec = st.columns([2.2, 1.0])
-                    if tem_permissao("gerar_pdf"):
-                        num_rec_dl = (dados_rec_pdf.get("recibo_anexado") or {}).get("numero_recibo") or f"REC-{pid_rec_sel:05d}"
-                        nome_cli_dl = re.sub(r"[^A-Za-z0-9_-]+", "_", dados_rec_pdf.get("cliente_nome") or "CLIENTE").strip("_")
-                        bytes_rec = gerar_pdf_bytes(
-                            dados_rec_pdf,
-                            ["RECIBO DE PAGAMENTO"],
-                            empresa_cfg=EMPRESA_ATUAL,
-                            taxa_cheia_cfg=TAXA_CHEIA_ATUAL,
-                        )
-                        col_imp_rec.download_button(
-                            label=f"🖨️ Imprimir / Baixar Recibo Anexado ({num_rec_dl}) — PDF (P&B)",
-                            data=bytes_rec,
-                            file_name=f"RECIBO_{num_rec_dl}_{nome_cli_dl}.pdf",
-                            mime="application/pdf",
-                            type="primary",
-                            use_container_width=True,
-                        )
-                    else:
-                        col_imp_rec.caption("🔒 Seu usuário não tem autorização para gerar PDFs.")
+            chaves_rec_ord = ordenar_alfabetico_ptbr(list(op_recibos_fin.keys()))
+            sel_rec_print = st.selectbox(
+                "Selecione uma proposta finalizada para baixar/imprimir o Recibo Anexado:",
+                options=chaves_rec_ord,
+                key="hist_sel_recibo_anexado",
+            )
+            pid_rec_sel = op_recibos_fin[sel_rec_print]
+            dados_rec_pdf = carregar_dados_proposta_para_recibo(pid_rec_sel)
+            if dados_rec_pdf:
+                hp_sel = dados_rec_pdf.get("historico_pagamento") or []
+                if eh_gestor_fin and hp_sel:
+                    st.markdown("**Histórico de Pagamentos desta Proposta:**")
+                    st.dataframe(
+                        pd.DataFrame([
+                            {
+                                "Data": pd.to_datetime(p.get("data")).strftime("%d/%m/%Y") if p.get("data") else "",
+                                "Forma": p.get("forma", ""),
+                                "Valor": fmt_moeda(p.get("valor"), vazio_se_zero=False),
+                                "Observação": p.get("observacao", ""),
+                                "Registrado por": p.get("registrado_por", ""),
+                            }
+                            for p in hp_sel if isinstance(p, dict)
+                        ]),
+                        use_container_width=True,
+                        hide_index=True,
+                    )
 
-                    if eh_admin_sistema():
-                        if col_reab_rec.button("↩️ Reabrir Proposta (Admin)", key=f"btn_reabrir_prop_{pid_rec_sel}", use_container_width=True):
-                            reabrir_proposta_db(pid_rec_sel)
-                            st.session_state["_msg_hist_acao"] = ("ok", f"↩️ Proposta #{pid_rec_sel} reaberta para EM ANDAMENTO.")
-                            st.rerun()
+                col_imp_rec, col_reab_rec = st.columns([2.2, 1.0])
+                if tem_permissao("gerar_pdf"):
+                    num_rec_dl = (dados_rec_pdf.get("recibo_anexado") or {}).get("numero_recibo") or f"REC-{pid_rec_sel:05d}"
+                    nome_cli_dl = re.sub(r"[^A-Za-z0-9_-]+", "_", dados_rec_pdf.get("cliente_nome") or "CLIENTE").strip("_")
+                    bytes_rec = gerar_pdf_bytes(
+                        dados_rec_pdf,
+                        ["RECIBO DE PAGAMENTO"],
+                        empresa_cfg=EMPRESA_ATUAL,
+                        taxa_cheia_cfg=TAXA_CHEIA_ATUAL,
+                    )
+                    col_imp_rec.download_button(
+                        label=f"🖨️ Imprimir / Baixar Recibo Anexado ({num_rec_dl}) — PDF (P&B)",
+                        data=bytes_rec,
+                        file_name=f"RECIBO_{num_rec_dl}_{nome_cli_dl}.pdf",
+                        mime="application/pdf",
+                        type="primary",
+                        use_container_width=True,
+                    )
+                else:
+                    col_imp_rec.caption("🔒 Seu usuário não tem autorização para gerar PDFs.")
 
-        # --- SUB-ABA 5.2: REGISTRAR PAGAMENTOS E FINALIZAR PROPOSTA (GERAR/ANEXAR RECIBO) ---
-        with tab_fin_baixa:
-            if not tem_permissao("criar_editar_proposta"):
-                st.warning("🔒 Seu perfil é Somente Consulta e não pode registrar pagamentos ou finalizar propostas.")
-            else:
+                if eh_admin_sistema():
+                    if col_reab_rec.button("↩️ Reabrir Proposta (Admin)", key=f"btn_reabrir_prop_{pid_rec_sel}", use_container_width=True):
+                        reabrir_proposta_db(pid_rec_sel)
+                        st.session_state["_msg_hist_acao"] = ("ok", f"↩️ Proposta #{pid_rec_sel} reaberta para EM ANDAMENTO.")
+                        st.rerun()
+
+        if eh_gestor_fin:
+            st.subheader("🧾 Propostas Finalizadas, Recibos Anexados e Pagamentos")
+            st.caption(
+                "Os recibos anexados ficam visíveis para toda a equipe (impressos apenas quando solicitados). "
+                "A aba **Registrar Pagamentos & Finalizar Proposta** é exclusiva para Administradores e Supervisores."
+            )
+
+            tab_fin_list, tab_fin_baixa = st.tabs([
+                "✅ Propostas Finalizadas (Recibos Anexados)",
+                "💰 Registrar Pagamentos & Finalizar Proposta (Dar Baixa)",
+            ])
+
+            with tab_fin_list:
+                _renderizar_recibos_anexados()
+
+            with tab_fin_baixa:
                 sel_prop_baixa = st.selectbox(
                     "Selecione a proposta para lançar pagamentos ou finalizar (dar baixa):",
                     options=chaves_props_ord,
@@ -4643,7 +4653,6 @@ elif aba_ativa == "🗂️ 5. Histórico & Cadastros":
                     mb3.metric("Total Pago", fmt_moeda(tot_pago_b, vazio_se_zero=False))
                     mb4.metric("Saldo Restante", fmt_moeda(saldo_b, vazio_se_zero=False))
 
-                    # Histórico de pagamentos já registrados nesta proposta
                     if hp_b:
                         st.markdown("**📋 Histórico de Pagamentos Lançados:**")
                         st.dataframe(
@@ -4732,6 +4741,10 @@ elif aba_ativa == "🗂️ 5. Histórico & Cadastros":
                                         f"Recibo {rec_gerado['numero_recibo']} anexado automaticamente na aba 'Propostas Finalizadas'.",
                                     )
                                     st.rerun()
+        else:
+            st.subheader("🧾 Propostas Finalizadas — Recibos Anexados")
+            st.caption("Selecione uma proposta finalizada abaixo para baixar ou imprimir o Recibo anexado quando o cliente solicitar.")
+            _renderizar_recibos_anexados()
 
     # ========================================================================
     # EXCLUSÃO DE DADOS DO HISTÓRICO (ACESSO EXCLUSIVO PARA ADMINISTRADORES)
