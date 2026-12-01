@@ -1,5 +1,5 @@
 # ============================================================================
-# ARQUIVO: pdf_generator.py (Versão 26.0 — Regularize Assessoria Rural)
+# ARQUIVO: pdf_generator.py (Versão 27.0 — Regularize Assessoria Rural)
 # O QUE ESTE ARQUIVO FAZ:
 #   Gera TODOS os 23 documentos oficiais em PDF (100% Preto e Branco):
 #   - Margens confortáveis (1,4 cm nas laterais e 1,3 cm no topo/rodapé)

@@ -1,5 +1,5 @@
 # ============================================================================
-# ARQUIVO: app.py (Versão 26.0 — Regularize Assessoria Rural)
+# ARQUIVO: app.py (Versão 27.0 — Regularize Assessoria Rural)
 # O QUE ESTE ARQUIVO FAZ:
 #   Sistema web multiusuário em Português do Brasil (PT-BR) conectado ao
 #   PostgreSQL (Supabase), com:
@@ -2858,7 +2858,9 @@ def carregar_dados_proposta_para_recibo(proposta_id):
 
 
 def salvar_historico_pagamento_db(proposta_id, lista_pagamentos):
-    """Atualiza o histórico de pagamentos de uma proposta (e mantém o recibo sincronizado se já finalizada)."""
+    """Atualiza o histórico de pagamentos de uma proposta (exclusivo Admin e Supervisor)."""
+    if not eh_admin_ou_supervisor():
+        raise PermissionError("Apenas Administradores e Supervisores podem registrar ou alterar pagamentos.")
     pid = int(proposta_id)
     lista_limpa = []
     for item in (lista_pagamentos or []):
@@ -2921,8 +2923,10 @@ def finalizar_proposta_e_anexar_recibo_db(proposta_id, data_baixa, forma_padrao=
     """
     Marca a proposta como FINALIZADA com a respectiva Data de Baixa, garante o registro
     no histórico de pagamentos e gera/anexa automaticamente o Recibo oficial à proposta
-    (para impressão apenas quando solicitado).
+    (exclusivo Admin e Supervisor; impressão sob demanda).
     """
+    if not eh_admin_ou_supervisor():
+        raise PermissionError("Apenas Administradores e Supervisores podem finalizar propostas e anexar recibos.")
     pid = int(proposta_id)
     dt_b = data_baixa if isinstance(data_baixa, date) else date.today()
     dt_b_iso = dt_b.isoformat()
@@ -4314,8 +4318,8 @@ elif aba_ativa == "🖨️ 4. Imprimir / PDFs (P&B)":
                 use_container_width=True,
             )
 
-        # Recibo Anexado (NÃO entra no pacote padrão — impresso exclusivamente quando solicitado!)
-        if d_pdf.get("status_proposta") == "FINALIZADA" and (d_pdf.get("recibo_anexado") or d_pdf.get("data_baixa")):
+        # Recibo Anexado (EXCLUSIVO Admins e Supervisores — NÃO entra no pacote padrão, impresso só quando solicitado!)
+        if eh_admin_ou_supervisor() and d_pdf.get("status_proposta") == "FINALIZADA" and (d_pdf.get("recibo_anexado") or d_pdf.get("data_baixa")):
             st.divider()
             rec_a4 = d_pdf.get("recibo_anexado") or {}
             num_r_a4 = rec_a4.get("numero_recibo") or (f"REC-{int(d_pdf['proposta_id']):05d}" if d_pdf.get("proposta_id") else "RECIBO")
@@ -4437,13 +4441,26 @@ elif aba_ativa == "🗂️ 5. Histórico & Cadastros":
             for em, nm in zip(df_exibir["atualizado_por"], df_exibir["atualizado_por_nome"])
         ]
 
-        df_tabela = df_exibir[[
-            "id", "status_fmt", "data_baixa_fmt", "recibo_fmt",
-            "data_proposta", "cliente", "cpf_cnpj", "banco", "banco_municipio",
-            "servico", "item", "garantia_real_tipo", "valor_proposto_fmt", "valor_total_os_fmt",
-            "ultima_atualizacao_fmt", "atualizado_por_fmt",
-            "criado_por_fmt", "criado_em_fmt",
-        ]].fillna("").rename(columns={
+        pode_ver_faturamento = eh_admin_ou_supervisor()
+        if pode_ver_faturamento:
+            colunas_hist_exib = [
+                "id", "status_fmt", "data_baixa_fmt", "recibo_fmt",
+                "data_proposta", "cliente", "cpf_cnpj", "banco", "banco_municipio",
+                "servico", "item", "garantia_real_tipo", "valor_proposto_fmt", "valor_total_os_fmt",
+                "ultima_atualizacao_fmt", "atualizado_por_fmt",
+                "criado_por_fmt", "criado_em_fmt",
+            ]
+        else:
+            # Demais usuários (Atendente, Consulta, Personalizado) NÃO visualizam valores de faturamento nem recibos
+            colunas_hist_exib = [
+                "id", "status_fmt",
+                "data_proposta", "cliente", "cpf_cnpj", "banco", "banco_municipio",
+                "servico", "item", "garantia_real_tipo", "valor_proposto_fmt",
+                "ultima_atualizacao_fmt", "atualizado_por_fmt",
+                "criado_por_fmt", "criado_em_fmt",
+            ]
+
+        df_tabela = df_exibir[colunas_hist_exib].fillna("").rename(columns={
             "id": "Nº",
             "status_fmt": "Status",
             "data_baixa_fmt": "Data de Baixa",
@@ -4497,14 +4514,16 @@ elif aba_ativa == "🗂️ 5. Histórico & Cadastros":
         st.info("Nenhuma proposta salva encontrada para os filtros informados.")
 
     # ========================================================================
-    # PROPOSTAS FINALIZADAS, HISTÓRICO DE PAGAMENTOS & RECIBOS ANEXADOS (SOB DEMANDA)
+    # PROPOSTAS FINALIZADAS, HISTÓRICO DE PAGAMENTOS & RECIBOS ANEXADOS
+    # VISÍVEL EXCLUSIVAMENTE PARA ADMINS (MASTER / OPERACIONAL) E SUPERVISORES
+    # (Demais usuários não visualizam faturamento, pagamentos nem recibos!)
     # ========================================================================
-    if not df_hist.empty:
+    if eh_admin_ou_supervisor() and not df_hist.empty:
         st.divider()
-        st.subheader("🧾 Propostas Finalizadas, Pagamentos e Recibos Anexados")
+        st.subheader("🧾 Faturamento: Propostas Finalizadas, Pagamentos e Recibos Anexados")
         st.caption(
-            "Registre o histórico de pagamentos, dê baixa nas propostas concluídas e gere automaticamente o Recibo oficial "
-            "nos moldes da Regularize. O recibo fica anexado à proposta e só é impresso quando você solicitar."
+            "🔒 Área restrita a Administradores e Supervisores. Registre o histórico de pagamentos, dê baixa nas "
+            "propostas concluídas e gere automaticamente o Recibo oficial (impresso somente quando solicitado)."
         )
 
         tab_fin_list, tab_fin_baixa = st.tabs([
