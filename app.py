@@ -1,5 +1,5 @@
 # ============================================================================
-# ARQUIVO: app.py (Versão 28.0 — Regularize Assessoria Rural)
+# ARQUIVO: app.py (Versão 29.0 — Regularize Assessoria Rural)
 # O QUE ESTE ARQUIVO FAZ:
 #   Sistema web multiusuário em Português do Brasil (PT-BR) conectado ao
 #   PostgreSQL (Supabase), com:
@@ -54,11 +54,13 @@ from config import (
     EMPRESA,
     FAIXAS_HONORARIOS,
     FORMAS_PAGAMENTO_RECIBO_PADRAO,
+    INSTITUICOES_POR_SEDE,
     MUNICIPIOS_BANCOS_150KM_DIVINO,
     PACOTES_BANCOS,
     PALAVRAS_CHAVE_GLEBA_KML,
     PERFIS_AUTORIZACAO,
     PERMISSOES_DESCRICAO,
+    SEDES_REGULARIZE,
     TAXA_HONORARIO_CHEIA,
     TIPOS_CLIENTE_PADRAO,
     TIPOS_CREDITO_PESSOAL_PADRAO,
@@ -227,6 +229,9 @@ def conectar_banco():
             conn.execute(text("ALTER TABLE propostas ADD COLUMN IF NOT EXISTS garantia_real_matricula VARCHAR(120) DEFAULT ''"))
             conn.execute(text("ALTER TABLE propostas ADD COLUMN IF NOT EXISTS descricao_acrescimos TEXT DEFAULT ''"))
             conn.execute(text("ALTER TABLE propostas ADD COLUMN IF NOT EXISTS glebas_kml JSONB DEFAULT '[]'::jsonb"))
+            conn.execute(text("ALTER TABLE propostas ADD COLUMN IF NOT EXISTS geo_anexo JSONB DEFAULT '{}'::jsonb"))
+            conn.execute(text("ALTER TABLE propostas ADD COLUMN IF NOT EXISTS sede_regularize VARCHAR(80) DEFAULT 'MATRIZ — DIVINO (MG)'"))
+            conn.execute(text("UPDATE propostas SET sede_regularize = 'MATRIZ — DIVINO (MG)' WHERE COALESCE(sede_regularize, '') = ''"))
             conn.execute(text("UPDATE propostas SET status_proposta = 'EM ANDAMENTO' WHERE COALESCE(status_proposta, '') = ''"))
             conn.execute(text("UPDATE propostas SET atualizado_em = COALESCE(atualizado_em, criado_em, NOW()) WHERE atualizado_em IS NULL"))
             conn.execute(text("UPDATE propostas SET atualizado_por = COALESCE(NULLIF(atualizado_por, ''), criado_por, '') WHERE COALESCE(atualizado_por, '') = ''"))
@@ -1746,7 +1751,8 @@ def _propriedade_vazia():
 # Lista de campos escalares que têm widgets na tela (separados por prefixo _w_ para
 # nunca perder dados ao trocar entre abas no Streamlit!)
 CAMPOS_ESCALARES = [
-    "local_emissao", "data_proposta", "parceiro", "banco_destino",
+    "sede_regularize",
+    "local_emissao", "data_proposta", "parceiro", "banco_destino", "banco_destino_custom",
     "banco_municipio", "banco_municipio_custom",
     "cliente_cpf", "cliente_nome", "cliente_telefone", "tipo_cliente",
     "cep", "rua", "localidade", "bairro", "cidade", "uf",
@@ -1759,6 +1765,7 @@ CAMPOS_ESCALARES = [
     "avalista_nome", "avalista_cpf", "conjuge_avalista_nome", "conjuge_avalista_cpf",
     "credito_modalidades", "credito_valor", "parcela_consorcio", "num_parcelas_consorcio",
     "parecer_agencia", "observacoes_internas", "senha_gov_br",
+    "geo_finalidade", "geo_responsavel_tecnico", "geo_municipio", "geo_observacao_tecnica",
     "renda_extra_1_desc", "renda_extra_1_val",
     "renda_extra_2_desc", "renda_extra_2_val", "bens",
 ]
@@ -1788,10 +1795,12 @@ def inicializar_estado_proposta():
         "_ultimo_hash_salvo": None,
         "_ultimo_autosave_txt": "",
         "_toast_autosave": "",
+        "sede_regularize": "MATRIZ — DIVINO (MG)",
         "local_emissao": EMPRESA_ATUAL["cidade_padrao"],
         "data_proposta": date.today(),
         "parceiro": EMPRESA_ATUAL["nome_fantasia"],
         "banco_destino": "",
+        "banco_destino_custom": "",
         "banco_municipio": "",
         "banco_municipio_custom": "",
         "cliente_cpf": "",
@@ -1845,6 +1854,11 @@ def inicializar_estado_proposta():
         "historico_pagamento": [],
         "recibo_anexado": {},
         "glebas_kml": [],
+        "geo_anexo": {},
+        "geo_finalidade": "",
+        "geo_responsavel_tecnico": "",
+        "geo_municipio": "",
+        "geo_observacao_tecnica": "",
         "checklist_docs": {},
         "propriedades_lista": [_propriedade_vazia()],
         "semoventes": {
@@ -2174,6 +2188,137 @@ def cb_aplicar_imovel_garantia():
     executar_salvamento_automatico(origem="edicao")
 
 
+def obter_municipios_e_instituicoes_da_sede(sede_chave, municipio_selecionado, listas_cat_atual):
+    """
+    Retorna (eh_matriz, raio_km, lista_municipios_sede, lista_instituicoes_para_cidade, mapa_sede).
+    - Para MATRIZ — DIVINO (MG): mantém 100% intactos os dados originais da Matriz!
+    - Para POÇOS DE CALDAS (MG) e VARGINHA (MG): lista os municípios no raio de 100 km
+      e, ao selecionar a cidade, muda automaticamente para as instituições financeiras presentes nela.
+    """
+    info_sede = SEDES_REGULARIZE.get(sede_chave) or SEDES_REGULARIZE["MATRIZ — DIVINO (MG)"]
+    if info_sede.get("modo_matriz", True):
+        return (
+            True,
+            int(info_sede.get("raio_km", 150)),
+            list(MUNICIPIOS_BANCOS_150KM_DIVINO),
+            list(listas_cat_atual.get("BANCO", BANCOS_PADRAO)),
+            {},
+        )
+
+    mapa_sede = INSTITUICOES_POR_SEDE.get(sede_chave, {})
+    muns_sede = ordenar_alfabetico_ptbr(list(mapa_sede.keys()))
+    mun_limpo = str(municipio_selecionado or "").strip()
+
+    if mun_limpo and mun_limpo in mapa_sede:
+        insts_cidade = ordenar_alfabetico_ptbr(list(mapa_sede[mun_limpo]))
+    else:
+        # Enquanto nenhuma cidade específica for escolhida (ou em 'OUTRO MUNICÍPIO'),
+        # exibe todas as instituições distintas presentes na região da Sede + bancos padrão
+        todas_regiao = set(listas_cat_atual.get("BANCO", BANCOS_PADRAO))
+        for lst_i in mapa_sede.values():
+            todas_regiao.update(lst_i)
+        insts_cidade = ordenar_alfabetico_ptbr(list(todas_regiao))
+
+    return False, int(info_sede.get("raio_km", 100)), muns_sede, insts_cidade, mapa_sede
+
+
+def cb_ao_trocar_sede():
+    """Ao trocar a Sede (Matriz Divino / Poços de Caldas / Varginha), ajusta Local de Emissão, Municípios e Bancos."""
+    cb_sync_campo("sede_regularize")
+    sede_nova = st.session_state.get("sede_regularize") or "MATRIZ — DIVINO (MG)"
+    info_sede = SEDES_REGULARIZE.get(sede_nova) or SEDES_REGULARIZE["MATRIZ — DIVINO (MG)"]
+    cid_sede = info_sede.get("cidade_padrao") or EMPRESA_ATUAL["cidade_padrao"]
+
+    definir_campo("local_emissao", cid_sede)
+    definir_campo("banco_municipio_custom", "")
+    definir_campo("banco_destino_custom", "")
+
+    if info_sede.get("modo_matriz", True):
+        # Na Matriz, mantém o comportamento original (sem mexer nos dados de Divino)
+        if st.session_state.get("banco_municipio") not in MUNICIPIOS_BANCOS_150KM_DIVINO:
+            definir_campo("banco_municipio", "")
+    else:
+        mapa_sede = INSTITUICOES_POR_SEDE.get(sede_nova, {})
+        cid_padrao_uf = f"{cid_sede} - {info_sede.get('uf', 'MG')}"
+        mun_atual = st.session_state.get("banco_municipio", "")
+        if mun_atual not in mapa_sede:
+            # Já pré-seleciona a própria cidade da Sede para carregar na hora suas instituições financeiras!
+            novo_mun = cid_padrao_uf if cid_padrao_uf in mapa_sede else ""
+            definir_campo("banco_municipio", novo_mun)
+        mun_ef = st.session_state.get("banco_municipio", "")
+        insts_mun = mapa_sede.get(mun_ef, [])
+        if insts_mun and st.session_state.get("banco_destino") not in insts_mun:
+            definir_campo("banco_destino", "")
+    executar_salvamento_automatico(origem="edicao")
+
+
+def cb_ao_trocar_municipio_banco():
+    """Quando o usuário seleciona uma cidade em Poços de Caldas ou Varginha, atualiza as instituições referentes àquela cidade."""
+    cb_sync_campo("banco_municipio")
+    sede_atual = st.session_state.get("sede_regularize") or "MATRIZ — DIVINO (MG)"
+    info_sede = SEDES_REGULARIZE.get(sede_atual) or SEDES_REGULARIZE["MATRIZ — DIVINO (MG)"]
+    if not info_sede.get("modo_matriz", True):
+        mapa_sede = INSTITUICOES_POR_SEDE.get(sede_atual, {})
+        mun_esc = st.session_state.get("banco_municipio", "")
+        if mun_esc in mapa_sede:
+            insts_cid = mapa_sede[mun_esc]
+            definir_campo("banco_destino_custom", "")
+            if st.session_state.get("banco_destino") not in insts_cid:
+                # Se a cidade tiver apenas 1 instituição, já seleciona automaticamente; senão limpa para o usuário escolher
+                definir_campo("banco_destino", insts_cid[0] if len(insts_cid) == 1 else "")
+    executar_salvamento_automatico(origem="edicao")
+
+
+def sincronizar_anexo_geo():
+    """
+    Cria ou atualiza automaticamente o dossiê/arquivo georreferenciado anexado à proposta
+    (metadados técnicos + arquivo .KML embutido) sempre que houver glebas demarcadas.
+    """
+    glebas = list(st.session_state.get("glebas_kml") or [])
+    if not glebas:
+        st.session_state["geo_anexo"] = {}
+        return {}
+
+    pid = st.session_state.get("proposta_id_edicao")
+    cod_geo = f"GEO-{int(pid):05d}" if pid else "GEO-ANEXO"
+    nome_cli = st.session_state.get("cliente_nome") or "PROPOSTA"
+    slug_cli = re.sub(r"[^A-Za-z0-9_-]+", "_", nome_cli).strip("_") or "GLEBAS"
+    area_tot = round(sum(float(g.get("area_ha") or 0.0) for g in glebas), 4)
+    perim_tot = round(sum(float(g.get("perimetro_m") or 0.0) for g in glebas), 2)
+
+    mun_default = f"{st.session_state.get('cidade') or ''} - {st.session_state.get('uf') or ''}".strip(" -")
+    mun_gleba = (st.session_state.get("geo_municipio") or "").strip() or mun_default
+    item_sel = st.session_state.get("item_financiado") or ""
+    if item_sel == "OUTRO ITEM (DIGITAR MANUALMENTE)":
+        item_sel = st.session_state.get("item_financiado_custom") or ""
+    finalidade = (st.session_state.get("geo_finalidade") or "").strip() or item_sel or "Demarcação de Gleba Rural"
+
+    kml_str = gerar_kml_google_earth(
+        glebas,
+        titulo_doc=f"{cod_geo} — {nome_cli} ({area_tot:.4f} ha)",
+    ).decode("utf-8")
+
+    anexo = {
+        "codigo_anexo": cod_geo,
+        "proposta_id": int(pid) if pid else None,
+        "anexado": True,
+        "sistema_referencia": "SIRGAS 2000 / WGS84 (Coordenadas Geográficas)",
+        "finalidade": finalidade,
+        "responsavel_tecnico": (st.session_state.get("geo_responsavel_tecnico") or "").strip(),
+        "municipio_gleba": mun_gleba,
+        "observacao_tecnica": (st.session_state.get("geo_observacao_tecnica") or "").strip(),
+        "qtd_glebas": len(glebas),
+        "area_total_ha": area_tot,
+        "perimetro_total_m": perim_tot,
+        "nome_arquivo_kml": f"{cod_geo}_{slug_cli}.kml",
+        "kml_conteudo": kml_str,
+        "atualizado_em": datetime.now(FUSO_BRASILIA).strftime("%d/%m/%Y %H:%M"),
+        "atualizado_por": usuario_atual,
+    }
+    st.session_state["geo_anexo"] = anexo
+    return anexo
+
+
 def cb_carregar_cliente(cpf_cnpj, carregar_ultima_proposta=True):
     """
     Carrega cliente + propriedades + contabilidade do PostgreSQL.
@@ -2287,9 +2432,14 @@ def cb_carregar_proposta(proposta_id):
     st.session_state["proposta_atualizado_por"] = fmt_usuario_historico(email_ult_raw, row.get("atualizado_por_nome") or "")
     st.session_state["desconto_liberado_por_admin"] = False
     st.session_state["data_proposta"] = row["data_proposta"]
+    sede_row = row.get("sede_regularize") or "MATRIZ — DIVINO (MG)"
+    if sede_row not in SEDES_REGULARIZE:
+        sede_row = "MATRIZ — DIVINO (MG)"
+    st.session_state["sede_regularize"] = sede_row
     st.session_state["local_emissao"] = row["local_emissao"] or EMPRESA_ATUAL["cidade_padrao"]
     st.session_state["parceiro"] = row["parceiro"] or EMPRESA_ATUAL["nome_fantasia"]
     st.session_state["banco_destino"] = row["banco_destino"] or ""
+    st.session_state["banco_destino_custom"] = ""
     st.session_state["banco_municipio"] = row.get("banco_municipio") or ""
     st.session_state["banco_municipio_custom"] = ""
     st.session_state["imovel_beneficiado_texto"] = row["imovel_beneficiado_texto"] or ""
@@ -2334,6 +2484,13 @@ def cb_carregar_proposta(proposta_id):
     st.session_state["recibo_anexado"] = dict(rec_raw) if isinstance(rec_raw, dict) else {}
     gl_raw = row.get("glebas_kml")
     st.session_state["glebas_kml"] = list(gl_raw) if isinstance(gl_raw, list) else []
+    ga_raw = row.get("geo_anexo")
+    ga_dict = dict(ga_raw) if isinstance(ga_raw, dict) else {}
+    st.session_state["geo_anexo"] = ga_dict
+    st.session_state["geo_finalidade"] = ga_dict.get("finalidade") or ""
+    st.session_state["geo_responsavel_tecnico"] = ga_dict.get("responsavel_tecnico") or ""
+    st.session_state["geo_municipio"] = ga_dict.get("municipio_gleba") or ""
+    st.session_state["geo_observacao_tecnica"] = ga_dict.get("observacao_tecnica") or ""
     st.session_state["checklist_docs"] = dict(row["checklist_docs"] or {})
 
     prod = dict(row["dados_producao"] or {})
@@ -2414,12 +2571,21 @@ def montar_dicionario_proposta():
     mods_sel = st.session_state.get("credito_modalidades") or []
     credito_tipo_final = ", ".join(mods_sel) if mods_sel else st.session_state.get("credito_tipo", "")
 
+    banco_sel = st.session_state.get("banco_destino", "")
+    if banco_sel == "OUTRA INSTITUIÇÃO (DIGITAR MANUALMENTE)":
+        banco_destino_final = st.session_state.get("banco_destino_custom", "").strip().upper()
+    else:
+        banco_destino_final = banco_sel
+
+    geo_anexo_dict = sincronizar_anexo_geo() if st.session_state.get("glebas_kml") else {}
+
     return {
         "proposta_id": st.session_state.get("proposta_id_edicao"),
+        "sede_regularize": st.session_state.get("sede_regularize") or "MATRIZ — DIVINO (MG)",
         "local_emissao": st.session_state["local_emissao"],
         "data_proposta": st.session_state["data_proposta"],
         "parceiro": st.session_state["parceiro"],
-        "banco_destino": st.session_state["banco_destino"],
+        "banco_destino": banco_destino_final,
         "banco_municipio": banco_municipio_final,
         "cliente_cpf": apenas_digitos(st.session_state["cliente_cpf"]),
         "cliente_nome": st.session_state["cliente_nome"].strip().upper(),
@@ -2476,6 +2642,7 @@ def montar_dicionario_proposta():
         "historico_pagamento": st.session_state.get("historico_pagamento") or [],
         "recibo_anexado": st.session_state.get("recibo_anexado") or {},
         "glebas_kml": st.session_state.get("glebas_kml") or [],
+        "geo_anexo": geo_anexo_dict,
         "checklist_docs": st.session_state.get("checklist_docs", {}),
         "dados_producao": {
             "propriedades": props,
@@ -2636,6 +2803,7 @@ def salvar_tudo_no_banco(silencioso=False):
 
         params_prop = {
             "data_proposta": d["data_proposta"] or date.today(),
+            "sede_regularize": d["sede_regularize"],
             "local_emissao": d["local_emissao"],
             "parceiro": d["parceiro"],
             "banco_destino": d["banco_destino"],
@@ -2680,6 +2848,7 @@ def salvar_tudo_no_banco(silencioso=False):
             "observacoes_internas": d["observacoes_internas"],
             "senha_gov_br": d["senha_gov_br"],
             "glebas_kml": json.dumps(d["glebas_kml"], ensure_ascii=False),
+            "geo_anexo": json.dumps(d["geo_anexo"], ensure_ascii=False),
             "checklist_docs": json.dumps(d["checklist_docs"], ensure_ascii=False),
             "dados_producao": json.dumps(d["dados_producao"], ensure_ascii=False),
             "renda_bruta_anual": float(d["renda_bruta_anual"] or 0),
@@ -2710,6 +2879,7 @@ def salvar_tudo_no_banco(silencioso=False):
             conn.execute(
                 text("""
                     UPDATE propostas SET
+                        sede_regularize = :sede_regularize,
                         data_proposta = :data_proposta, local_emissao = :local_emissao,
                         parceiro = :parceiro, banco_destino = :banco_destino,
                         banco_municipio = :banco_municipio,
@@ -2744,6 +2914,7 @@ def salvar_tudo_no_banco(silencioso=False):
                         observacoes_internas = :observacoes_internas,
                         senha_gov_br = :senha_gov_br,
                         glebas_kml = CAST(:glebas_kml AS jsonb),
+                        geo_anexo = CAST(:geo_anexo AS jsonb),
                         checklist_docs = CAST(:checklist_docs AS jsonb),
                         dados_producao = CAST(:dados_producao AS jsonb),
                         renda_bruta_anual = :renda_bruta_anual,
@@ -2758,7 +2929,7 @@ def salvar_tudo_no_banco(silencioso=False):
             pid_final = conn.execute(
                 text("""
                     INSERT INTO propostas (
-                        data_proposta, local_emissao, parceiro, banco_destino, banco_municipio,
+                        sede_regularize, data_proposta, local_emissao, parceiro, banco_destino, banco_municipio,
                         cliente_cpf_cnpj, propriedade_beneficiada_id, imovel_beneficiado_texto,
                         tipo_servico, descricao_servico, item_financiado, cultura, carencia,
                         valor_proposto, tipo_envio_docs, data_envio_docs,
@@ -2771,11 +2942,11 @@ def salvar_tudo_no_banco(silencioso=False):
                         parcela_consorcio, num_parcelas_consorcio,
                         garantia_real_tipo, garantia_real_imovel, garantia_real_matricula,
                         descricao_acrescimos, parecer_agencia, observacoes_internas,
-                        senha_gov_br, glebas_kml,
+                        senha_gov_br, glebas_kml, geo_anexo,
                         checklist_docs, dados_producao, renda_bruta_anual, criado_por,
                         atualizado_em, atualizado_por
                     ) VALUES (
-                        :data_proposta, :local_emissao, :parceiro, :banco_destino, :banco_municipio,
+                        :sede_regularize, :data_proposta, :local_emissao, :parceiro, :banco_destino, :banco_municipio,
                         :cliente_cpf_cnpj, :propriedade_beneficiada_id, :imovel_beneficiado_texto,
                         :tipo_servico, :descricao_servico, :item_financiado, :cultura, :carencia,
                         :valor_proposto, :tipo_envio_docs, :data_envio_docs,
@@ -2788,7 +2959,7 @@ def salvar_tudo_no_banco(silencioso=False):
                         :parcela_consorcio, :num_parcelas_consorcio,
                         :garantia_real_tipo, :garantia_real_imovel, :garantia_real_matricula,
                         :descricao_acrescimos, :parecer_agencia, :observacoes_internas,
-                        :senha_gov_br, CAST(:glebas_kml AS jsonb),
+                        :senha_gov_br, CAST(:glebas_kml AS jsonb), CAST(:geo_anexo AS jsonb),
                         CAST(:checklist_docs AS jsonb), CAST(:dados_producao AS jsonb),
                         :renda_bruta_anual, :criado_por,
                         NOW(), :atualizado_por
@@ -2819,7 +2990,9 @@ def carregar_dados_proposta_para_recibo(proposta_id):
                 SELECT p.*,
                        c.nome AS cli_nome,
                        c.telefone AS cli_telefone,
-                       c.tipo_cliente AS cli_tipo
+                       c.tipo_cliente AS cli_tipo,
+                       COALESCE(c.cidade, '') AS cli_cidade,
+                       COALESCE(c.uf, '') AS cli_uf
                 FROM propostas p
                 LEFT JOIN clientes c ON c.cpf_cnpj = p.cliente_cpf_cnpj
                 WHERE p.id = :pid
@@ -2852,6 +3025,12 @@ def carregar_dados_proposta_para_recibo(proposta_id):
         "forma_pagamento": row.get("forma_pagamento") or "",
         "status_proposta": row.get("status_proposta") or "EM ANDAMENTO",
         "data_baixa": row.get("data_baixa"),
+        "sede_regularize": row.get("sede_regularize") or "MATRIZ — DIVINO (MG)",
+        "cultura": row.get("cultura") or "",
+        "cidade": row.get("cli_cidade") or "",
+        "uf": row.get("cli_uf") or "",
+        "glebas_kml": list(row.get("glebas_kml") or []) if isinstance(row.get("glebas_kml"), list) else [],
+        "geo_anexo": dict(row.get("geo_anexo") or {}) if isinstance(row.get("geo_anexo"), dict) else {},
         "historico_pagamento": hist_p,
         "recibo_anexado": rec_a,
     }
@@ -3348,44 +3527,115 @@ if aba_ativa == "📋 1. Nova Proposta & Cliente":
     st.divider()
     st.subheader("📄 Dados da Proposta e do Produtor")
 
-    c1, c2, c3 = st.columns([1.2, 1.0, 1.8])
+    opcoes_sedes = list(SEDES_REGULARIZE.keys())
+    c0, c1, c2, c3 = st.columns([1.45, 1.05, 0.95, 1.55])
+    c0.selectbox(
+        "🏢 Sede Regularize",
+        options=opcoes_sedes,
+        format_func=lambda k: SEDES_REGULARIZE[k]["rotulo"],
+        key=preparar_widget_lista("sede_regularize", opcoes_sedes),
+        on_change=cb_ao_trocar_sede,
+        help="Escolha a Sede responsável pelo atendimento. A Matriz (Divino) mantém seus dados originais; Poços de Caldas e Varginha listam os municípios no raio de 100 km e suas instituições financeiras.",
+    )
     c1.text_input("Local de Emissão", key=preparar_widget("local_emissao"), on_change=cb_sync_campo, args=("local_emissao",))
     c2.date_input("Data da Proposta", key=preparar_widget("data_proposta"), format="DD/MM/YYYY", on_change=cb_sync_campo, args=("data_proposta",))
     c3.text_input("Parceiro / Escritório", key=preparar_widget("parceiro"), on_change=cb_sync_campo, args=("parceiro",))
 
-    b1, b2 = st.columns([1.4, 2.6])
-    bancos_raw = list(listas_cat["BANCO"])
-    if st.session_state["banco_destino"]:
-        bancos_raw.append(st.session_state["banco_destino"])
-    bancos_lista = [""] + ordenar_alfabetico_ptbr(bancos_raw)
-    b1.selectbox(
-        "Banco / Cooperativa de Destino",
-        bancos_lista,
-        key=preparar_widget_lista("banco_destino", bancos_lista),
-        on_change=cb_sync_campo,
-        args=("banco_destino",),
+    sede_ativa = st.session_state.get("sede_regularize") or "MATRIZ — DIVINO (MG)"
+    eh_sede_matriz, raio_sede_km, muns_sede_base, insts_sede_cidade, mapa_insts_sede = obter_municipios_e_instituicoes_da_sede(
+        sede_ativa,
+        st.session_state.get("banco_municipio", ""),
+        listas_cat,
     )
 
-    muns_raw = list(MUNICIPIOS_BANCOS_150KM_DIVINO)
-    if st.session_state["banco_municipio"] and st.session_state["banco_municipio"] != "OUTRO MUNICÍPIO (DIGITAR MANUALMENTE)":
-        muns_raw.append(st.session_state["banco_municipio"])
-    opcoes_mun_banco = [""] + ordenar_alfabetico_ptbr(muns_raw) + ["OUTRO MUNICÍPIO (DIGITAR MANUALMENTE)"]
-    b2.selectbox(
-        "Município do Banco / Cooperativa (raio de 150 km de Divino - MG)",
-        opcoes_mun_banco,
-        key=preparar_widget_lista("banco_municipio", opcoes_mun_banco),
-        on_change=cb_sync_campo,
-        args=("banco_municipio",),
-        help="Digite o nome da cidade para buscar rapidamente entre os 182 municípios de MG, ES e RJ num raio de 150 km de Divino - MG.",
-    )
-    if st.session_state["banco_municipio"] == "OUTRO MUNICÍPIO (DIGITAR MANUALMENTE)":
-        b2.text_input(
-            "Digite o Município e UF do Banco / Cooperativa:",
-            key=preparar_widget("banco_municipio_custom"),
+    if eh_sede_matriz:
+        # MATRIZ — DIVINO (MG): mantém 100% intactos os dados, municípios (150 km) e bancos da Matriz!
+        b1, b2 = st.columns([1.4, 2.6])
+        bancos_raw = list(insts_sede_cidade)
+        if st.session_state["banco_destino"]:
+            bancos_raw.append(st.session_state["banco_destino"])
+        bancos_lista = [""] + ordenar_alfabetico_ptbr(bancos_raw)
+        b1.selectbox(
+            "Banco / Cooperativa de Destino",
+            bancos_lista,
+            key=preparar_widget_lista("banco_destino", bancos_lista),
             on_change=cb_sync_campo,
-            args=("banco_municipio_custom",),
-            placeholder="Ex.: Juiz de Fora - MG",
+            args=("banco_destino",),
         )
+
+        muns_raw = list(muns_sede_base)
+        if st.session_state["banco_municipio"] and st.session_state["banco_municipio"] != "OUTRO MUNICÍPIO (DIGITAR MANUALMENTE)":
+            muns_raw.append(st.session_state["banco_municipio"])
+        opcoes_mun_banco = [""] + ordenar_alfabetico_ptbr(muns_raw) + ["OUTRO MUNICÍPIO (DIGITAR MANUALMENTE)"]
+        b2.selectbox(
+            "Município do Banco / Cooperativa (Matriz — raio de 150 km de Divino - MG)",
+            opcoes_mun_banco,
+            key=preparar_widget_lista("banco_municipio", opcoes_mun_banco),
+            on_change=cb_sync_campo,
+            args=("banco_municipio",),
+            help="Digite o nome da cidade para buscar rapidamente entre os 182 municípios de MG, ES e RJ num raio de 150 km de Divino - MG.",
+        )
+        if st.session_state["banco_municipio"] == "OUTRO MUNICÍPIO (DIGITAR MANUALMENTE)":
+            b2.text_input(
+                "Digite o Município e UF do Banco / Cooperativa:",
+                key=preparar_widget("banco_municipio_custom"),
+                on_change=cb_sync_campo,
+                args=("banco_municipio_custom",),
+                placeholder="Ex.: Juiz de Fora - MG",
+            )
+    else:
+        # POÇOS DE CALDAS (MG) ou VARGINHA (MG):
+        # 1º seleciona o Município no raio de 100 km -> 2º lista automaticamente as Instituições Financeiras presentes nele!
+        nome_sede_curto = SEDES_REGULARIZE[sede_ativa]["cidade_padrao"]
+        b_mun, b_inst = st.columns([1.9, 2.1])
+
+        muns_raw = list(muns_sede_base)
+        if st.session_state["banco_municipio"] and st.session_state["banco_municipio"] != "OUTRO MUNICÍPIO (DIGITAR MANUALMENTE)":
+            muns_raw.append(st.session_state["banco_municipio"])
+        opcoes_mun_banco = [""] + ordenar_alfabetico_ptbr(muns_raw) + ["OUTRO MUNICÍPIO (DIGITAR MANUALMENTE)"]
+        b_mun.selectbox(
+            f"Município do Banco / Cooperativa (raio de {raio_sede_km} km de {nome_sede_curto} - MG)",
+            opcoes_mun_banco,
+            key=preparar_widget_lista("banco_municipio", opcoes_mun_banco),
+            on_change=cb_ao_trocar_municipio_banco,
+            help=f"Selecione a cidade ({len(muns_sede_base)} municípios no raio de {raio_sede_km} km de {nome_sede_curto} - MG) para carregar automaticamente as instituições financeiras presentes nela.",
+        )
+        if st.session_state["banco_municipio"] == "OUTRO MUNICÍPIO (DIGITAR MANUALMENTE)":
+            b_mun.text_input(
+                "Digite o Município e UF do Banco / Cooperativa:",
+                key=preparar_widget("banco_municipio_custom"),
+                on_change=cb_sync_campo,
+                args=("banco_municipio_custom",),
+                placeholder=f"Ex.: {nome_sede_curto} - MG",
+            )
+
+        mun_sel_atual = st.session_state.get("banco_municipio", "")
+        bancos_raw = list(insts_sede_cidade)
+        if st.session_state["banco_destino"] and st.session_state["banco_destino"] != "OUTRA INSTITUIÇÃO (DIGITAR MANUALMENTE)":
+            bancos_raw.append(st.session_state["banco_destino"])
+        bancos_lista = [""] + ordenar_alfabetico_ptbr(bancos_raw) + ["OUTRA INSTITUIÇÃO (DIGITAR MANUALMENTE)"]
+        rotulo_inst = (
+            f"Instituição Financeira em {mun_sel_atual} ({len(mapa_insts_sede[mun_sel_atual])} opções)"
+            if mun_sel_atual in mapa_insts_sede
+            else f"Instituição Financeira / Cooperativa (região de {nome_sede_curto})"
+        )
+        b_inst.selectbox(
+            rotulo_inst,
+            bancos_lista,
+            key=preparar_widget_lista("banco_destino", bancos_lista),
+            on_change=cb_sync_campo,
+            args=("banco_destino",),
+        )
+        if st.session_state["banco_destino"] == "OUTRA INSTITUIÇÃO (DIGITAR MANUALMENTE)":
+            b_inst.text_input(
+                "Digite o nome da Instituição Financeira / Cooperativa:",
+                key=preparar_widget("banco_destino_custom"),
+                on_change=cb_sync_campo,
+                args=("banco_destino_custom",),
+                placeholder="Ex.: BANCO DO NORDESTE / BDMG",
+            )
+        if mun_sel_atual in mapa_insts_sede:
+            st.caption(f"🏦 **Instituições presentes em {mun_sel_atual}:** " + " • ".join(mapa_insts_sede[mun_sel_atual]))
 
     p1, p2, p3, p4 = st.columns([2.2, 1.4, 1.2, 1.2])
     p1.text_input("Nome Completo do Produtor *", key=preparar_widget("cliente_nome"), on_change=cb_sync_campo, args=("cliente_nome",))
@@ -3669,6 +3919,7 @@ if aba_ativa == "📋 1. Nova Proposta & Cliente":
                             lista_atual_g = list(st.session_state.get("glebas_kml") or [])
                             lista_atual_g.extend(novas_g)
                             st.session_state["glebas_kml"] = lista_atual_g
+                            sincronizar_anexo_geo()
                             executar_salvamento_automatico(origem="edicao")
                             st.success(f"✅ {len(novas_g)} gleba(s) importada(s) de '{up_kml.name}'!")
                             st.rerun()
@@ -3725,6 +3976,7 @@ if aba_ativa == "📋 1. Nova Proposta & Cliente":
                             "arquivo_origem": "Demarcação no Sistema",
                         })
                         st.session_state["glebas_kml"] = lista_atual_g
+                        sincronizar_anexo_geo()
                         executar_salvamento_automatico(origem="edicao")
                         st.success(f"✅ Gleba '{nome_nova_g.strip()}' salva ({a_ha:.4f} ha)!")
                         st.rerun()
@@ -3749,19 +4001,85 @@ if aba_ativa == "📋 1. Nova Proposta & Cliente":
             ])
             st.dataframe(df_gl, use_container_width=True, hide_index=True)
 
-            ga1, ga2, ga3 = st.columns([1.4, 1.3, 1.3])
-            nome_cli_kml = re.sub(r"[^A-Za-z0-9_-]+", "_", st.session_state.get("cliente_nome") or "GLEBAS").strip("_")
-            kml_export_bytes = gerar_kml_google_earth(
-                glebas_salvas,
-                titulo_doc=f"Glebas — {st.session_state.get('cliente_nome') or 'Regularize'}",
+            # Metadados técnicos do arquivo anexado (Datum SIRGAS 2000 / Finalidade / Resp. Técnico / Obs.)
+            st.markdown("**📄 Dados Técnicos do Anexo Georreferenciado (vinculado à proposta):**")
+            gd1, gd2, gd3 = st.columns([1.4, 1.2, 1.4])
+            gd1.text_input(
+                "Finalidade da Demarcação",
+                key=preparar_widget("geo_finalidade"),
+                on_change=cb_sync_campo,
+                args=("geo_finalidade",),
+                placeholder="Ex.: Plantio / Reforma de Lavoura de Café",
             )
-            ga1.download_button(
-                "🌍 Baixar Arquivo .KML (Google Earth)",
-                data=kml_export_bytes,
-                file_name=f"GLEBAS_{nome_cli_kml}.kml",
-                mime="application/vnd.google-earth.kml+xml",
-                use_container_width=True,
+            gd2.text_input(
+                "Município / UF da Gleba",
+                key=preparar_widget("geo_municipio"),
+                on_change=cb_sync_campo,
+                args=("geo_municipio",),
+                placeholder="Ex.: Poços de Caldas - MG",
             )
+            gd3.text_input(
+                "Responsável Técnico / Registro (opcional)",
+                key=preparar_widget("geo_responsavel_tecnico"),
+                on_change=cb_sync_campo,
+                args=("geo_responsavel_tecnico",),
+                placeholder="Ex.: Eng. Agr. Nome — CREA-MG ...",
+            )
+            st.text_input(
+                "Observação Técnica do Croqui / Memorial (opcional)",
+                key=preparar_widget("geo_observacao_tecnica"),
+                on_change=cb_sync_campo,
+                args=("geo_observacao_tecnica",),
+                placeholder="Ex.: Gleba levantada via GPS e conferida no Google Earth (SIRGAS 2000).",
+            )
+
+            anexo_geo_atual = sincronizar_anexo_geo()
+            cod_geo_atual = anexo_geo_atual.get("codigo_anexo") or "GEO-ANEXO"
+            alq_mg_atual = area_total_ha / 4.84 if area_total_ha > 0 else 0.0
+            alq_sp_atual = area_total_ha / 2.42 if area_total_ha > 0 else 0.0
+            perim_total_atual = round(sum(float(g.get("perimetro_m") or 0.0) for g in glebas_salvas), 2)
+
+            with st.container(border=True):
+                st.success(
+                    f"📎 **Arquivo Georreferenciado Anexado à Proposta ({cod_geo_atual}):** "
+                    f"**{len(glebas_salvas)} gleba(s)** | **{area_total_ha:.4f} ha** "
+                    f"({alq_mg_atual:.2f} alq. MG / {alq_sp_atual:.2f} alq. SP) | Perímetro: **{perim_total_atual:.2f} m**.\n\n"
+                    "O arquivo `.kml` e o **Croqui & Memorial em PDF** ficam vinculados à proposta — imprima abaixo somente quando precisar."
+                )
+                d_geo_pdf = montar_dicionario_proposta()
+                nome_cli_kml = re.sub(r"[^A-Za-z0-9_-]+", "_", d_geo_pdf.get("cliente_nome") or "GLEBAS").strip("_") or "GLEBAS"
+                kml_export_bytes = (anexo_geo_atual.get("kml_conteudo") or "").encode("utf-8") or gerar_kml_google_earth(
+                    glebas_salvas,
+                    titulo_doc=f"{cod_geo_atual} — {d_geo_pdf.get('cliente_nome') or 'Regularize'}",
+                )
+
+                ga_kml, ga_pdf = st.columns(2)
+                ga_kml.download_button(
+                    f"🌍 Baixar Arquivo .KML Anexado ({cod_geo_atual})",
+                    data=kml_export_bytes,
+                    file_name=anexo_geo_atual.get("nome_arquivo_kml") or f"{cod_geo_atual}_{nome_cli_kml}.kml",
+                    mime="application/vnd.google-earth.kml+xml",
+                    use_container_width=True,
+                )
+                if tem_permissao("gerar_pdf"):
+                    pdf_croqui_bytes = gerar_pdf_bytes(
+                        d_geo_pdf,
+                        ["CROQUI GEORREFERENCIADO"],
+                        empresa_cfg=EMPRESA_ATUAL,
+                        taxa_cheia_cfg=TAXA_CHEIA_ATUAL,
+                    )
+                    ga_pdf.download_button(
+                        f"🖨️ Imprimir / Baixar Croqui & Memorial ({cod_geo_atual}) — PDF (P&B)",
+                        data=pdf_croqui_bytes,
+                        file_name=f"CROQUI_GEO_{cod_geo_atual}_{nome_cli_kml}.pdf",
+                        mime="application/pdf",
+                        type="primary",
+                        use_container_width=True,
+                    )
+                else:
+                    ga_pdf.caption("🔒 Impressão de PDF restrita.")
+
+            ga2, ga3 = st.columns([2.2, 1.3])
             op_rem_g = [f"{i + 1} — {g.get('nome', 'Gleba')}" for i, g in enumerate(glebas_salvas)]
             sel_rem_g = ga2.selectbox("Remover gleba:", [""] + op_rem_g, key="sel_remover_gleba_kml", label_visibility="collapsed")
             if ga3.button("🗑️ Remover Gleba Selecionada", use_container_width=True):
@@ -3769,6 +4087,7 @@ if aba_ativa == "📋 1. Nova Proposta & Cliente":
                     idx_rem = int(sel_rem_g.split(" — ", 1)[0]) - 1
                     nova_lista_g = [g for i, g in enumerate(glebas_salvas) if i != idx_rem]
                     st.session_state["glebas_kml"] = nova_lista_g
+                    sincronizar_anexo_geo()
                     executar_salvamento_automatico(origem="edicao")
                     st.rerun()
 
@@ -4275,7 +4594,14 @@ elif aba_ativa == "🖨️ 4. Imprimir / PDFs (P&B)":
         with col_pac:
             st.markdown("### 📦 Pacote Completo por Instituição")
             opcoes_pacotes_ord = ordenar_alfabetico_ptbr(list(PACOTES_BANCOS.keys()))
-            banco_pacote = st.selectbox("Escolha o Pacote Bancário:", opcoes_pacotes_ord)
+            # Pré-seleciona o pacote compatível com a instituição escolhida (ex.: SICOOB (Agrocredi) -> SICOOB)
+            banco_prop_up = str(d_pdf.get("banco_destino") or "").upper()
+            idx_pac_default = 0
+            for i_pk, pk in enumerate(opcoes_pacotes_ord):
+                if pk != "PACOTE CLIENTE (SEM BANCO)" and (banco_prop_up == pk or banco_prop_up.startswith(pk)):
+                    idx_pac_default = i_pk
+                    break
+            banco_pacote = st.selectbox("Escolha o Pacote Bancário:", opcoes_pacotes_ord, index=idx_pac_default)
             opcoes_docs_cli_ord = ordenar_alfabetico_ptbr(DOCUMENTOS_CLIENTE_PADRAO + ["GALPÃO DE GRÃOS", "CHECKLIST DE DOCUMENTOS"])
             incluir_abas_cliente = st.multiselect(
                 "Quais documentos do cliente incluir no início do pacote?",
@@ -4286,6 +4612,14 @@ elif aba_ativa == "🖨️ 4. Imprimir / PDFs (P&B)":
                 "Incluir folhas de Avalista e Cônjuge (quando preenchidos no Banco do Brasil)",
                 value=True,
             )
+            tem_glebas_pdf = bool(d_pdf.get("glebas_kml"))
+            incluir_geo_no_pacote = False
+            if tem_glebas_pdf:
+                incluir_geo_no_pacote = st.checkbox(
+                    "Incluir anexo 'Croqui & Memorial Georreferenciado' junto neste pacote",
+                    value=False,
+                    help="Desmarcado por padrão — o croqui georreferenciado só é impresso quando você solicitar.",
+                )
 
             docs_do_pacote = list(incluir_abas_cliente) + list(PACOTES_BANCOS[banco_pacote])
             if banco_pacote == "BANCO DO BRASIL" and incluir_aval:
@@ -4293,6 +4627,8 @@ elif aba_ativa == "🖨️ 4. Imprimir / PDFs (P&B)":
                     docs_do_pacote.extend(["BB AVAL", "SICOR AVAL"])
                 if d_pdf["conjuge_avalista_nome"]:
                     docs_do_pacote.extend(["BB CONJUGE AVAL", "SICOR CONJUGE AVAL"])
+            if incluir_geo_no_pacote:
+                docs_do_pacote.append("CROQUI GEORREFERENCIADO")
 
             st.caption(f"Total de folhas A4 neste PDF: **{len(docs_do_pacote)}** (" + ", ".join(docs_do_pacote) + ")")
             if docs_do_pacote:
@@ -4315,6 +4651,36 @@ elif aba_ativa == "🖨️ 4. Imprimir / PDFs (P&B)":
                 data=pdf_avulso,
                 file_name=f"{doc_avulso.replace(' ', '_')}_{nome_arquivo_base}.pdf",
                 mime="application/pdf",
+                use_container_width=True,
+            )
+
+        # Anexo Georreferenciado (NÃO entra no pacote padrão — impresso exclusivamente quando solicitado!)
+        if d_pdf.get("glebas_kml"):
+            st.divider()
+            ga_a4 = d_pdf.get("geo_anexo") or {}
+            cod_geo_a4 = ga_a4.get("codigo_anexo") or (f"GEO-{int(d_pdf['proposta_id']):05d}" if d_pdf.get("proposta_id") else "GEO-ANEXO")
+            qtd_gl_a4 = len(d_pdf["glebas_kml"])
+            area_gl_a4 = round(sum(float(g.get("area_ha") or 0.0) for g in d_pdf["glebas_kml"]), 4)
+            st.info(
+                f"🛰️ **Anexo Georreferenciado Vinculado ({cod_geo_a4}):** **{qtd_gl_a4} gleba(s)** | **{area_gl_a4:.4f} ha**. "
+                "Este anexo não é impresso automaticamente — utilize os botões abaixo se precisar imprimir o Croqui/Memorial ou baixar o `.kml`."
+            )
+            c_g4_pdf, c_g4_kml = st.columns(2)
+            pdf_geo_a4 = gerar_pdf_bytes(d_pdf, ["CROQUI GEORREFERENCIADO"], empresa_cfg=EMPRESA_ATUAL, taxa_cheia_cfg=TAXA_CHEIA_ATUAL)
+            c_g4_pdf.download_button(
+                label=f"🖨️ Imprimir / Baixar Croqui & Memorial ({cod_geo_a4}) — PDF (P&B)",
+                data=pdf_geo_a4,
+                file_name=f"CROQUI_GEO_{cod_geo_a4}_{nome_arquivo_base}.pdf",
+                mime="application/pdf",
+                type="primary",
+                use_container_width=True,
+            )
+            kml_a4_bytes = (ga_a4.get("kml_conteudo") or "").encode("utf-8") or gerar_kml_google_earth(d_pdf["glebas_kml"])
+            c_g4_kml.download_button(
+                label=f"🌍 Baixar Arquivo .KML Anexado ({cod_geo_a4})",
+                data=kml_a4_bytes,
+                file_name=ga_a4.get("nome_arquivo_kml") or f"{cod_geo_a4}_{nome_arquivo_base}.kml",
+                mime="application/vnd.google-earth.kml+xml",
                 use_container_width=True,
             )
 
@@ -4360,11 +4726,16 @@ elif aba_ativa == "🗂️ 5. Histórico & Cadastros":
         else:
             st.error(txt_mh)
         st.session_state["_msg_hist_acao"] = None
-    f1, f2, f3, f4 = st.columns([2.0, 1.3, 1.1, 0.9])
+    f1, f2, f3, f4, f5 = st.columns([1.8, 1.2, 1.1, 1.0, 0.75])
     busca_hist = f1.text_input("Filtrar por Nome ou CPF/CNPJ:", placeholder="")
-    banco_hist = f2.selectbox("Filtrar por Banco:", ["TODOS"] + ordenar_alfabetico_ptbr(listas_cat["BANCO"]))
-    status_hist = f3.selectbox("Status da Proposta:", ["TODAS", "EM ANDAMENTO", "FINALIZADA"])
-    limite_hist = f4.number_input("Máximo", min_value=20, max_value=2000, value=200, step=50)
+    sede_hist = f2.selectbox("Filtrar por Sede:", ["TODAS"] + list(SEDES_REGULARIZE.keys()))
+    todas_insts_filtro = set(listas_cat["BANCO"])
+    for mp_s in INSTITUICOES_POR_SEDE.values():
+        for lst_i in mp_s.values():
+            todas_insts_filtro.update(lst_i)
+    banco_hist = f3.selectbox("Filtrar por Banco:", ["TODOS"] + ordenar_alfabetico_ptbr(list(todas_insts_filtro)))
+    status_hist = f4.selectbox("Status:", ["TODAS", "EM ANDAMENTO", "FINALIZADA"])
+    limite_hist = f5.number_input("Máx.", min_value=20, max_value=2000, value=200, step=50)
 
     ver_todos = tem_permissao("ver_historico_todos")
     if not ver_todos:
@@ -4372,12 +4743,15 @@ elif aba_ativa == "🗂️ 5. Histórico & Cadastros":
 
     sql_hist = text("""
         SELECT p.id, p.data_proposta, c.nome AS cliente, p.cliente_cpf_cnpj AS cpf_cnpj,
+               COALESCE(NULLIF(p.sede_regularize, ''), 'MATRIZ — DIVINO (MG)') AS sede_regularize,
                p.banco_destino AS banco, COALESCE(p.banco_municipio, '') AS banco_municipio, p.tipo_servico AS servico,
                p.item_financiado AS item, p.valor_proposto, p.valor_total_os,
                COALESCE(NULLIF(p.status_proposta, ''), 'EM ANDAMENTO') AS status_proposta,
                p.data_baixa,
                COALESCE(p.historico_pagamento, '[]'::jsonb) AS historico_pagamento,
                COALESCE(p.recibo_anexado, '{}'::jsonb) AS recibo_anexado,
+               COALESCE(p.glebas_kml, '[]'::jsonb) AS glebas_kml,
+               COALESCE(p.geo_anexo, '{}'::jsonb) AS geo_anexo,
                COALESCE(p.garantia_real_tipo, '') AS garantia_real_tipo,
                p.criado_por, COALESCE(u_cri.nome, '') AS criado_por_nome, p.criado_em,
                COALESCE(p.atualizado_em, p.criado_em) AS ultima_atualizacao,
@@ -4390,6 +4764,7 @@ elif aba_ativa == "🗂️ 5. Histórico & Cadastros":
         LEFT JOIN usuarios_sistema u_upd
                ON LOWER(u_upd.email) = LOWER(COALESCE(NULLIF(p.atualizado_por, ''), p.criado_por))
         WHERE (:busca = '' OR UPPER(c.nome) LIKE :termo OR p.cliente_cpf_cnpj LIKE :termo_num)
+          AND (:sede = 'TODAS' OR COALESCE(NULLIF(p.sede_regularize, ''), 'MATRIZ — DIVINO (MG)') = :sede)
           AND (:banco = 'TODOS' OR p.banco_destino = :banco)
           AND (:status = 'TODAS' OR COALESCE(NULLIF(p.status_proposta, ''), 'EM ANDAMENTO') = :status)
           AND (:ver_todos = TRUE OR LOWER(p.criado_por) = :usuario_atual OR LOWER(COALESCE(p.atualizado_por, '')) = :usuario_atual)
@@ -4404,6 +4779,7 @@ elif aba_ativa == "🗂️ 5. Histórico & Cadastros":
                 "busca": busca_hist.strip(),
                 "termo": f"%{busca_hist.strip().upper()}%",
                 "termo_num": f"%{apenas_digitos(busca_hist) or busca_hist.strip()}%",
+                "sede": sede_hist,
                 "banco": banco_hist,
                 "status": status_hist,
                 "ver_todos": ver_todos,
@@ -4440,20 +4816,26 @@ elif aba_ativa == "🗂️ 5. Histórico & Cadastros":
             fmt_usuario_historico(em, nm)
             for em, nm in zip(df_exibir["atualizado_por"], df_exibir["atualizado_por_nome"])
         ]
+        df_exibir["geo_fmt"] = [
+            f"📎 {len(gl)} gleba(s) | {sum(float(x.get('area_ha') or 0.0) for x in gl):.2f} ha".replace(".", ",")
+            if (isinstance(gl, list) and len(gl) > 0)
+            else ""
+            for gl in df_exibir["glebas_kml"]
+        ]
 
         pode_ver_faturamento = eh_admin_ou_supervisor()
         if pode_ver_faturamento:
             colunas_hist_exib = [
-                "id", "status_fmt", "data_baixa_fmt", "recibo_fmt",
+                "id", "sede_regularize", "status_fmt", "data_baixa_fmt", "recibo_fmt", "geo_fmt",
                 "data_proposta", "cliente", "cpf_cnpj", "banco", "banco_municipio",
                 "servico", "item", "garantia_real_tipo", "valor_proposto_fmt", "valor_total_os_fmt",
                 "ultima_atualizacao_fmt", "atualizado_por_fmt",
                 "criado_por_fmt", "criado_em_fmt",
             ]
         else:
-            # Demais usuários visualizam Status, Data de Baixa e Recibo Anexado (sem coluna Total OS de faturamento)
+            # Demais usuários visualizam Status, Data de Baixa, Recibo Anexado e Geo (sem coluna Total OS de faturamento)
             colunas_hist_exib = [
-                "id", "status_fmt", "data_baixa_fmt", "recibo_fmt",
+                "id", "sede_regularize", "status_fmt", "data_baixa_fmt", "recibo_fmt", "geo_fmt",
                 "data_proposta", "cliente", "cpf_cnpj", "banco", "banco_municipio",
                 "servico", "item", "garantia_real_tipo", "valor_proposto_fmt",
                 "ultima_atualizacao_fmt", "atualizado_por_fmt",
@@ -4462,9 +4844,11 @@ elif aba_ativa == "🗂️ 5. Histórico & Cadastros":
 
         df_tabela = df_exibir[colunas_hist_exib].fillna("").rename(columns={
             "id": "Nº",
+            "sede_regularize": "Sede",
             "status_fmt": "Status",
             "data_baixa_fmt": "Data de Baixa",
             "recibo_fmt": "Recibo Anexado",
+            "geo_fmt": "Geo / KML",
             "data_proposta": "Data",
             "cliente": "Produtor / Cliente",
             "cpf_cnpj": "CPF/CNPJ",
@@ -4745,6 +5129,61 @@ elif aba_ativa == "🗂️ 5. Histórico & Cadastros":
             st.subheader("🧾 Propostas Finalizadas — Recibos Anexados")
             st.caption("Selecione uma proposta finalizada abaixo para baixar ou imprimir o Recibo anexado quando o cliente solicitar.")
             _renderizar_recibos_anexados()
+
+    # ========================================================================
+    # ANEXOS DE GEORREFERENCIAMENTO NO HISTÓRICO (BAIXAR .KML OU IMPRIMIR CROQUI PDF)
+    # ========================================================================
+    if not df_hist.empty:
+        df_com_geo = df_hist[df_hist["glebas_kml"].apply(lambda x: isinstance(x, list) and len(x) > 0)].copy()
+        if not df_com_geo.empty:
+            st.divider()
+            with st.expander(f"🛰️ Anexos de Georreferenciamento das Propostas ({len(df_com_geo)} com gleba anexada)", expanded=False):
+                st.caption("Baixe o arquivo `.kml` (Google Earth) ou imprima o **Croqui & Memorial Georreferenciado em PDF** somente quando necessário.")
+                op_geo_hist = {}
+                for _, rg in df_com_geo.iterrows():
+                    pid_g = int(rg["id"])
+                    gl_list = rg["glebas_kml"]
+                    ga_g = rg["geo_anexo"] if isinstance(rg["geo_anexo"], dict) else {}
+                    cod_g = ga_g.get("codigo_anexo") or f"GEO-{pid_g:05d}"
+                    area_g = sum(float(x.get("area_ha") or 0.0) for x in gl_list)
+                    rot_g = f"{rg['cliente']} | Proposta #{pid_g} | {cod_g} | {len(gl_list)} gleba(s) ({area_g:.2f} ha)".replace(".", ",")
+                    op_geo_hist[rot_g] = pid_g
+
+                chaves_geo_ord = ordenar_alfabetico_ptbr(list(op_geo_hist.keys()))
+                sel_geo_h = st.selectbox("Selecione a proposta com georreferenciamento anexado:", chaves_geo_ord, key="hist_sel_geo_anexo")
+                pid_geo_h = op_geo_hist[sel_geo_h]
+                dados_geo_h = carregar_dados_proposta_para_recibo(pid_geo_h)
+                if dados_geo_h and dados_geo_h.get("glebas_kml"):
+                    ga_h = dados_geo_h.get("geo_anexo") or {}
+                    cod_h = ga_h.get("codigo_anexo") or f"GEO-{pid_geo_h:05d}"
+                    slug_h = re.sub(r"[^A-Za-z0-9_-]+", "_", dados_geo_h.get("cliente_nome") or "CLIENTE").strip("_") or "CLIENTE"
+                    kml_h_bytes = (ga_h.get("kml_conteudo") or "").encode("utf-8") or gerar_kml_google_earth(dados_geo_h["glebas_kml"])
+
+                    cg_h1, cg_h2 = st.columns(2)
+                    cg_h1.download_button(
+                        label=f"🌍 Baixar .KML Anexado ({cod_h})",
+                        data=kml_h_bytes,
+                        file_name=ga_h.get("nome_arquivo_kml") or f"{cod_h}_{slug_h}.kml",
+                        mime="application/vnd.google-earth.kml+xml",
+                        use_container_width=True,
+                    )
+                    if tem_permissao("gerar_pdf"):
+                        pdf_geo_h = gerar_pdf_bytes(
+                            dados_geo_h,
+                            ["CROQUI GEORREFERENCIADO"],
+                            empresa_cfg=EMPRESA_ATUAL,
+                            taxa_cheia_cfg=TAXA_CHEIA_ATUAL,
+                        )
+                        cg_h2.download_button(
+                            label=f"🖨️ Imprimir / Baixar Croqui & Memorial ({cod_h}) — PDF (P&B)",
+                            data=pdf_geo_h,
+                            file_name=f"CROQUI_GEO_{cod_h}_{slug_h}.pdf",
+                            mime="application/pdf",
+                            type="primary",
+                            use_container_width=True,
+                        )
+                    else:
+                        cg_h2.caption("🔒 Impressão de PDF restrita.")
 
     # ========================================================================
     # EXCLUSÃO DE DADOS DO HISTÓRICO (ACESSO EXCLUSIVO PARA ADMINISTRADORES)
