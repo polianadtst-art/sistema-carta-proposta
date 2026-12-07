@@ -1,5 +1,5 @@
 # ============================================================================
-# ARQUIVO: config.py (Versão 35.0 — Regularize Assessoria Rural)
+# ARQUIVO: config.py (Versão 36.0 — Regularize Assessoria Rural)
 # O QUE ESTE ARQUIVO FAZ:
 #   Centraliza TODAS as configurações da Regularize Assessoria Rural com
 #   todas as listas selecionáveis organizadas em ORDEM ALFABÉTICA (A–Z, PT-BR):

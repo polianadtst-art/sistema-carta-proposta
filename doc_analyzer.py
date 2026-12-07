@@ -1,5 +1,5 @@
 # ============================================================================
-# ARQUIVO: doc_analyzer.py (Versão 35.0 — Regularize Assessoria Rural)
+# ARQUIVO: doc_analyzer.py (Versão 36.0 — Regularize Assessoria Rural)
 # O QUE ESTE ARQUIVO FAZ:
 #   1. Prepara e valida uploads de documentos (PDF, JPG, PNG, WEBP) para o banco.
 #   2. Executa o Motor Técnico de Enquadramento no Crédito Rural (Plano Safra
@@ -200,11 +200,25 @@ def _extrair_texto_rapido_pdf(raw_bytes, max_chars=5000):
             dec = zlib.decompress(bloco)
         except Exception:
             dec = bloco
-        for tm in re.finditer(rb"\(([^\(\)\\]{2,140})\)", dec):
+        for tm in re.finditer(rb"\(([^\(\)\\]{2,160})\)", dec):
             try:
                 s_item = tm.group(1).decode("latin-1", errors="ignore").strip()
-                if s_item and any(ch.isalpha() for ch in s_item):
+                if s_item and any(ch.isalnum() for ch in s_item):
                     partes_txt.append(s_item)
+            except Exception:
+                pass
+        # Também decodifica strings hexadecimais <...> (ASCII ou UTF-16BE) comuns em recibos SICAR
+        for hm in re.finditer(rb"<([0-9A-Fa-f]{8,320})>", dec):
+            try:
+                raw_hex = bytes.fromhex(hm.group(1).decode("ascii"))
+                if raw_hex.startswith(b"\xfe\xff"):
+                    s_hex = raw_hex[2:].decode("utf-16-be", errors="ignore").strip()
+                elif b"\x00" in raw_hex:
+                    s_hex = raw_hex.decode("utf-16-be", errors="ignore").strip()
+                else:
+                    s_hex = raw_hex.decode("latin-1", errors="ignore").strip()
+                if s_hex and any(ch.isalnum() for ch in s_hex):
+                    partes_txt.append(s_hex)
             except Exception:
                 pass
         if sum(len(x) for x in partes_txt) >= max_chars:

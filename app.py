@@ -1,5 +1,5 @@
 # ============================================================================
-# ARQUIVO: app.py (Versão 35.0 — Regularize Assessoria Rural)
+# ARQUIVO: app.py (Versão 36.0 — Regularize Assessoria Rural)
 # O QUE ESTE ARQUIVO FAZ:
 #   Sistema web multiusuário em Português do Brasil (PT-BR) conectado ao
 #   PostgreSQL (Supabase), com:
@@ -1329,20 +1329,29 @@ def normalizar_numero_car(valor):
     return True, f"{uf}-{ibge7}-{hash32}", uf, ""
 
 
-def extrair_numero_car_de_texto_ou_pdf(texto_ou_bytes):
-    """Localiza o número oficial do CAR (UF-IBGE7-HASH32) em texto ou dentro de um PDF de Recibo/Demonstrativo."""
+def extrair_numero_car_de_texto_ou_pdf(texto_ou_bytes, nome_arquivo=""):
+    """Localiza o número oficial do CAR (UF-IBGE7-HASH32) no nome do arquivo, em texto ou dentro de um PDF."""
+    fontes = []
+    if nome_arquivo:
+        fontes.append(str(nome_arquivo))
     if isinstance(texto_ou_bytes, (bytes, bytearray)):
-        txt = _extrair_texto_rapido_pdf(bytes(texto_ou_bytes), max_chars=15000)
+        fontes.append(_extrair_texto_rapido_pdf(bytes(texto_ou_bytes), max_chars=25000))
     else:
-        txt = str(texto_ou_bytes or "")
-    if not txt:
-        return ""
-    m = re.search(r"\b([A-Za-z]{2})\s*-\s*(\d{7})\s*-\s*([0-9A-Fa-f]{32})\b", txt)
-    if m:
-        return f"{m.group(1).upper()}-{m.group(2)}-{m.group(3).upper()}"
-    m2 = re.search(r"\b([A-Za-z]{2})(\d{7})([0-9A-Fa-f]{32})\b", txt)
-    if m2:
-        return f"{m2.group(1).upper()}-{m2.group(2)}-{m2.group(3).upper()}"
+        fontes.append(str(texto_ou_bytes or ""))
+
+    for txt in fontes:
+        if not txt:
+            continue
+        m = re.search(r"([A-Za-z]{2})\s*-\s*(\d{7})\s*-\s*([0-9A-Fa-f]{32})", txt)
+        if m:
+            ok_c, cod_c, _, _ = normalizar_numero_car(f"{m.group(1)}{m.group(2)}{m.group(3)}")
+            if ok_c:
+                return cod_c
+        m2 = re.search(r"([A-Za-z]{2})(\d{7})([0-9A-Fa-f]{32})", txt)
+        if m2:
+            ok_c, cod_c, _, _ = normalizar_numero_car(f"{m2.group(1)}{m2.group(2)}{m2.group(3)}")
+            if ok_c:
+                return cod_c
     return ""
 
 
@@ -4034,6 +4043,17 @@ def salvar_lote_documentos_proposta_db(proposta_id, itens_lote):
     if len(preparados) > 6:
         resumo_arqs += f" +{len(preparados) - 6} arquivo(s)"
     registrar_auditoria("ANEXAR_LOTE_DOCUMENTOS", f"Proposta #{pid} | {len(preparados)} doc(s): {resumo_arqs}")
+
+    # Se algum arquivo anexado for CAR (ou contiver número oficial do CAR), puxa automaticamente
+    # para a Demarcação Georreferenciada e dispara a consulta no SICAR!
+    candidatos_car_lote = [
+        {"nome_arquivo": p["nome"], "raw_bytes": p["dados"]}
+        for p in preparados
+        if p["tipo"] == "CAR" or "CAR" in p["nome"].upper() or "SICAR" in p["nome"].upper()
+    ]
+    if candidatos_car_lote:
+        processar_car_automatico_para_georreferenciamento(pid, candidatos_car_lote)
+
     return ids_criados, erros
 
 
@@ -4054,6 +4074,125 @@ def salvar_documento_proposta_db(proposta_id, tipo_documento, nome_arquivo, mime
     if errs and not ids:
         raise ValueError(errs[0])
     return ids[0]
+
+
+def _agendar_campo_widget_seguro(chave, valor):
+    """Atualiza o estado principal e agenda o widget _w_<chave> para o início do próximo rerun."""
+    st.session_state[chave] = valor
+    st.session_state.setdefault("_pendentes_campos_widgets", {})[chave] = valor
+
+
+def processar_car_automatico_para_georreferenciamento(proposta_id, candidatos_car):
+    """
+    Quando um documento CAR é anexado (ou identificado) na proposta:
+      1. Extrai automaticamente o Nº oficial do CAR (UF-IBGE7-HASH32) do PDF ou nome do arquivo;
+      2. Preenche e salva `numero_car` na proposta para o georreferenciamento;
+      3. Dispara automaticamente a consulta georreferenciada no SICAR (`consultar_poligono_car_online`);
+      4. Se localizar o perímetro oficial e a proposta ainda não possuir glebas customizadas,
+         vincula automaticamente o polígono do CAR às glebas e gera o Anexo Georreferenciado!
+    Retorna dict resumo ou None se nenhum código CAR foi localizado.
+    """
+    pid = int(proposta_id)
+    cod_car_encontrado = ""
+    for cand in (candidatos_car or []):
+        if isinstance(cand, str):
+            ok_s, cod_s, _, _ = normalizar_numero_car(cand)
+            if ok_s:
+                cod_car_encontrado = cod_s
+                break
+            extraido = extrair_numero_car_de_texto_ou_pdf(cand)
+            if extraido:
+                cod_car_encontrado = extraido
+                break
+        elif isinstance(cand, dict):
+            extraido = extrair_numero_car_de_texto_ou_pdf(
+                cand.get("raw_bytes") or b"",
+                nome_arquivo=cand.get("nome_arquivo") or "",
+            )
+            if extraido:
+                cod_car_encontrado = extraido
+                break
+
+    if not cod_car_encontrado:
+        return None
+
+    # Grava numero_car no banco imediatamente
+    with engine.begin() as conn:
+        conn.execute(
+            text("""
+                UPDATE propostas
+                SET numero_car = :ncar,
+                    atualizado_em = NOW(),
+                    atualizado_por = :u
+                WHERE id = :pid
+            """),
+            {"ncar": cod_car_encontrado, "u": usuario_atual, "pid": pid},
+        )
+
+    if st.session_state.get("proposta_id_edicao") == pid:
+        _agendar_campo_widget_seguro("numero_car", cod_car_encontrado)
+
+    # Dispara automaticamente a busca georreferenciada no SICAR
+    ok_sicar, glebas_car, meta_car, msg_sicar = consultar_poligono_car_online(cod_car_encontrado)
+
+    anexado_auto = False
+    if ok_sicar and glebas_car and st.session_state.get("proposta_id_edicao") == pid:
+        st.session_state["car_consulta_dados"] = meta_car
+        if meta_car.get("municipio_uf") and not st.session_state.get("geo_municipio"):
+            _agendar_campo_widget_seguro("geo_municipio", meta_car["municipio_uf"])
+
+        glebas_atuais = list(st.session_state.get("glebas_kml") or [])
+        # Se não houver glebas ainda (ou se a única gleba existente já era deste mesmo CAR), atualiza direto!
+        apenas_mesmo_car = (
+            len(glebas_atuais) > 0
+            and all(cod_car_encontrado in str(g.get("arquivo_origem") or "") for g in glebas_atuais)
+        )
+        if (not glebas_atuais) or apenas_mesmo_car:
+            st.session_state["glebas_kml"] = list(glebas_car)
+            st.session_state.pop("_car_resultado_pendente", None)
+            anexo_g = sincronizar_anexo_geo()
+            with engine.begin() as conn:
+                conn.execute(
+                    text("""
+                        UPDATE propostas
+                        SET glebas_kml = CAST(:gl AS jsonb),
+                            geo_anexo = CAST(:ga AS jsonb),
+                            atualizado_em = NOW(),
+                            atualizado_por = :u
+                        WHERE id = :pid
+                    """),
+                    {
+                        "gl": json.dumps(glebas_car, ensure_ascii=False),
+                        "ga": json.dumps(anexo_g, ensure_ascii=False),
+                        "u": usuario_atual,
+                        "pid": pid,
+                    },
+                )
+            anexado_auto = True
+        else:
+            # Já existem glebas customizadas (ex.: talhão de plantio) — deixa o resultado pronto para somar ou substituir
+            st.session_state["_car_resultado_pendente"] = {
+                "glebas": glebas_car,
+                "meta": meta_car,
+                "mensagem": msg_sicar,
+            }
+
+    resumo_car = {
+        "numero_car": cod_car_encontrado,
+        "ok_sicar": bool(ok_sicar and glebas_car),
+        "anexado_auto": anexado_auto,
+        "meta": meta_car or {},
+        "qtd_poligonos": len(glebas_car or []),
+        "mensagem": msg_sicar,
+    }
+    if st.session_state.get("proposta_id_edicao") == pid:
+        st.session_state["_ultimo_car_auto_puxado"] = resumo_car
+
+    registrar_auditoria(
+        "CONSULTA_AUTO_CAR_GEO",
+        f"Proposta #{pid} | CAR: {cod_car_encontrado} | SICAR: {'OK (' + str(len(glebas_car)) + ' polígono)' if ok_sicar else 'Pendente'}",
+    )
+    return resumo_car
 
 
 def atualizar_analise_documento_db(doc_id, status_analise, analise_ia_dict=None, data_emissao=None, data_validade=None, observacao=None, novo_tipo_documento=None):
@@ -4144,6 +4283,20 @@ def atualizar_analise_documento_db(doc_id, status_analise, analise_ia_dict=None,
 
     _listar_documentos_proposta_cached.clear()
     _obter_documento_bytes_cached.clear()
+
+    if tipo_final == "CAR":
+        cands_upd = []
+        dados_ext_ia = ia_final.get("dados_extraidos") if isinstance(ia_final.get("dados_extraidos"), dict) else {}
+        for v_ext in dados_ext_ia.values():
+            if v_ext:
+                cands_upd.append(str(v_ext))
+        if doc_cur.get("conteudo_bytes"):
+            cands_upd.append({
+                "nome_arquivo": doc_cur.get("nome_arquivo") or "",
+                "raw_bytes": doc_cur.get("conteudo_bytes"),
+            })
+        if cands_upd:
+            processar_car_automatico_para_georreferenciamento(pid, cands_upd)
 
 
 def excluir_documento_proposta_db(doc_id):
@@ -4488,6 +4641,11 @@ if aba_ativa == "📋 1. Nova Proposta & Cliente":
     ])
 
     with tab_a1_dados:
+        # Aplica atualizações agendadas (ex.: Nº do CAR e Município puxados dos Documentos) ANTES de criar widgets
+        for _campo_pend, _val_pend in st.session_state.pop("_pendentes_campos_widgets", {}).items():
+            st.session_state[_campo_pend] = _val_pend
+            st.session_state[f"_w_{_campo_pend}"] = _val_pend
+
         st.subheader("🔍 Pesquisar Cliente Cadastrado")
         termo_cli = st.text_input(
             "Digite parte do Nome ou CPF/CNPJ para carregar dados e imóveis salvos:",
@@ -4928,7 +5086,8 @@ if aba_ativa == "📋 1. Nova Proposta & Cliente":
             )
         )
 
-        with st.expander(titulo_exp_gleba, expanded=bool(exige_gleba or glebas_salvas)):
+        tem_car_geo = bool(st.session_state.get("numero_car") or st.session_state.get("_car_resultado_pendente"))
+        with st.expander(titulo_exp_gleba, expanded=bool(exige_gleba or glebas_salvas or tem_car_geo)):
             if exige_gleba:
                 st.info(
                     "🌱 **Item de Plantio / Reforma identificado:** importe o arquivo `.kml` ou `.kmz` do **Google Earth** "
@@ -5454,7 +5613,31 @@ if aba_ativa == "📋 1. Nova Proposta & Cliente":
                 st.error(tx_md)
             st.session_state["_msg_doc_acao"] = None
 
-        pid_doc_atual = st.session_state.get("proposta_id_edicao")
+        info_car_auto = st.session_state.pop("_ultimo_car_auto_puxado", None)
+        if isinstance(info_car_auto, dict) and info_car_auto.get("numero_car"):
+            cod_ca = info_car_auto["numero_car"]
+            meta_ca = info_car_auto.get("meta") or {}
+            if info_car_auto.get("ok_sicar"):
+                area_ca = f"{float(meta_ca.get('area_car_ha') or 0.0):.4f}".replace(".", ",")
+                mun_ca = meta_ca.get("municipio_uf") or "—"
+                st_ca = meta_ca.get("status_car") or "ATIVO"
+                acao_ca = (
+                    "O perímetro oficial foi anexado automaticamente às glebas e o Croqui/KML já estão prontos na aba **📝 Dados da Proposta & Cliente → 🛰️ Demarcação Georreferenciada**!"
+                    if info_car_auto.get("anexado_auto")
+                    else "O perímetro oficial do CAR já está carregado na aba **📝 Dados da Proposta & Cliente → 🛰️ Demarcação Georreferenciada** para adicionar ou substituir as glebas."
+                )
+                st.success(
+                    f"🛰️ **CAR Puxado Automaticamente para Georreferenciamento (`{cod_ca}`):**  \n"
+                    f"Município: **{mun_ca}** | Área Oficial CAR: **{area_ca} ha** | Situação: **{st_ca}**.  \n"
+                    f"{acao_ca}"
+                )
+            else:
+                st.info(
+                    f"🛰️ **Nº do CAR `{cod_ca}` puxado automaticamente para a Demarcação Georreferenciada!**  \n"
+                    f"{info_car_auto.get('mensagem') or 'Abra a aba Dados da Proposta & Cliente -> Demarcação Georreferenciada para consultar ou importar o Shapefile.'}"
+                )
+
+                pid_doc_atual = st.session_state.get("proposta_id_edicao")
         d_prop_analise = montar_dicionario_proposta()
         docs_anexados_atual = listar_documentos_proposta_db(pid_doc_atual, incluir_bytes=False) if pid_doc_atual else []
         api_key_gem = obter_chave_api_gemini()
