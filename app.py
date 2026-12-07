@@ -1,5 +1,5 @@
 # ============================================================================
-# ARQUIVO: app.py (Versão 29.0 — Regularize Assessoria Rural)
+# ARQUIVO: app.py (Versão 31.0 — Regularize Assessoria Rural)
 # O QUE ESTE ARQUIVO FAZ:
 #   Sistema web multiusuário em Português do Brasil (PT-BR) conectado ao
 #   PostgreSQL (Supabase), com:
@@ -44,6 +44,7 @@ from config import (
     ADMIN_MASTER_EMAILS,
     BANCOS_PADRAO,
     CARENCIAS_PADRAO,
+    CATALOGO_DOCS_ANEXOS,
     CATALOGO_SERVICOS,
     CONFIG_SISTEMA_PADRAO,
     CULTURAS_MG,
@@ -52,6 +53,7 @@ from config import (
     DOCS_PROPONENTE,
     DOCUMENTOS_CLIENTE_PADRAO,
     EMPRESA,
+    EXIGENCIAS_BANCOS_CREDITO_RURAL,
     FAIXAS_HONORARIOS,
     FORMAS_PAGAMENTO_RECIBO_PADRAO,
     INSTITUICOES_POR_SEDE,
@@ -60,6 +62,7 @@ from config import (
     PALAVRAS_CHAVE_GLEBA_KML,
     PERFIS_AUTORIZACAO,
     PERMISSOES_DESCRICAO,
+    REGRAS_ENQUADRAMENTO_MCR_2026_2027,
     SEDES_REGULARIZE,
     TAXA_HONORARIO_CHEIA,
     TIPOS_CLIENTE_PADRAO,
@@ -67,6 +70,13 @@ from config import (
     TIPOS_ENVIO_PADRAO,
     TIPOS_GARANTIA_REAL_PADRAO,
     TODOS_OS_DOCUMENTOS,
+)
+from doc_analyzer import (
+    analisar_documento_gemini,
+    avaliar_enquadramento_e_banco,
+    gerar_parecer_consolidado_ia,
+    preparar_arquivo_para_upload,
+    verificar_validade_documento,
 )
 from pdf_generator import fmt_cep, fmt_doc, fmt_input_moeda_br, fmt_moeda, fmt_pct_br, fmt_telefone, gerar_pdf_bytes, parse_moeda_br
 
@@ -230,6 +240,27 @@ def conectar_banco():
             conn.execute(text("ALTER TABLE propostas ADD COLUMN IF NOT EXISTS descricao_acrescimos TEXT DEFAULT ''"))
             conn.execute(text("ALTER TABLE propostas ADD COLUMN IF NOT EXISTS glebas_kml JSONB DEFAULT '[]'::jsonb"))
             conn.execute(text("ALTER TABLE propostas ADD COLUMN IF NOT EXISTS geo_anexo JSONB DEFAULT '{}'::jsonb"))
+            conn.execute(text("ALTER TABLE propostas ADD COLUMN IF NOT EXISTS analise_enquadramento JSONB DEFAULT '{}'::jsonb"))
+            conn.execute(text("""
+                CREATE TABLE IF NOT EXISTS proposta_documentos (
+                    id SERIAL PRIMARY KEY,
+                    proposta_id INTEGER NOT NULL REFERENCES propostas(id) ON DELETE CASCADE,
+                    categoria VARCHAR(40) NOT NULL DEFAULT 'OUTROS',
+                    tipo_documento VARCHAR(140) NOT NULL,
+                    nome_arquivo VARCHAR(255) NOT NULL,
+                    mime_type VARCHAR(120) NOT NULL DEFAULT 'application/pdf',
+                    tamanho_bytes INTEGER NOT NULL DEFAULT 0,
+                    conteudo_bytes BYTEA NOT NULL,
+                    data_emissao DATE,
+                    data_validade DATE,
+                    status_analise VARCHAR(30) NOT NULL DEFAULT 'PENDENTE',
+                    analise_ia JSONB NOT NULL DEFAULT '{}'::jsonb,
+                    observacao TEXT DEFAULT '',
+                    enviado_por VARCHAR(180) DEFAULT '',
+                    enviado_em TIMESTAMP DEFAULT NOW()
+                )
+            """))
+            conn.execute(text("CREATE INDEX IF NOT EXISTS idx_proposta_docs_pid ON proposta_documentos (proposta_id)"))
             conn.execute(text("ALTER TABLE propostas ADD COLUMN IF NOT EXISTS sede_regularize VARCHAR(80) DEFAULT 'MATRIZ — DIVINO (MG)'"))
             conn.execute(text("UPDATE propostas SET sede_regularize = 'MATRIZ — DIVINO (MG)' WHERE COALESCE(sede_regularize, '') = ''"))
             conn.execute(text("UPDATE propostas SET status_proposta = 'EM ANDAMENTO' WHERE COALESCE(status_proposta, '') = ''"))
@@ -254,6 +285,23 @@ def conectar_banco():
                 )
             """))
             conn.execute(text("ALTER TABLE usuarios_sistema ADD COLUMN IF NOT EXISTS ultimo_acesso TIMESTAMP"))
+            conn.execute(text("ALTER TABLE usuarios_sistema ADD COLUMN IF NOT EXISTS sede_unidade VARCHAR(80) DEFAULT 'MATRIZ — DIVINO (MG)'"))
+            conn.execute(text("UPDATE usuarios_sistema SET sede_unidade = 'MATRIZ — DIVINO (MG)' WHERE COALESCE(sede_unidade, '') = ''"))
+            conn.execute(text("ALTER TABLE clientes ADD COLUMN IF NOT EXISTS sede_unidade VARCHAR(80) DEFAULT 'MATRIZ — DIVINO (MG)'"))
+            conn.execute(text("""
+                UPDATE clientes c
+                SET sede_unidade = COALESCE(
+                    (
+                        SELECT COALESCE(NULLIF(p.sede_regularize, ''), 'MATRIZ — DIVINO (MG)')
+                        FROM propostas p
+                        WHERE p.cliente_cpf_cnpj = c.cpf_cnpj
+                        ORDER BY p.id DESC
+                        LIMIT 1
+                    ),
+                    'MATRIZ — DIVINO (MG)'
+                )
+                WHERE COALESCE(c.sede_unidade, '') = ''
+            """))
             conn.execute(text("""
                 CREATE TABLE IF NOT EXISTS configuracoes_sistema (
                     chave VARCHAR(100) PRIMARY KEY,
@@ -540,13 +588,22 @@ def sincronizar_usuarios_iniciais():
         pass
 
 
+def normalizar_sede_unidade(sede_valor):
+    """Garante uma chave válida de SEDES_REGULARIZE (padrão: Matriz — Divino)."""
+    sv = str(sede_valor or "").strip()
+    if sv in SEDES_REGULARIZE:
+        return sv
+    return "MATRIZ — DIVINO (MG)"
+
+
 def carregar_usuario_db(email):
-    """Busca dados e autorizações atualizadas do usuário no PostgreSQL."""
+    """Busca dados, unidade/sede e autorizações atualizadas do usuário no PostgreSQL."""
     e_norm = str(email or "").strip().lower()
     with engine.connect() as conn:
         row = conn.execute(
             text("""
-                SELECT email, nome, senha_hash, perfil, ativo, permissoes
+                SELECT email, nome, senha_hash, perfil, ativo, permissoes,
+                       COALESCE(NULLIF(sede_unidade, ''), 'MATRIZ — DIVINO (MG)') AS sede_unidade
                 FROM usuarios_sistema
                 WHERE LOWER(email) = :e
             """),
@@ -570,6 +627,7 @@ def carregar_usuario_db(email):
         "eh_master": eh_master,
         "ativo": True if eh_master else bool(row["ativo"]),
         "permissoes": perms,
+        "sede_unidade": normalizar_sede_unidade(row.get("sede_unidade")),
     }
 
 
@@ -718,6 +776,8 @@ def carregar_configuracoes_sistema():
                 listas_custom["remocoes"] = dict(val.get("remocoes") or {})
             elif ch == "servicos_custom":
                 servicos_custom = dict(val)
+            elif ch == "gemini_api_key_cofre":
+                sistema_ef["gemini_api_key_cofre"] = str(val.get("token") or "")
     except Exception:
         pass
 
@@ -820,6 +880,33 @@ def eh_admin_ou_supervisor():
     if eh_admin_sistema():
         return True
     return str(st.session_state.get("usuario_perfil") or "").strip().upper() == "SUPERVISOR"
+
+
+def unidade_usuario_logado():
+    """Retorna a Sede / Unidade vinculada ao usuário logado."""
+    return normalizar_sede_unidade(st.session_state.get("usuario_sede"))
+
+
+def pode_acessar_todas_unidades():
+    """
+    Regra de isolamento entre unidades do escritório:
+    - ADMIN MASTER e ADMIN sempre têm acesso aos dados de TODAS as unidades.
+    - Demais perfis (Supervisor, Atendente, Consulta, Personalizado) só acessam os dados
+      da própria unidade quando 'restringir_dados_por_unidade' estiver ativo (padrão: True).
+    """
+    if eh_admin_sistema():
+        return True
+    cfg_atual_sis = globals().get("SISTEMA_ATUAL") or CONFIG_SISTEMA_PADRAO
+    if not bool(cfg_atual_sis.get("restringir_dados_por_unidade", True)):
+        return True
+    return False
+
+
+def usuario_pode_acessar_sede(sede_alvo):
+    """Confere se o usuário logado tem autorização para ler/alterar dados de determinada unidade."""
+    if pode_acessar_todas_unidades():
+        return True
+    return normalizar_sede_unidade(sede_alvo) == unidade_usuario_logado()
 
 
 def tem_permissao(chave):
@@ -937,6 +1024,7 @@ def verificar_login():
             st.session_state["usuario_nome"] = u_live["nome"]
             st.session_state["usuario_perfil"] = u_live["perfil"]
             st.session_state["usuario_permissoes"] = u_live["permissoes"]
+            st.session_state["usuario_sede"] = u_live["sede_unidade"]
         registrar_atividade_usuario(st.session_state["usuario_logado"], forcar=False)
         return st.session_state["usuario_logado"]
 
@@ -961,6 +1049,7 @@ def verificar_login():
                         st.session_state["usuario_nome"] = u_db["nome"]
                         st.session_state["usuario_perfil"] = u_db["perfil"]
                         st.session_state["usuario_permissoes"] = u_db["permissoes"]
+                        st.session_state["usuario_sede"] = u_db["sede_unidade"]
                         registrar_atividade_usuario(u_db["email"], forcar=True)
                         st.rerun()
                     else:
@@ -974,6 +1063,7 @@ def verificar_login():
                         st.session_state["usuario_nome"] = email.split("@")[0].title()
                         st.session_state["usuario_perfil"] = perf
                         st.session_state["usuario_permissoes"] = dict(PERFIS_AUTORIZACAO[perf]["permissoes"])
+                        st.session_state["usuario_sede"] = "MATRIZ — DIVINO (MG)"
                         st.rerun()
                     else:
                         st.error("E-mail ou senha incorretos. Verifique com a administração.")
@@ -1795,8 +1885,8 @@ def inicializar_estado_proposta():
         "_ultimo_hash_salvo": None,
         "_ultimo_autosave_txt": "",
         "_toast_autosave": "",
-        "sede_regularize": "MATRIZ — DIVINO (MG)",
-        "local_emissao": EMPRESA_ATUAL["cidade_padrao"],
+        "sede_regularize": unidade_usuario_logado(),
+        "local_emissao": (SEDES_REGULARIZE.get(unidade_usuario_logado()) or {}).get("cidade_padrao") or EMPRESA_ATUAL["cidade_padrao"],
         "data_proposta": date.today(),
         "parceiro": EMPRESA_ATUAL["nome_fantasia"],
         "banco_destino": "",
@@ -1855,6 +1945,7 @@ def inicializar_estado_proposta():
         "recibo_anexado": {},
         "glebas_kml": [],
         "geo_anexo": {},
+        "analise_enquadramento": {},
         "geo_finalidade": "",
         "geo_responsavel_tecnico": "",
         "geo_municipio": "",
@@ -1950,18 +2041,40 @@ def _tentar_carregar_existente_por_cpf(dig_cpf):
     ):
         return False
     try:
+        ver_todas = pode_acessar_todas_unidades()
+        sede_u = unidade_usuario_logado()
         with engine.connect() as conn:
             row_p = conn.execute(
-                text("SELECT id FROM propostas WHERE cliente_cpf_cnpj = :cpf ORDER BY id DESC LIMIT 1"),
-                {"cpf": dig_cpf},
+                text("""
+                    SELECT id
+                    FROM propostas
+                    WHERE cliente_cpf_cnpj = :cpf
+                      AND (:ver_todas = TRUE OR COALESCE(NULLIF(sede_regularize, ''), 'MATRIZ — DIVINO (MG)') = :sede_u)
+                    ORDER BY id DESC
+                    LIMIT 1
+                """),
+                {"cpf": dig_cpf, "ver_todas": ver_todas, "sede_u": sede_u},
             ).first()
             if row_p:
                 cb_carregar_proposta(row_p[0])
                 st.session_state["_toast_autosave"] = f"📂 Proposta #{row_p[0]} carregada automaticamente para atualização."
                 return True
             row_c = conn.execute(
-                text("SELECT 1 FROM clientes WHERE cpf_cnpj = :cpf"),
-                {"cpf": dig_cpf},
+                text("""
+                    SELECT 1
+                    FROM clientes c
+                    WHERE c.cpf_cnpj = :cpf
+                      AND (
+                          :ver_todas = TRUE
+                          OR COALESCE(NULLIF(c.sede_unidade, ''), 'MATRIZ — DIVINO (MG)') = :sede_u
+                          OR EXISTS (
+                              SELECT 1 FROM propostas p
+                              WHERE p.cliente_cpf_cnpj = c.cpf_cnpj
+                                AND COALESCE(NULLIF(p.sede_regularize, ''), 'MATRIZ — DIVINO (MG)') = :sede_u
+                          )
+                      )
+                """),
+                {"cpf": dig_cpf, "ver_todas": ver_todas, "sede_u": sede_u},
             ).first()
             if row_c:
                 cb_carregar_cliente(dig_cpf, carregar_ultima_proposta=False)
@@ -2140,7 +2253,7 @@ def cb_buscar_cep():
 
 def cb_limpar_formulario():
     chaves_manter = {
-        "usuario_logado", "usuario_nome", "usuario_perfil",
+        "usuario_logado", "usuario_nome", "usuario_perfil", "usuario_sede",
         "usuario_permissoes", "_usuarios_sincronizados", "auto_save_ativo", "admin_painel_liberado", "admin_master_config_liberado",
     }
     for k in list(st.session_state.keys()):
@@ -2325,12 +2438,21 @@ def cb_carregar_cliente(cpf_cnpj, carregar_ultima_proposta=True):
     Se carregar_ultima_proposta=True e o cliente já tiver proposta salva, carrega
     a proposta mais recente para que qualquer alteração a atualize e substitua automaticamente!
     """
+    ver_todas = pode_acessar_todas_unidades()
+    sede_u = unidade_usuario_logado()
     if carregar_ultima_proposta:
         try:
             with engine.connect() as conn:
                 ult = conn.execute(
-                    text("SELECT id FROM propostas WHERE cliente_cpf_cnpj = :cpf ORDER BY id DESC LIMIT 1"),
-                    {"cpf": apenas_digitos(cpf_cnpj) or cpf_cnpj},
+                    text("""
+                        SELECT id
+                        FROM propostas
+                        WHERE cliente_cpf_cnpj = :cpf
+                          AND (:ver_todas = TRUE OR COALESCE(NULLIF(sede_regularize, ''), 'MATRIZ — DIVINO (MG)') = :sede_u)
+                        ORDER BY id DESC
+                        LIMIT 1
+                    """),
+                    {"cpf": apenas_digitos(cpf_cnpj) or cpf_cnpj, "ver_todas": ver_todas, "sede_u": sede_u},
                 ).first()
             if ult:
                 cb_carregar_proposta(ult[0])
@@ -2342,7 +2464,8 @@ def cb_carregar_cliente(cpf_cnpj, carregar_ultima_proposta=True):
     with engine.connect() as conn:
         cli = conn.execute(
             text("""
-                SELECT c.*, ct.nome AS cont_nome, COALESCE(ct.cnpj, '') AS cont_cnpj
+                SELECT c.*, ct.nome AS cont_nome, COALESCE(ct.cnpj, '') AS cont_cnpj,
+                       COALESCE(NULLIF(c.sede_unidade, ''), 'MATRIZ — DIVINO (MG)') AS cli_sede_unidade
                 FROM clientes c
                 LEFT JOIN contabilidades ct ON ct.id = c.contabilidade_id
                 WHERE c.cpf_cnpj = :cpf
@@ -2352,6 +2475,20 @@ def cb_carregar_cliente(cpf_cnpj, carregar_ultima_proposta=True):
 
         if not cli:
             return
+
+        if not ver_todas:
+            tem_prop_na_sede = conn.execute(
+                text("""
+                    SELECT 1 FROM propostas
+                    WHERE cliente_cpf_cnpj = :cpf
+                      AND COALESCE(NULLIF(sede_regularize, ''), 'MATRIZ — DIVINO (MG)') = :sede_u
+                    LIMIT 1
+                """),
+                {"cpf": cpf_cnpj, "sede_u": sede_u},
+            ).first()
+            if (not tem_prop_na_sede) and (not usuario_pode_acessar_sede(cli.get("cli_sede_unidade"))):
+                st.session_state["_toast_autosave"] = "⛔ Acesso negado: este cliente pertence a outra unidade do escritório."
+                return
 
         props = conn.execute(
             text("""
@@ -2422,6 +2559,11 @@ def cb_carregar_proposta(proposta_id):
     if not row:
         return
 
+    sede_prop_load = normalizar_sede_unidade(row.get("sede_regularize"))
+    if not usuario_pode_acessar_sede(sede_prop_load):
+        st.session_state["_toast_autosave"] = f"⛔ Acesso restrito: a Proposta #{proposta_id} pertence à unidade {sede_prop_load}."
+        return
+
     cb_carregar_cliente(row["cliente_cpf_cnpj"], carregar_ultima_proposta=False)
     limpar_chaves_widgets()
     st.session_state["proposta_id_edicao"] = row["id"]
@@ -2487,6 +2629,8 @@ def cb_carregar_proposta(proposta_id):
     ga_raw = row.get("geo_anexo")
     ga_dict = dict(ga_raw) if isinstance(ga_raw, dict) else {}
     st.session_state["geo_anexo"] = ga_dict
+    ae_raw = row.get("analise_enquadramento")
+    st.session_state["analise_enquadramento"] = dict(ae_raw) if isinstance(ae_raw, dict) else {}
     st.session_state["geo_finalidade"] = ga_dict.get("finalidade") or ""
     st.session_state["geo_responsavel_tecnico"] = ga_dict.get("responsavel_tecnico") or ""
     st.session_state["geo_municipio"] = ga_dict.get("municipio_gleba") or ""
@@ -2643,6 +2787,7 @@ def montar_dicionario_proposta():
         "recibo_anexado": st.session_state.get("recibo_anexado") or {},
         "glebas_kml": st.session_state.get("glebas_kml") or [],
         "geo_anexo": geo_anexo_dict,
+        "analise_enquadramento": st.session_state.get("analise_enquadramento") or {},
         "checklist_docs": st.session_state.get("checklist_docs", {}),
         "dados_producao": {
             "propriedades": props,
@@ -2737,14 +2882,19 @@ def salvar_tudo_no_banco(silencioso=False):
             if res_c:
                 cont_id = res_c[0]
 
+        # Garante que usuários não-Admin gravem exclusivamente na própria unidade
+        if not pode_acessar_todas_unidades():
+            d["sede_regularize"] = unidade_usuario_logado()
+            st.session_state["sede_regularize"] = d["sede_regularize"]
+
         conn.execute(
             text("""
                 INSERT INTO clientes (
                     cpf_cnpj, nome, telefone, tipo_cliente, cep, rua,
-                    localidade, bairro, cidade, uf, contabilidade_id, atualizado_em
+                    localidade, bairro, cidade, uf, contabilidade_id, sede_unidade, atualizado_em
                 ) VALUES (
                     :cpf, :nome, :tel, :tipo, :cep, :rua,
-                    :loc, :bairro, :cid, :uf, :cont_id, NOW()
+                    :loc, :bairro, :cid, :uf, :cont_id, :sede_u, NOW()
                 )
                 ON CONFLICT (cpf_cnpj) DO UPDATE SET
                     nome = EXCLUDED.nome,
@@ -2757,6 +2907,7 @@ def salvar_tudo_no_banco(silencioso=False):
                     cidade = EXCLUDED.cidade,
                     uf = EXCLUDED.uf,
                     contabilidade_id = EXCLUDED.contabilidade_id,
+                    sede_unidade = COALESCE(NULLIF(clientes.sede_unidade, ''), EXCLUDED.sede_unidade),
                     atualizado_em = NOW()
             """),
             {
@@ -2764,7 +2915,7 @@ def salvar_tudo_no_banco(silencioso=False):
                 "tel": d["cliente_telefone"], "tipo": d["tipo_cliente"],
                 "cep": d["cep"], "rua": d["rua"], "loc": d["localidade"],
                 "bairro": d["bairro"], "cid": d["cidade"], "uf": d["uf"],
-                "cont_id": cont_id,
+                "cont_id": cont_id, "sede_u": d["sede_regularize"],
             },
         )
 
@@ -2859,10 +3010,27 @@ def salvar_tudo_no_banco(silencioso=False):
         pid_edit = st.session_state.get("proposta_id_edicao")
         # Se ainda não há ID em edição, verifica se já existe proposta para este cliente
         # e ATUALIZA/SUBSTITUI automaticamente em vez de criar duplicata!
+        if pid_edit and not pode_acessar_todas_unidades():
+            row_sede_chk = conn.execute(
+                text("SELECT COALESCE(NULLIF(sede_regularize, ''), 'MATRIZ — DIVINO (MG)') AS sede_r FROM propostas WHERE id = :pid"),
+                {"pid": int(pid_edit)},
+            ).mappings().first()
+            if row_sede_chk and not usuario_pode_acessar_sede(row_sede_chk["sede_r"]):
+                if not silencioso:
+                    st.error(f"⛔ Acesso negado: a Proposta #{pid_edit} pertence à unidade {row_sede_chk['sede_r']}.")
+                return None
+
         if not pid_edit:
             row_exist = conn.execute(
-                text("SELECT id, criado_por FROM propostas WHERE cliente_cpf_cnpj = :cpf ORDER BY id DESC LIMIT 1"),
-                {"cpf": d["cliente_cpf"]},
+                text("""
+                    SELECT id, criado_por
+                    FROM propostas
+                    WHERE cliente_cpf_cnpj = :cpf
+                      AND COALESCE(NULLIF(sede_regularize, ''), 'MATRIZ — DIVINO (MG)') = :sede_r
+                    ORDER BY id DESC
+                    LIMIT 1
+                """),
+                {"cpf": d["cliente_cpf"], "sede_r": d["sede_regularize"]},
             ).mappings().first()
             if row_exist:
                 dono_ex = str(row_exist.get("criado_por") or "").strip().lower()
@@ -3001,6 +3169,8 @@ def carregar_dados_proposta_para_recibo(proposta_id):
         ).mappings().first()
     if not row:
         return None
+    if not usuario_pode_acessar_sede(row.get("sede_regularize")):
+        return None
 
     hist_p = row.get("historico_pagamento")
     hist_p = list(hist_p) if isinstance(hist_p, list) else []
@@ -3058,9 +3228,11 @@ def salvar_historico_pagamento_db(proposta_id, lista_pagamentos):
 
     with engine.begin() as conn:
         row_cur = conn.execute(
-            text("SELECT status_proposta, data_baixa, valor_total_os, recibo_anexado FROM propostas WHERE id = :pid"),
+            text("SELECT status_proposta, data_baixa, valor_total_os, recibo_anexado, COALESCE(NULLIF(sede_regularize, ''), 'MATRIZ — DIVINO (MG)') AS sede_regularize FROM propostas WHERE id = :pid"),
             {"pid": pid},
         ).mappings().first()
+        if row_cur and not usuario_pode_acessar_sede(row_cur.get("sede_regularize")):
+            raise PermissionError("Acesso negado: esta proposta pertence a outra unidade do escritório.")
         rec_upd = dict(row_cur["recibo_anexado"] or {}) if (row_cur and isinstance(row_cur.get("recibo_anexado"), dict)) else {}
         if row_cur and row_cur.get("status_proposta") == "FINALIZADA":
             soma_p = round(sum(p["valor"] for p in lista_limpa), 2)
@@ -3114,6 +3286,7 @@ def finalizar_proposta_e_anexar_recibo_db(proposta_id, data_baixa, forma_padrao=
         row = conn.execute(
             text("""
                 SELECT p.id, p.valor_total_os, p.forma_pagamento, p.historico_pagamento,
+                       COALESCE(NULLIF(p.sede_regularize, ''), 'MATRIZ — DIVINO (MG)') AS sede_regularize,
                        COALESCE(c.nome, '') AS cli_nome
                 FROM propostas p
                 LEFT JOIN clientes c ON c.cpf_cnpj = p.cliente_cpf_cnpj
@@ -3123,6 +3296,8 @@ def finalizar_proposta_e_anexar_recibo_db(proposta_id, data_baixa, forma_padrao=
         ).mappings().first()
         if not row:
             return None
+        if not usuario_pode_acessar_sede(row.get("sede_regularize")):
+            raise PermissionError("Acesso negado: você só pode finalizar propostas da sua própria unidade.")
 
         val_os = round(float(row.get("valor_total_os") or 0.0), 2)
         hist_p = list(row.get("historico_pagamento") or []) if isinstance(row.get("historico_pagamento"), list) else []
@@ -3216,6 +3391,246 @@ def reabrir_proposta_db(proposta_id):
     if st.session_state.get("proposta_id_edicao") == pid:
         st.session_state["status_proposta"] = "EM ANDAMENTO"
     registrar_auditoria("REABRIR_PROPOSTA", f"Proposta #{pid} reaberta para EM ANDAMENTO")
+
+
+def obter_chave_api_gemini():
+    """Obtém a chave GEMINI_API_KEY dos Secrets do Streamlit ou do cofre criptografado na Aba 7."""
+    sec_key = str(st.secrets.get("GEMINI_API_KEY") or "").strip()
+    if sec_key:
+        return sec_key
+    token_cfg = str((SISTEMA_ATUAL or {}).get("gemini_api_key_cofre") or "").strip()
+    if token_cfg:
+        dec = descriptografar_senha_cofre(token_cfg)
+        if dec:
+            return dec.strip()
+    return ""
+
+
+def _validar_acesso_proposta_unidade(proposta_id):
+    """Confere se o usuário atual pode acessar a proposta pela regra de isolamento de unidades."""
+    with engine.connect() as conn:
+        row = conn.execute(
+            text("SELECT COALESCE(NULLIF(sede_regularize, ''), 'MATRIZ — DIVINO (MG)') AS sede_r FROM propostas WHERE id = :pid"),
+            {"pid": int(proposta_id)},
+        ).mappings().first()
+    if not row:
+        return False
+    return usuario_pode_acessar_sede(row["sede_r"])
+
+
+def listar_documentos_proposta_db(proposta_id, incluir_bytes=False):
+    """Lista todos os documentos anexados a uma proposta (respeitando isolamento de unidades)."""
+    if not proposta_id:
+        return []
+    pid = int(proposta_id)
+    if not _validar_acesso_proposta_unidade(pid):
+        return []
+    cols = (
+        "id, proposta_id, categoria, tipo_documento, nome_arquivo, mime_type, tamanho_bytes, "
+        "data_emissao, data_validade, status_analise, analise_ia, observacao, enviado_por, enviado_em"
+        + (", conteudo_bytes" if incluir_bytes else "")
+    )
+    with engine.connect() as conn:
+        rows = conn.execute(
+            text(f"SELECT {cols} FROM proposta_documentos WHERE proposta_id = :pid ORDER BY id DESC"),
+            {"pid": pid},
+        ).mappings().all()
+    resultado = []
+    for r in rows:
+        item = dict(r)
+        if isinstance(item.get("conteudo_bytes"), memoryview):
+            item["conteudo_bytes"] = item["conteudo_bytes"].tobytes()
+        item["analise_ia"] = dict(item.get("analise_ia") or {}) if isinstance(item.get("analise_ia"), dict) else {}
+        resultado.append(item)
+    return resultado
+
+
+def obter_documento_completo_db(doc_id):
+    """Carrega um documento específico com seus bytes para download, visualização ou análise IA."""
+    with engine.connect() as conn:
+        row = conn.execute(
+            text("""
+                SELECT pd.*, COALESCE(NULLIF(p.sede_regularize, ''), 'MATRIZ — DIVINO (MG)') AS sede_r
+                FROM proposta_documentos pd
+                JOIN propostas p ON p.id = pd.proposta_id
+                WHERE pd.id = :did
+            """),
+            {"did": int(doc_id)},
+        ).mappings().first()
+    if not row or not usuario_pode_acessar_sede(row["sede_r"]):
+        return None
+    item = dict(row)
+    if isinstance(item.get("conteudo_bytes"), memoryview):
+        item["conteudo_bytes"] = item["conteudo_bytes"].tobytes()
+    item["analise_ia"] = dict(item.get("analise_ia") or {}) if isinstance(item.get("analise_ia"), dict) else {}
+    return item
+
+
+def salvar_documento_proposta_db(proposta_id, tipo_documento, nome_arquivo, mime_type, raw_bytes, data_emissao=None, data_validade=None, observacao=""):
+    """Grava arquivo PDF/imagem na tabela proposta_documentos e marca automaticamente o item no checklist."""
+    if not tem_permissao("criar_editar_proposta"):
+        raise PermissionError("Seu perfil não possui permissão para anexar documentos.")
+    pid = int(proposta_id)
+    if not _validar_acesso_proposta_unidade(pid):
+        raise PermissionError("Acesso negado: esta proposta pertence a outra unidade do escritório.")
+
+    mime_ok, bytes_ok = preparar_arquivo_para_upload(nome_arquivo, mime_type, raw_bytes)
+    cfg_doc = CATALOGO_DOCS_ANEXOS.get(tipo_documento) or {}
+    categoria = cfg_doc.get("categoria") or "OUTROS"
+
+    with engine.begin() as conn:
+        doc_id = conn.execute(
+            text("""
+                INSERT INTO proposta_documentos (
+                    proposta_id, categoria, tipo_documento, nome_arquivo, mime_type,
+                    tamanho_bytes, conteudo_bytes, data_emissao, data_validade,
+                    status_analise, analise_ia, observacao, enviado_por, enviado_em
+                ) VALUES (
+                    :pid, :cat, :tipo, :nome, :mime,
+                    :tam, :dados, :dt_e, :dt_v,
+                    'PENDENTE', '{}'::jsonb, :obs, :usr, NOW()
+                ) RETURNING id
+            """),
+            {
+                "pid": pid,
+                "cat": categoria,
+                "tipo": str(tipo_documento).strip()[:140],
+                "nome": str(nome_arquivo).strip()[:255],
+                "mime": mime_ok,
+                "tam": len(bytes_ok),
+                "dados": bytes_ok,
+                "dt_e": data_emissao,
+                "dt_v": data_validade,
+                "obs": str(observacao or "").strip(),
+                "usr": usuario_atual,
+            },
+        ).scalar()
+
+        chk_key = cfg_doc.get("checklist_key") or ""
+        if chk_key:
+            row_chk = conn.execute(
+                text("SELECT COALESCE(checklist_docs, '{}'::jsonb) AS chk FROM propostas WHERE id = :pid"),
+                {"pid": pid},
+            ).mappings().first()
+            chk_db = dict(row_chk["chk"] or {}) if row_chk else {}
+            chk_db[chk_key] = True
+            conn.execute(
+                text("""
+                    UPDATE propostas
+                    SET checklist_docs = CAST(:chk AS jsonb),
+                        atualizado_em = NOW(),
+                        atualizado_por = :u
+                    WHERE id = :pid
+                """),
+                {"chk": json.dumps(chk_db, ensure_ascii=False), "u": usuario_atual, "pid": pid},
+            )
+            if st.session_state.get("proposta_id_edicao") == pid:
+                st.session_state.setdefault("checklist_docs", {})[chk_key] = True
+                st.session_state[f"_w_chk_{chk_key}"] = True
+
+    registrar_auditoria("ANEXAR_DOCUMENTO", f"Proposta #{pid} | {tipo_documento} ({nome_arquivo})")
+    return int(doc_id)
+
+
+def atualizar_analise_documento_db(doc_id, status_analise, analise_ia_dict=None, data_emissao=None, data_validade=None, observacao=None):
+    """Atualiza status, parecer da IA, datas e observação de um documento anexado."""
+    doc_cur = obter_documento_completo_db(doc_id)
+    if not doc_cur:
+        raise PermissionError("Documento não encontrado ou sem permissão de acesso.")
+
+    st_norm = str(status_analise or doc_cur.get("status_analise") or "PENDENTE").strip().upper()
+    if st_norm not in ("PENDENTE", "APROVADO", "ALERTA", "REPROVADO"):
+        st_norm = "ALERTA"
+
+    ia_final = dict(analise_ia_dict) if isinstance(analise_ia_dict, dict) else dict(doc_cur.get("analise_ia") or {})
+    dt_e_final = data_emissao if data_emissao is not None else doc_cur.get("data_emissao")
+    dt_v_final = data_validade if data_validade is not None else doc_cur.get("data_validade")
+    obs_final = str(observacao).strip() if observacao is not None else str(doc_cur.get("observacao") or "")
+
+    if dt_e_final is None and ia_final.get("data_emissao_detectada"):
+        try:
+            dt_e_final = datetime.strptime(str(ia_final["data_emissao_detectada"])[:10], "%Y-%m-%d").date()
+        except ValueError:
+            pass
+    if dt_v_final is None and ia_final.get("data_validade_detectada"):
+        try:
+            dt_v_final = datetime.strptime(str(ia_final["data_validade_detectada"])[:10], "%Y-%m-%d").date()
+        except ValueError:
+            pass
+
+    with engine.begin() as conn:
+        conn.execute(
+            text("""
+                UPDATE proposta_documentos
+                SET status_analise = :st,
+                    analise_ia = CAST(:ia AS jsonb),
+                    data_emissao = :dt_e,
+                    data_validade = :dt_v,
+                    observacao = :obs
+                WHERE id = :did
+            """),
+            {
+                "st": st_norm,
+                "ia": json.dumps(ia_final, ensure_ascii=False),
+                "dt_e": dt_e_final,
+                "dt_v": dt_v_final,
+                "obs": obs_final,
+                "did": int(doc_id),
+            },
+        )
+
+
+def excluir_documento_proposta_db(doc_id):
+    """Remove um documento anexado à proposta (respeitando permissões e isolamento de unidade)."""
+    if not tem_permissao("criar_editar_proposta"):
+        raise PermissionError("Seu perfil não possui permissão para remover documentos.")
+    doc_cur = obter_documento_completo_db(doc_id)
+    if not doc_cur:
+        raise PermissionError("Documento não encontrado ou pertencente a outra unidade.")
+    with engine.begin() as conn:
+        conn.execute(text("DELETE FROM proposta_documentos WHERE id = :did"), {"did": int(doc_id)})
+    registrar_auditoria(
+        "EXCLUIR_DOCUMENTO",
+        f"Proposta #{doc_cur['proposta_id']} | {doc_cur['tipo_documento']} ({doc_cur['nome_arquivo']})",
+    )
+
+
+def salvar_analise_enquadramento_proposta_db(proposta_id, analise_dict):
+    """Salva o parecer consolidado de enquadramento e conformidade bancária na proposta."""
+    pid = int(proposta_id)
+    if not _validar_acesso_proposta_unidade(pid):
+        raise PermissionError("Acesso negado à proposta de outra unidade.")
+    with engine.begin() as conn:
+        conn.execute(
+            text("""
+                UPDATE propostas
+                SET analise_enquadramento = CAST(:an AS jsonb),
+                    atualizado_em = NOW(),
+                    atualizado_por = :u
+                WHERE id = :pid
+            """),
+            {"an": json.dumps(analise_dict, ensure_ascii=False, default=str), "u": usuario_atual, "pid": pid},
+        )
+    if st.session_state.get("proposta_id_edicao") == pid:
+        st.session_state["analise_enquadramento"] = analise_dict
+
+
+def gerar_zip_documentos_proposta(proposta_id, nome_cliente="PROPOSTA"):
+    """Empacota todos os documentos anexados da proposta num arquivo .ZIP organizado por categoria."""
+    docs_full = listar_documentos_proposta_db(proposta_id, incluir_bytes=True)
+    buf = io.BytesIO()
+    nomes_usados = set()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        for idx_d, d_doc in enumerate(docs_full, start=1):
+            cat = re.sub(r"[^A-Za-z0-9_-]+", "_", str(d_doc.get("categoria") or "OUTROS")).strip("_")
+            tipo_slug = re.sub(r"[^A-Za-z0-9_-]+", "_", str(d_doc.get("tipo_documento") or "DOC")).strip("_")[:45]
+            arq_orig = re.sub(r"[^A-Za-z0-9._-]+", "_", str(d_doc.get("nome_arquivo") or f"arquivo_{idx_d}.pdf")).strip("_")
+            caminho = f"{cat}/{idx_d:02d}_{tipo_slug}_{arq_orig}"
+            while caminho in nomes_usados:
+                caminho = f"{cat}/{idx_d:02d}_{d_doc['id']}_{arq_orig}"
+            nomes_usados.add(caminho)
+            zf.writestr(caminho, d_doc["conteudo_bytes"])
+    return buf.getvalue()
 
 
 def executar_salvamento_automatico(origem="edicao"):
@@ -3320,10 +3735,17 @@ with st.sidebar:
     perfil_exib_user = st.session_state.get("usuario_perfil", "ATENDENTE")
     eh_master_atual = eh_admin_master(usuario_atual)
     st.caption(f"👤 **{nome_exib_user}** ({usuario_atual})")
+    sede_exib_user = unidade_usuario_logado()
+    rot_sede_exib = (SEDES_REGULARIZE.get(sede_exib_user) or {}).get("rotulo", sede_exib_user)
     if eh_master_atual:
         st.caption("👑 Perfil: **ADMIN MASTER**")
+        st.caption("🌐 Acesso: **Todas as Unidades**")
+    elif eh_admin_sistema():
+        st.caption(f"🛡️ Perfil: **{perfil_exib_user}**")
+        st.caption("🌐 Acesso: **Todas as Unidades**")
     else:
         st.caption(f"🛡️ Perfil: **{perfil_exib_user}**")
+        st.caption(f"🏢 Unidade: **{rot_sede_exib}**")
 
     if st.session_state.get("proposta_id_edicao"):
         ult_em_sb = st.session_state.get("proposta_atualizado_em") or ""
@@ -3489,780 +3911,1215 @@ if str(SISTEMA_ATUAL.get("aviso_equipe") or "").strip():
 # ABA 1: NOVA PROPOSTA & CADASTRO DO CLIENTE
 # ----------------------------------------------------------------------------
 if aba_ativa == "📋 1. Nova Proposta & Cliente":
-    st.subheader("🔍 Pesquisar Cliente Cadastrado")
-    termo_cli = st.text_input(
-        "Digite parte do Nome ou CPF/CNPJ para carregar dados e imóveis salvos:",
-        placeholder="",
-    )
-    if termo_cli.strip():
-        with engine.connect() as conn:
-            df_encontrados = pd.read_sql(
-                text("""
-                    SELECT cpf_cnpj, nome, COALESCE(cidade, '') AS cidade
-                    FROM clientes
-                    WHERE UPPER(nome) LIKE :t OR cpf_cnpj LIKE :t_num
-                    ORDER BY nome LIMIT 20
-                """),
-                conn,
-                params={
-                    "t": f"%{termo_cli.strip().upper()}%",
-                    "t_num": f"%{apenas_digitos(termo_cli) or termo_cli.strip()}%",
-                },
-            )
-        if not df_encontrados.empty:
-            opcoes_cli = {
-                f"{r['nome']} | {fmt_doc(r['cpf_cnpj'])} {('(' + r['cidade'] + ')') if r['cidade'] else ''}".strip(): r["cpf_cnpj"]
-                for _, r in df_encontrados.iterrows()
-            }
-            chaves_cli_ord = ordenar_alfabetico_ptbr(list(opcoes_cli.keys()))
-            escolhido = st.selectbox("Selecione o cliente encontrado:", chaves_cli_ord)
-            st.button(
-                "📥 Carregar Cadastro e Proposta deste Cliente",
-                on_click=cb_carregar_cliente,
-                args=(opcoes_cli[escolhido],),
-            )
-        else:
-            st.caption("Nenhum cliente encontrado com esse termo. Preencha os campos abaixo para cadastrar.")
-
-    st.divider()
-    st.subheader("📄 Dados da Proposta e do Produtor")
-
-    opcoes_sedes = list(SEDES_REGULARIZE.keys())
-    c0, c1, c2, c3 = st.columns([1.45, 1.05, 0.95, 1.55])
-    c0.selectbox(
-        "🏢 Sede Regularize",
-        options=opcoes_sedes,
-        format_func=lambda k: SEDES_REGULARIZE[k]["rotulo"],
-        key=preparar_widget_lista("sede_regularize", opcoes_sedes),
-        on_change=cb_ao_trocar_sede,
-        help="Escolha a Sede responsável pelo atendimento. A Matriz (Divino) mantém seus dados originais; Poços de Caldas e Varginha listam os municípios no raio de 100 km e suas instituições financeiras.",
-    )
-    c1.text_input("Local de Emissão", key=preparar_widget("local_emissao"), on_change=cb_sync_campo, args=("local_emissao",))
-    c2.date_input("Data da Proposta", key=preparar_widget("data_proposta"), format="DD/MM/YYYY", on_change=cb_sync_campo, args=("data_proposta",))
-    c3.text_input("Parceiro / Escritório", key=preparar_widget("parceiro"), on_change=cb_sync_campo, args=("parceiro",))
-
-    sede_ativa = st.session_state.get("sede_regularize") or "MATRIZ — DIVINO (MG)"
-    eh_sede_matriz, raio_sede_km, muns_sede_base, insts_sede_cidade, mapa_insts_sede = obter_municipios_e_instituicoes_da_sede(
-        sede_ativa,
-        st.session_state.get("banco_municipio", ""),
-        listas_cat,
-    )
-
-    if eh_sede_matriz:
-        # MATRIZ — DIVINO (MG): mantém 100% intactos os dados, municípios (150 km) e bancos da Matriz!
-        b1, b2 = st.columns([1.4, 2.6])
-        bancos_raw = list(insts_sede_cidade)
-        if st.session_state["banco_destino"]:
-            bancos_raw.append(st.session_state["banco_destino"])
-        bancos_lista = [""] + ordenar_alfabetico_ptbr(bancos_raw)
-        b1.selectbox(
-            "Banco / Cooperativa de Destino",
-            bancos_lista,
-            key=preparar_widget_lista("banco_destino", bancos_lista),
-            on_change=cb_sync_campo,
-            args=("banco_destino",),
-        )
-
-        muns_raw = list(muns_sede_base)
-        if st.session_state["banco_municipio"] and st.session_state["banco_municipio"] != "OUTRO MUNICÍPIO (DIGITAR MANUALMENTE)":
-            muns_raw.append(st.session_state["banco_municipio"])
-        opcoes_mun_banco = [""] + ordenar_alfabetico_ptbr(muns_raw) + ["OUTRO MUNICÍPIO (DIGITAR MANUALMENTE)"]
-        b2.selectbox(
-            "Município do Banco / Cooperativa (Matriz — raio de 150 km de Divino - MG)",
-            opcoes_mun_banco,
-            key=preparar_widget_lista("banco_municipio", opcoes_mun_banco),
-            on_change=cb_sync_campo,
-            args=("banco_municipio",),
-            help="Digite o nome da cidade para buscar rapidamente entre os 182 municípios de MG, ES e RJ num raio de 150 km de Divino - MG.",
-        )
-        if st.session_state["banco_municipio"] == "OUTRO MUNICÍPIO (DIGITAR MANUALMENTE)":
-            b2.text_input(
-                "Digite o Município e UF do Banco / Cooperativa:",
-                key=preparar_widget("banco_municipio_custom"),
-                on_change=cb_sync_campo,
-                args=("banco_municipio_custom",),
-                placeholder="Ex.: Juiz de Fora - MG",
-            )
-    else:
-        # POÇOS DE CALDAS (MG) ou VARGINHA (MG):
-        # 1º seleciona o Município no raio de 100 km -> 2º lista automaticamente as Instituições Financeiras presentes nele!
-        nome_sede_curto = SEDES_REGULARIZE[sede_ativa]["cidade_padrao"]
-        b_mun, b_inst = st.columns([1.9, 2.1])
-
-        muns_raw = list(muns_sede_base)
-        if st.session_state["banco_municipio"] and st.session_state["banco_municipio"] != "OUTRO MUNICÍPIO (DIGITAR MANUALMENTE)":
-            muns_raw.append(st.session_state["banco_municipio"])
-        opcoes_mun_banco = [""] + ordenar_alfabetico_ptbr(muns_raw) + ["OUTRO MUNICÍPIO (DIGITAR MANUALMENTE)"]
-        b_mun.selectbox(
-            f"Município do Banco / Cooperativa (raio de {raio_sede_km} km de {nome_sede_curto} - MG)",
-            opcoes_mun_banco,
-            key=preparar_widget_lista("banco_municipio", opcoes_mun_banco),
-            on_change=cb_ao_trocar_municipio_banco,
-            help=f"Selecione a cidade ({len(muns_sede_base)} municípios no raio de {raio_sede_km} km de {nome_sede_curto} - MG) para carregar automaticamente as instituições financeiras presentes nela.",
-        )
-        if st.session_state["banco_municipio"] == "OUTRO MUNICÍPIO (DIGITAR MANUALMENTE)":
-            b_mun.text_input(
-                "Digite o Município e UF do Banco / Cooperativa:",
-                key=preparar_widget("banco_municipio_custom"),
-                on_change=cb_sync_campo,
-                args=("banco_municipio_custom",),
-                placeholder=f"Ex.: {nome_sede_curto} - MG",
-            )
-
-        mun_sel_atual = st.session_state.get("banco_municipio", "")
-        bancos_raw = list(insts_sede_cidade)
-        if st.session_state["banco_destino"] and st.session_state["banco_destino"] != "OUTRA INSTITUIÇÃO (DIGITAR MANUALMENTE)":
-            bancos_raw.append(st.session_state["banco_destino"])
-        bancos_lista = [""] + ordenar_alfabetico_ptbr(bancos_raw) + ["OUTRA INSTITUIÇÃO (DIGITAR MANUALMENTE)"]
-        rotulo_inst = (
-            f"Instituição Financeira em {mun_sel_atual} ({len(mapa_insts_sede[mun_sel_atual])} opções)"
-            if mun_sel_atual in mapa_insts_sede
-            else f"Instituição Financeira / Cooperativa (região de {nome_sede_curto})"
-        )
-        b_inst.selectbox(
-            rotulo_inst,
-            bancos_lista,
-            key=preparar_widget_lista("banco_destino", bancos_lista),
-            on_change=cb_sync_campo,
-            args=("banco_destino",),
-        )
-        if st.session_state["banco_destino"] == "OUTRA INSTITUIÇÃO (DIGITAR MANUALMENTE)":
-            b_inst.text_input(
-                "Digite o nome da Instituição Financeira / Cooperativa:",
-                key=preparar_widget("banco_destino_custom"),
-                on_change=cb_sync_campo,
-                args=("banco_destino_custom",),
-                placeholder="Ex.: BANCO DO NORDESTE / BDMG",
-            )
-        if mun_sel_atual in mapa_insts_sede:
-            st.caption(f"🏦 **Instituições presentes em {mun_sel_atual}:** " + " • ".join(mapa_insts_sede[mun_sel_atual]))
-
-    p1, p2, p3, p4 = st.columns([2.2, 1.4, 1.2, 1.2])
-    p1.text_input("Nome Completo do Produtor *", key=preparar_widget("cliente_nome"), on_change=cb_sync_campo, args=("cliente_nome",))
-    p2.text_input(
-        "CPF (11 núm.) ou CNPJ (14 núm.) *",
-        key=preparar_widget("cliente_cpf"),
-        max_chars=18,
-        placeholder="000.000.000-00 ou 00.000.000/0000-00",
-        help="Aceita exclusivamente 11 números (CPF) ou 14 números (CNPJ). Aperte Enter ou Tab para formatar.",
-        on_change=cb_sync_campo,
-        args=("cliente_cpf", True),
-    )
-    ok_cpf_ui, msg_cpf_ui, _ = validar_cpf_cnpj(st.session_state.get("_w_cliente_cpf", ""), permitir_vazio=True)
-    if not ok_cpf_ui:
-        p2.error(f"❌ {msg_cpf_ui}")
-
-    p3.text_input(
-        "Telefone / WhatsApp (DDD + 9 núm.)",
-        key=preparar_widget("cliente_telefone"),
-        max_chars=15,
-        placeholder="(32) 99999-9999",
-        help="Aceita exclusivamente DDD (2 dígitos) + 9 números (total de 11 dígitos).",
-        on_change=cb_sync_campo,
-        args=("cliente_telefone", False, False, True),
-    )
-    ok_tel_ui, msg_tel_ui, _ = validar_telefone_br(st.session_state.get("_w_cliente_telefone", ""), permitir_vazio=True)
-    if not ok_tel_ui:
-        p3.error(f"❌ {msg_tel_ui}")
-    tcli_raw = list(listas_cat["TIPO_CLIENTE"])
-    if st.session_state["tipo_cliente"]:
-        tcli_raw.append(st.session_state["tipo_cliente"])
-    tipos_cli = [""] + ordenar_alfabetico_ptbr(tcli_raw)
-    p4.selectbox(
-        "Tipo de Cliente",
-        tipos_cli,
-        key=preparar_widget_lista("tipo_cliente", tipos_cli),
-        on_change=cb_sync_campo,
-        args=("tipo_cliente",),
-    )
-
-    # Endereço com busca automática de CEP
-    e1, e_btn, e2, e3 = st.columns([1.2, 0.9, 2.5, 1.4])
-    e1.text_input("CEP", key=preparar_widget("cep"), on_change=cb_sync_campo, args=("cep",))
-    e_btn.write("")
-    e_btn.write("")
-    e_btn.button("🔎 Buscar CEP", on_click=cb_buscar_cep, use_container_width=True)
-    e2.text_input("Rua / Logradouro", key=preparar_widget("rua"), on_change=cb_sync_campo, args=("rua",))
-    e3.text_input("Localidade / Comunidade", key=preparar_widget("localidade"), on_change=cb_sync_campo, args=("localidade",))
-
-    aviso_cep = st.session_state.get("aviso_cep", "")
-    if aviso_cep.startswith("ok:"):
-        st.success(aviso_cep[3:])
-    elif aviso_cep.startswith("info:"):
-        st.info(aviso_cep[5:])
-    elif aviso_cep.startswith("erro:"):
-        st.warning(aviso_cep[5:])
-
-    e4, e5, e6 = st.columns([2, 2, 0.8])
-    e4.text_input("Bairro", key=preparar_widget("bairro"), on_change=cb_sync_campo, args=("bairro",))
-    e5.text_input("Cidade", key=preparar_widget("cidade"), on_change=cb_sync_campo, args=("cidade",))
-    e6.text_input("UF", key=preparar_widget("uf"), max_chars=2, on_change=cb_sync_campo, args=("uf",))
-
-    # Imóvel Beneficiado
-    props_atuais = st.session_state.get("propriedades_lista", [])
-    opcoes_imov = ordenar_alfabetico_ptbr([
-        f"{p['nome']} Mat {p['matricula']}".strip() if p.get("matricula") else p.get("nome", "")
-        for p in props_atuais if p.get("nome")
-    ])
-    im1, im2 = st.columns([2, 1.5])
-    im1.text_input(
-        "Imóvel Beneficiado (Nome + Matrícula)",
-        key=preparar_widget("imovel_beneficiado_texto"),
-        on_change=cb_sync_campo,
-        args=("imovel_beneficiado_texto",),
-    )
-    if opcoes_imov:
-        im2.selectbox(
-            "Ou selecionar imóvel salvo do cliente:",
-            [""] + opcoes_imov,
-            key="_w_seletor_imovel_salvo",
-            on_change=cb_aplicar_imovel_salvo,
-        )
-
-    # OPERAÇÃO DE CRÉDITO
-    st.markdown("#### 💰 Operação de Crédito, Linha, Itens Financiáveis e Culturas (MG)")
-
-    linhas_disponiveis = ["TODAS AS LINHAS"] + ordenar_alfabetico_ptbr({v["linha"] for v in catalogo_servicos.values()})
-    fl1, fl2 = st.columns([1.2, 2.8])
-    fl1.selectbox(
-        "Filtrar por Linha de Crédito",
-        linhas_disponiveis,
-        key=preparar_widget_lista("filtro_linha_credito", linhas_disponiveis),
-        on_change=cb_sync_campo,
-        args=("filtro_linha_credito",),
-    )
-    linha_filtro = st.session_state["filtro_linha_credito"]
-
-    if linha_filtro == "TODAS AS LINHAS":
-        servicos_filtrados = [""] + ordenar_alfabetico_ptbr(list(catalogo_servicos.keys()))
-    else:
-        servicos_filtrados = [""] + ordenar_alfabetico_ptbr([k for k, v in catalogo_servicos.items() if v["linha"] == linha_filtro])
-
-    if st.session_state["tipo_servico"] not in servicos_filtrados:
-        definir_campo("tipo_servico", "")
-        definir_campo("descricao_servico", "")
-        definir_campo("item_financiado", "")
-
-    fl2.selectbox(
-        "Linha + Tipo de Serviço (preenche a descrição da Ordem de Serviço automaticamente)",
-        servicos_filtrados,
-        key=preparar_widget_lista("tipo_servico", servicos_filtrados),
-        on_change=cb_ao_trocar_servico,
-        args=(catalogo_servicos,),
-    )
-
-    op1, op2, op3 = st.columns(3)
-    info_serv_atual = catalogo_servicos.get(st.session_state["tipo_servico"], {})
-    itens_da_linha = list(info_serv_atual.get("itens", [])) if info_serv_atual else list(listas_cat["TODOS_ITENS"])
-    if st.session_state["item_financiado"] and st.session_state["item_financiado"] != "OUTRO ITEM (DIGITAR MANUALMENTE)":
-        itens_da_linha.append(st.session_state["item_financiado"])
-    opcoes_item = [""] + ordenar_alfabetico_ptbr(itens_da_linha) + ["OUTRO ITEM (DIGITAR MANUALMENTE)"]
-
-    op1.selectbox(
-        "Item Financiável desta Linha",
-        opcoes_item,
-        key=preparar_widget_lista("item_financiado", opcoes_item),
-        on_change=cb_sync_campo,
-        args=("item_financiado",),
-    )
-    if st.session_state["item_financiado"] == "OUTRO ITEM (DIGITAR MANUALMENTE)":
-        op1.text_input(
-            "Digite o item financiado:",
-            key=preparar_widget("item_financiado_custom"),
-            on_change=cb_sync_campo,
-            args=("item_financiado_custom",),
-        )
-
-    cult_raw = list(listas_cat["CULTURA"])
-    if st.session_state["cultura"]:
-        cult_raw.append(st.session_state["cultura"])
-    lista_cult = [""] + ordenar_alfabetico_ptbr(cult_raw, manter_no_fim=("OUTRA CULTURA / ATIVIDADE",))
-    op2.selectbox(
-        "Cultura / Atividade Principal (Minas Gerais)",
-        lista_cult,
-        key=preparar_widget_lista("cultura", lista_cult),
-        on_change=cb_sync_campo,
-        args=("cultura",),
-    )
-
-    car_raw = list(listas_cat["CARENCIA"])
-    if st.session_state["carencia"]:
-        car_raw.append(st.session_state["carencia"])
-    lista_car = [""] + ordenar_alfabetico_ptbr(car_raw)
-    op3.selectbox(
-        "Carência",
-        lista_car,
-        key=preparar_widget_lista("carencia", lista_car),
-        on_change=cb_sync_campo,
-        args=("carencia",),
-    )
-
-    op4, op5 = st.columns(2)
-    op4.text_input(
-        "Valor Proposto (R$)",
-        key=preparar_widget_moeda("valor_proposto"),
-        on_change=cb_sync_campo,
-        args=("valor_proposto", False, True),
-        placeholder="Ex.: R$ 10.000,00",
-        help="Digite o valor (com ou sem R$) e aperte Enter ou Tab para formatar automaticamente no padrão R$ 10.000,00.",
-    )
-
-    cont_raw = df_contabilidades["nome"].tolist()
-    mapa_cnpj = dict(zip(df_contabilidades["nome"], df_contabilidades["cnpj"]))
-    if st.session_state["contabilidade_nome"]:
-        cont_raw.append(st.session_state["contabilidade_nome"])
-    nomes_cont = [""] + ordenar_alfabetico_ptbr(cont_raw)
-    op5.selectbox(
-        "Contabilidade do Produtor",
-        nomes_cont,
-        key=preparar_widget_lista("contabilidade_nome", nomes_cont),
-        on_change=cb_sync_campo,
-        args=("contabilidade_nome",),
-    )
-    st.session_state["contabilidade_cnpj"] = fmt_doc(mapa_cnpj.get(st.session_state["contabilidade_nome"], ""))
-
-    # ========================================================================
-    # GARANTIA REAL (TIPO, NOME DO IMÓVEL E NÚMERO DA MATRÍCULA)
-    # ========================================================================
-    st.markdown("#### 🛡️ Garantia Real da Operação")
-    gar_raw = list(listas_cat.get("GARANTIA_REAL", TIPOS_GARANTIA_REAL_PADRAO))
-    if st.session_state.get("garantia_real_tipo"):
-        gar_raw.append(st.session_state["garantia_real_tipo"])
-    opcoes_garantia = [""] + ordenar_alfabetico_ptbr(gar_raw)
-
-    opcoes_imov_gar = ordenar_alfabetico_ptbr([
-        f"{p['nome']} | Mat. {p['matricula']}".strip() if p.get("matricula") else p.get("nome", "")
-        for p in props_atuais if p.get("nome")
+    _pid_a1_cnt = st.session_state.get("proposta_id_edicao")
+    _qtd_docs_a1 = len(listar_documentos_proposta_db(_pid_a1_cnt, incluir_bytes=False)) if _pid_a1_cnt else 0
+    _rot_tab_docs = f"📎 Documentos Anexados & Análise ({_qtd_docs_a1})" if _qtd_docs_a1 else "📎 Documentos Anexados & Análise (Crédito Rural / Bancos)"
+    tab_a1_dados, tab_a1_docs = st.tabs([
+        "📝 Dados da Proposta & Cliente",
+        _rot_tab_docs,
     ])
 
-    g1, g2, g3 = st.columns([1.8, 1.6, 1.0])
-    g1.selectbox(
-        "Tipo de Garantia Real",
-        opcoes_garantia,
-        key=preparar_widget_lista("garantia_real_tipo", opcoes_garantia),
-        on_change=cb_sync_campo,
-        args=("garantia_real_tipo",),
-    )
-    g2.text_input(
-        "Nome do Imóvel em Garantia",
-        key=preparar_widget("garantia_real_imovel"),
-        on_change=cb_sync_campo,
-        args=("garantia_real_imovel",),
-        placeholder="Ex.: Fazenda Boa Vista",
-    )
-    g3.text_input(
-        "Nº da Matrícula (Garantia)",
-        key=preparar_widget("garantia_real_matricula"),
-        on_change=cb_sync_campo,
-        args=("garantia_real_matricula",),
-        placeholder="Ex.: 12.345",
-    )
-    if opcoes_imov_gar:
-        st.selectbox(
-            "Preencher Garantia Real a partir de um imóvel salvo do cliente (opcional):",
-            [""] + opcoes_imov_gar,
-            key="_w_seletor_imovel_garantia",
-            on_change=cb_aplicar_imovel_garantia,
+    with tab_a1_dados:
+        st.subheader("🔍 Pesquisar Cliente Cadastrado")
+        termo_cli = st.text_input(
+            "Digite parte do Nome ou CPF/CNPJ para carregar dados e imóveis salvos:",
+            placeholder="",
         )
+        if termo_cli.strip():
+            ver_todas_pesq = pode_acessar_todas_unidades()
+            sede_u_pesq = unidade_usuario_logado()
+            with engine.connect() as conn:
+                df_encontrados = pd.read_sql(
+                    text("""
+                        SELECT c.cpf_cnpj, c.nome, COALESCE(c.cidade, '') AS cidade,
+                               COALESCE(NULLIF(c.sede_unidade, ''), 'MATRIZ — DIVINO (MG)') AS sede_unidade
+                        FROM clientes c
+                        WHERE (UPPER(c.nome) LIKE :t OR c.cpf_cnpj LIKE :t_num)
+                          AND (
+                              :ver_todas = TRUE
+                              OR COALESCE(NULLIF(c.sede_unidade, ''), 'MATRIZ — DIVINO (MG)') = :sede_u
+                              OR EXISTS (
+                                  SELECT 1 FROM propostas p
+                                  WHERE p.cliente_cpf_cnpj = c.cpf_cnpj
+                                    AND COALESCE(NULLIF(p.sede_regularize, ''), 'MATRIZ — DIVINO (MG)') = :sede_u
+                              )
+                          )
+                        ORDER BY c.nome LIMIT 20
+                    """),
+                    conn,
+                    params={
+                        "t": f"%{termo_cli.strip().upper()}%",
+                        "t_num": f"%{apenas_digitos(termo_cli) or termo_cli.strip()}%",
+                        "ver_todas": ver_todas_pesq,
+                        "sede_u": sede_u_pesq,
+                    },
+                )
+            if not df_encontrados.empty:
+                opcoes_cli = {
+                    f"{r['nome']} | {fmt_doc(r['cpf_cnpj'])} {('(' + r['cidade'] + ')') if r['cidade'] else ''}".strip(): r["cpf_cnpj"]
+                    for _, r in df_encontrados.iterrows()
+                }
+                chaves_cli_ord = ordenar_alfabetico_ptbr(list(opcoes_cli.keys()))
+                escolhido = st.selectbox("Selecione o cliente encontrado:", chaves_cli_ord)
+                st.button(
+                    "📥 Carregar Cadastro e Proposta deste Cliente",
+                    on_click=cb_carregar_cliente,
+                    args=(opcoes_cli[escolhido],),
+                )
+            else:
+                st.caption("Nenhum cliente encontrado com esse termo. Preencha os campos abaixo para cadastrar.")
 
-    # ========================================================================
-    # DEMARCAÇÃO GEORREFERENCIADA DE GLEBAS (GOOGLE EARTH / KML E KMZ)
-    # Ativação automática em destaque quando o item/serviço envolve plantio ou reformas!
-    # ========================================================================
-    item_atual_gleba = (
-        st.session_state.get("item_financiado_custom", "")
-        if st.session_state.get("item_financiado") == "OUTRO ITEM (DIGITAR MANUALMENTE)"
-        else st.session_state.get("item_financiado", "")
-    )
-    exige_gleba = item_exige_gleba_kml(
-        st.session_state.get("tipo_servico", ""),
-        item_atual_gleba,
-        st.session_state.get("cultura", ""),
-    )
-    glebas_salvas = list(st.session_state.get("glebas_kml") or [])
-    area_total_ha = round(sum(float(g.get("area_ha") or 0.0) for g in glebas_salvas), 4)
-    titulo_exp_gleba = (
-        f"🛰️ Demarcação Georreferenciada de Glebas (Google Earth / KML) — "
-        f"{len(glebas_salvas)} gleba(s) | {area_total_ha:.4f} ha"
-        if glebas_salvas
-        else (
-            "🛰️ Demarcação Georreferenciada de Glebas (Google Earth / KML) — Recomendada para Plantio / Reformas"
-            if exige_gleba
-            else "🛰️ Demarcação Georreferenciada de Glebas (Google Earth / KML) — Opcional"
-        )
-    )
+        st.divider()
+        st.subheader("📄 Dados da Proposta e do Produtor")
 
-    with st.expander(titulo_exp_gleba, expanded=bool(exige_gleba or glebas_salvas)):
-        if exige_gleba:
-            st.info(
-                "🌱 **Item de Plantio / Reforma identificado:** importe o arquivo `.kml` ou `.kmz` do **Google Earth** "
-                "ou demarque os vértices diretamente no mapa de satélite abaixo para vincular a gleba georreferenciada à proposta."
-            )
+        acesso_todas_sedes = pode_acessar_todas_unidades()
+        if acesso_todas_sedes:
+            opcoes_sedes = list(SEDES_REGULARIZE.keys())
         else:
-            st.caption(
-                "Importe arquivos `.kml` / `.kmz` gerados no Google Earth ou demarque polígonos no mapa de satélite. "
-                "Os dados das glebas ficam salvos automaticamente junto à proposta."
+            sede_fixa_u = unidade_usuario_logado()
+            opcoes_sedes = [sede_fixa_u]
+            if st.session_state.get("sede_regularize") != sede_fixa_u:
+                definir_campo("sede_regularize", sede_fixa_u)
+
+        c0, c1, c2, c3 = st.columns([1.45, 1.05, 0.95, 1.55])
+        c0.selectbox(
+            "🏢 Sede Regularize",
+            options=opcoes_sedes,
+            format_func=lambda k: SEDES_REGULARIZE[k]["rotulo"],
+            key=preparar_widget_lista("sede_regularize", opcoes_sedes),
+            on_change=cb_ao_trocar_sede,
+            disabled=not acesso_todas_sedes,
+            help=(
+                "Escolha a Sede responsável pelo atendimento. A Matriz (Divino) mantém seus dados originais; Poços de Caldas e Varginha listam os municípios no raio de 100 km e suas instituições financeiras."
+                if acesso_todas_sedes
+                else "🔒 Seu usuário está vinculado exclusivamente a esta unidade. Somente Administradores podem alternar ou acessar dados das demais unidades."
+            ),
+        )
+        c1.text_input("Local de Emissão", key=preparar_widget("local_emissao"), on_change=cb_sync_campo, args=("local_emissao",))
+        c2.date_input("Data da Proposta", key=preparar_widget("data_proposta"), format="DD/MM/YYYY", on_change=cb_sync_campo, args=("data_proposta",))
+        c3.text_input("Parceiro / Escritório", key=preparar_widget("parceiro"), on_change=cb_sync_campo, args=("parceiro",))
+
+        sede_ativa = st.session_state.get("sede_regularize") or "MATRIZ — DIVINO (MG)"
+        eh_sede_matriz, raio_sede_km, muns_sede_base, insts_sede_cidade, mapa_insts_sede = obter_municipios_e_instituicoes_da_sede(
+            sede_ativa,
+            st.session_state.get("banco_municipio", ""),
+            listas_cat,
+        )
+
+        if eh_sede_matriz:
+            # MATRIZ — DIVINO (MG): mantém 100% intactos os dados, municípios (150 km) e bancos da Matriz!
+            b1, b2 = st.columns([1.4, 2.6])
+            bancos_raw = list(insts_sede_cidade)
+            if st.session_state["banco_destino"]:
+                bancos_raw.append(st.session_state["banco_destino"])
+            bancos_lista = [""] + ordenar_alfabetico_ptbr(bancos_raw)
+            b1.selectbox(
+                "Banco / Cooperativa de Destino",
+                bancos_lista,
+                key=preparar_widget_lista("banco_destino", bancos_lista),
+                on_change=cb_sync_campo,
+                args=("banco_destino",),
             )
 
-        gl_col1, gl_col2 = st.columns([1.4, 1.6])
-        with gl_col1:
-            up_kml = st.file_uploader(
-                "📂 Importar arquivo do Google Earth (.kml ou .kmz)",
-                type=["kml", "kmz"],
-                key="uploader_gleba_kml",
+            muns_raw = list(muns_sede_base)
+            if st.session_state["banco_municipio"] and st.session_state["banco_municipio"] != "OUTRO MUNICÍPIO (DIGITAR MANUALMENTE)":
+                muns_raw.append(st.session_state["banco_municipio"])
+            opcoes_mun_banco = [""] + ordenar_alfabetico_ptbr(muns_raw) + ["OUTRO MUNICÍPIO (DIGITAR MANUALMENTE)"]
+            b2.selectbox(
+                "Município do Banco / Cooperativa (Matriz — raio de 150 km de Divino - MG)",
+                opcoes_mun_banco,
+                key=preparar_widget_lista("banco_municipio", opcoes_mun_banco),
+                on_change=cb_sync_campo,
+                args=("banco_municipio",),
+                help="Digite o nome da cidade para buscar rapidamente entre os 182 municípios de MG, ES e RJ num raio de 150 km de Divino - MG.",
             )
-            if up_kml is not None:
-                if st.button("📥 Processar e Anexar Glebas do Arquivo KML/KMZ", type="primary", use_container_width=True):
-                    try:
-                        novas_g = importar_arquivo_kml_kmz(up_kml.name, up_kml.getvalue())
-                        if novas_g:
+            if st.session_state["banco_municipio"] == "OUTRO MUNICÍPIO (DIGITAR MANUALMENTE)":
+                b2.text_input(
+                    "Digite o Município e UF do Banco / Cooperativa:",
+                    key=preparar_widget("banco_municipio_custom"),
+                    on_change=cb_sync_campo,
+                    args=("banco_municipio_custom",),
+                    placeholder="Ex.: Juiz de Fora - MG",
+                )
+        else:
+            # POÇOS DE CALDAS (MG) ou VARGINHA (MG):
+            # 1º seleciona o Município no raio de 100 km -> 2º lista automaticamente as Instituições Financeiras presentes nele!
+            nome_sede_curto = SEDES_REGULARIZE[sede_ativa]["cidade_padrao"]
+            b_mun, b_inst = st.columns([1.9, 2.1])
+
+            muns_raw = list(muns_sede_base)
+            if st.session_state["banco_municipio"] and st.session_state["banco_municipio"] != "OUTRO MUNICÍPIO (DIGITAR MANUALMENTE)":
+                muns_raw.append(st.session_state["banco_municipio"])
+            opcoes_mun_banco = [""] + ordenar_alfabetico_ptbr(muns_raw) + ["OUTRO MUNICÍPIO (DIGITAR MANUALMENTE)"]
+            b_mun.selectbox(
+                f"Município do Banco / Cooperativa (raio de {raio_sede_km} km de {nome_sede_curto} - MG)",
+                opcoes_mun_banco,
+                key=preparar_widget_lista("banco_municipio", opcoes_mun_banco),
+                on_change=cb_ao_trocar_municipio_banco,
+                help=f"Selecione a cidade ({len(muns_sede_base)} municípios no raio de {raio_sede_km} km de {nome_sede_curto} - MG) para carregar automaticamente as instituições financeiras presentes nela.",
+            )
+            if st.session_state["banco_municipio"] == "OUTRO MUNICÍPIO (DIGITAR MANUALMENTE)":
+                b_mun.text_input(
+                    "Digite o Município e UF do Banco / Cooperativa:",
+                    key=preparar_widget("banco_municipio_custom"),
+                    on_change=cb_sync_campo,
+                    args=("banco_municipio_custom",),
+                    placeholder=f"Ex.: {nome_sede_curto} - MG",
+                )
+
+            mun_sel_atual = st.session_state.get("banco_municipio", "")
+            bancos_raw = list(insts_sede_cidade)
+            if st.session_state["banco_destino"] and st.session_state["banco_destino"] != "OUTRA INSTITUIÇÃO (DIGITAR MANUALMENTE)":
+                bancos_raw.append(st.session_state["banco_destino"])
+            bancos_lista = [""] + ordenar_alfabetico_ptbr(bancos_raw) + ["OUTRA INSTITUIÇÃO (DIGITAR MANUALMENTE)"]
+            rotulo_inst = (
+                f"Instituição Financeira em {mun_sel_atual} ({len(mapa_insts_sede[mun_sel_atual])} opções)"
+                if mun_sel_atual in mapa_insts_sede
+                else f"Instituição Financeira / Cooperativa (região de {nome_sede_curto})"
+            )
+            b_inst.selectbox(
+                rotulo_inst,
+                bancos_lista,
+                key=preparar_widget_lista("banco_destino", bancos_lista),
+                on_change=cb_sync_campo,
+                args=("banco_destino",),
+            )
+            if st.session_state["banco_destino"] == "OUTRA INSTITUIÇÃO (DIGITAR MANUALMENTE)":
+                b_inst.text_input(
+                    "Digite o nome da Instituição Financeira / Cooperativa:",
+                    key=preparar_widget("banco_destino_custom"),
+                    on_change=cb_sync_campo,
+                    args=("banco_destino_custom",),
+                    placeholder="Ex.: BANCO DO NORDESTE / BDMG",
+                )
+            if mun_sel_atual in mapa_insts_sede:
+                st.caption(f"🏦 **Instituições presentes em {mun_sel_atual}:** " + " • ".join(mapa_insts_sede[mun_sel_atual]))
+
+        p1, p2, p3, p4 = st.columns([2.2, 1.4, 1.2, 1.2])
+        p1.text_input("Nome Completo do Produtor *", key=preparar_widget("cliente_nome"), on_change=cb_sync_campo, args=("cliente_nome",))
+        p2.text_input(
+            "CPF (11 núm.) ou CNPJ (14 núm.) *",
+            key=preparar_widget("cliente_cpf"),
+            max_chars=18,
+            placeholder="000.000.000-00 ou 00.000.000/0000-00",
+            help="Aceita exclusivamente 11 números (CPF) ou 14 números (CNPJ). Aperte Enter ou Tab para formatar.",
+            on_change=cb_sync_campo,
+            args=("cliente_cpf", True),
+        )
+        ok_cpf_ui, msg_cpf_ui, _ = validar_cpf_cnpj(st.session_state.get("_w_cliente_cpf", ""), permitir_vazio=True)
+        if not ok_cpf_ui:
+            p2.error(f"❌ {msg_cpf_ui}")
+
+        p3.text_input(
+            "Telefone / WhatsApp (DDD + 9 núm.)",
+            key=preparar_widget("cliente_telefone"),
+            max_chars=15,
+            placeholder="(32) 99999-9999",
+            help="Aceita exclusivamente DDD (2 dígitos) + 9 números (total de 11 dígitos).",
+            on_change=cb_sync_campo,
+            args=("cliente_telefone", False, False, True),
+        )
+        ok_tel_ui, msg_tel_ui, _ = validar_telefone_br(st.session_state.get("_w_cliente_telefone", ""), permitir_vazio=True)
+        if not ok_tel_ui:
+            p3.error(f"❌ {msg_tel_ui}")
+        tcli_raw = list(listas_cat["TIPO_CLIENTE"])
+        if st.session_state["tipo_cliente"]:
+            tcli_raw.append(st.session_state["tipo_cliente"])
+        tipos_cli = [""] + ordenar_alfabetico_ptbr(tcli_raw)
+        p4.selectbox(
+            "Tipo de Cliente",
+            tipos_cli,
+            key=preparar_widget_lista("tipo_cliente", tipos_cli),
+            on_change=cb_sync_campo,
+            args=("tipo_cliente",),
+        )
+
+        # Endereço com busca automática de CEP
+        e1, e_btn, e2, e3 = st.columns([1.2, 0.9, 2.5, 1.4])
+        e1.text_input("CEP", key=preparar_widget("cep"), on_change=cb_sync_campo, args=("cep",))
+        e_btn.write("")
+        e_btn.write("")
+        e_btn.button("🔎 Buscar CEP", on_click=cb_buscar_cep, use_container_width=True)
+        e2.text_input("Rua / Logradouro", key=preparar_widget("rua"), on_change=cb_sync_campo, args=("rua",))
+        e3.text_input("Localidade / Comunidade", key=preparar_widget("localidade"), on_change=cb_sync_campo, args=("localidade",))
+
+        aviso_cep = st.session_state.get("aviso_cep", "")
+        if aviso_cep.startswith("ok:"):
+            st.success(aviso_cep[3:])
+        elif aviso_cep.startswith("info:"):
+            st.info(aviso_cep[5:])
+        elif aviso_cep.startswith("erro:"):
+            st.warning(aviso_cep[5:])
+
+        e4, e5, e6 = st.columns([2, 2, 0.8])
+        e4.text_input("Bairro", key=preparar_widget("bairro"), on_change=cb_sync_campo, args=("bairro",))
+        e5.text_input("Cidade", key=preparar_widget("cidade"), on_change=cb_sync_campo, args=("cidade",))
+        e6.text_input("UF", key=preparar_widget("uf"), max_chars=2, on_change=cb_sync_campo, args=("uf",))
+
+        # Imóvel Beneficiado
+        props_atuais = st.session_state.get("propriedades_lista", [])
+        opcoes_imov = ordenar_alfabetico_ptbr([
+            f"{p['nome']} Mat {p['matricula']}".strip() if p.get("matricula") else p.get("nome", "")
+            for p in props_atuais if p.get("nome")
+        ])
+        im1, im2 = st.columns([2, 1.5])
+        im1.text_input(
+            "Imóvel Beneficiado (Nome + Matrícula)",
+            key=preparar_widget("imovel_beneficiado_texto"),
+            on_change=cb_sync_campo,
+            args=("imovel_beneficiado_texto",),
+        )
+        if opcoes_imov:
+            im2.selectbox(
+                "Ou selecionar imóvel salvo do cliente:",
+                [""] + opcoes_imov,
+                key="_w_seletor_imovel_salvo",
+                on_change=cb_aplicar_imovel_salvo,
+            )
+
+        # OPERAÇÃO DE CRÉDITO
+        st.markdown("#### 💰 Operação de Crédito, Linha, Itens Financiáveis e Culturas (MG)")
+
+        linhas_disponiveis = ["TODAS AS LINHAS"] + ordenar_alfabetico_ptbr({v["linha"] for v in catalogo_servicos.values()})
+        fl1, fl2 = st.columns([1.2, 2.8])
+        fl1.selectbox(
+            "Filtrar por Linha de Crédito",
+            linhas_disponiveis,
+            key=preparar_widget_lista("filtro_linha_credito", linhas_disponiveis),
+            on_change=cb_sync_campo,
+            args=("filtro_linha_credito",),
+        )
+        linha_filtro = st.session_state["filtro_linha_credito"]
+
+        if linha_filtro == "TODAS AS LINHAS":
+            servicos_filtrados = [""] + ordenar_alfabetico_ptbr(list(catalogo_servicos.keys()))
+        else:
+            servicos_filtrados = [""] + ordenar_alfabetico_ptbr([k for k, v in catalogo_servicos.items() if v["linha"] == linha_filtro])
+
+        if st.session_state["tipo_servico"] not in servicos_filtrados:
+            definir_campo("tipo_servico", "")
+            definir_campo("descricao_servico", "")
+            definir_campo("item_financiado", "")
+
+        fl2.selectbox(
+            "Linha + Tipo de Serviço (preenche a descrição da Ordem de Serviço automaticamente)",
+            servicos_filtrados,
+            key=preparar_widget_lista("tipo_servico", servicos_filtrados),
+            on_change=cb_ao_trocar_servico,
+            args=(catalogo_servicos,),
+        )
+
+        op1, op2, op3 = st.columns(3)
+        info_serv_atual = catalogo_servicos.get(st.session_state["tipo_servico"], {})
+        itens_da_linha = list(info_serv_atual.get("itens", [])) if info_serv_atual else list(listas_cat["TODOS_ITENS"])
+        if st.session_state["item_financiado"] and st.session_state["item_financiado"] != "OUTRO ITEM (DIGITAR MANUALMENTE)":
+            itens_da_linha.append(st.session_state["item_financiado"])
+        opcoes_item = [""] + ordenar_alfabetico_ptbr(itens_da_linha) + ["OUTRO ITEM (DIGITAR MANUALMENTE)"]
+
+        op1.selectbox(
+            "Item Financiável desta Linha",
+            opcoes_item,
+            key=preparar_widget_lista("item_financiado", opcoes_item),
+            on_change=cb_sync_campo,
+            args=("item_financiado",),
+        )
+        if st.session_state["item_financiado"] == "OUTRO ITEM (DIGITAR MANUALMENTE)":
+            op1.text_input(
+                "Digite o item financiado:",
+                key=preparar_widget("item_financiado_custom"),
+                on_change=cb_sync_campo,
+                args=("item_financiado_custom",),
+            )
+
+        cult_raw = list(listas_cat["CULTURA"])
+        if st.session_state["cultura"]:
+            cult_raw.append(st.session_state["cultura"])
+        lista_cult = [""] + ordenar_alfabetico_ptbr(cult_raw, manter_no_fim=("OUTRA CULTURA / ATIVIDADE",))
+        op2.selectbox(
+            "Cultura / Atividade Principal (Minas Gerais)",
+            lista_cult,
+            key=preparar_widget_lista("cultura", lista_cult),
+            on_change=cb_sync_campo,
+            args=("cultura",),
+        )
+
+        car_raw = list(listas_cat["CARENCIA"])
+        if st.session_state["carencia"]:
+            car_raw.append(st.session_state["carencia"])
+        lista_car = [""] + ordenar_alfabetico_ptbr(car_raw)
+        op3.selectbox(
+            "Carência",
+            lista_car,
+            key=preparar_widget_lista("carencia", lista_car),
+            on_change=cb_sync_campo,
+            args=("carencia",),
+        )
+
+        op4, op5 = st.columns(2)
+        op4.text_input(
+            "Valor Proposto (R$)",
+            key=preparar_widget_moeda("valor_proposto"),
+            on_change=cb_sync_campo,
+            args=("valor_proposto", False, True),
+            placeholder="Ex.: R$ 10.000,00",
+            help="Digite o valor (com ou sem R$) e aperte Enter ou Tab para formatar automaticamente no padrão R$ 10.000,00.",
+        )
+
+        cont_raw = df_contabilidades["nome"].tolist()
+        mapa_cnpj = dict(zip(df_contabilidades["nome"], df_contabilidades["cnpj"]))
+        if st.session_state["contabilidade_nome"]:
+            cont_raw.append(st.session_state["contabilidade_nome"])
+        nomes_cont = [""] + ordenar_alfabetico_ptbr(cont_raw)
+        op5.selectbox(
+            "Contabilidade do Produtor",
+            nomes_cont,
+            key=preparar_widget_lista("contabilidade_nome", nomes_cont),
+            on_change=cb_sync_campo,
+            args=("contabilidade_nome",),
+        )
+        st.session_state["contabilidade_cnpj"] = fmt_doc(mapa_cnpj.get(st.session_state["contabilidade_nome"], ""))
+
+        # ========================================================================
+        # GARANTIA REAL (TIPO, NOME DO IMÓVEL E NÚMERO DA MATRÍCULA)
+        # ========================================================================
+        st.markdown("#### 🛡️ Garantia Real da Operação")
+        gar_raw = list(listas_cat.get("GARANTIA_REAL", TIPOS_GARANTIA_REAL_PADRAO))
+        if st.session_state.get("garantia_real_tipo"):
+            gar_raw.append(st.session_state["garantia_real_tipo"])
+        opcoes_garantia = [""] + ordenar_alfabetico_ptbr(gar_raw)
+
+        opcoes_imov_gar = ordenar_alfabetico_ptbr([
+            f"{p['nome']} | Mat. {p['matricula']}".strip() if p.get("matricula") else p.get("nome", "")
+            for p in props_atuais if p.get("nome")
+        ])
+
+        g1, g2, g3 = st.columns([1.8, 1.6, 1.0])
+        g1.selectbox(
+            "Tipo de Garantia Real",
+            opcoes_garantia,
+            key=preparar_widget_lista("garantia_real_tipo", opcoes_garantia),
+            on_change=cb_sync_campo,
+            args=("garantia_real_tipo",),
+        )
+        g2.text_input(
+            "Nome do Imóvel em Garantia",
+            key=preparar_widget("garantia_real_imovel"),
+            on_change=cb_sync_campo,
+            args=("garantia_real_imovel",),
+            placeholder="Ex.: Fazenda Boa Vista",
+        )
+        g3.text_input(
+            "Nº da Matrícula (Garantia)",
+            key=preparar_widget("garantia_real_matricula"),
+            on_change=cb_sync_campo,
+            args=("garantia_real_matricula",),
+            placeholder="Ex.: 12.345",
+        )
+        if opcoes_imov_gar:
+            st.selectbox(
+                "Preencher Garantia Real a partir de um imóvel salvo do cliente (opcional):",
+                [""] + opcoes_imov_gar,
+                key="_w_seletor_imovel_garantia",
+                on_change=cb_aplicar_imovel_garantia,
+            )
+
+        # ========================================================================
+        # DEMARCAÇÃO GEORREFERENCIADA DE GLEBAS (GOOGLE EARTH / KML E KMZ)
+        # Ativação automática em destaque quando o item/serviço envolve plantio ou reformas!
+        # ========================================================================
+        item_atual_gleba = (
+            st.session_state.get("item_financiado_custom", "")
+            if st.session_state.get("item_financiado") == "OUTRO ITEM (DIGITAR MANUALMENTE)"
+            else st.session_state.get("item_financiado", "")
+        )
+        exige_gleba = item_exige_gleba_kml(
+            st.session_state.get("tipo_servico", ""),
+            item_atual_gleba,
+            st.session_state.get("cultura", ""),
+        )
+        glebas_salvas = list(st.session_state.get("glebas_kml") or [])
+        area_total_ha = round(sum(float(g.get("area_ha") or 0.0) for g in glebas_salvas), 4)
+        titulo_exp_gleba = (
+            f"🛰️ Demarcação Georreferenciada de Glebas (Google Earth / KML) — "
+            f"{len(glebas_salvas)} gleba(s) | {area_total_ha:.4f} ha"
+            if glebas_salvas
+            else (
+                "🛰️ Demarcação Georreferenciada de Glebas (Google Earth / KML) — Recomendada para Plantio / Reformas"
+                if exige_gleba
+                else "🛰️ Demarcação Georreferenciada de Glebas (Google Earth / KML) — Opcional"
+            )
+        )
+
+        with st.expander(titulo_exp_gleba, expanded=bool(exige_gleba or glebas_salvas)):
+            if exige_gleba:
+                st.info(
+                    "🌱 **Item de Plantio / Reforma identificado:** importe o arquivo `.kml` ou `.kmz` do **Google Earth** "
+                    "ou demarque os vértices diretamente no mapa de satélite abaixo para vincular a gleba georreferenciada à proposta."
+                )
+            else:
+                st.caption(
+                    "Importe arquivos `.kml` / `.kmz` gerados no Google Earth ou demarque polígonos no mapa de satélite. "
+                    "Os dados das glebas ficam salvos automaticamente junto à proposta."
+                )
+
+            gl_col1, gl_col2 = st.columns([1.4, 1.6])
+            with gl_col1:
+                up_kml = st.file_uploader(
+                    "📂 Importar arquivo do Google Earth (.kml ou .kmz)",
+                    type=["kml", "kmz"],
+                    key="uploader_gleba_kml",
+                )
+                if up_kml is not None:
+                    if st.button("📥 Processar e Anexar Glebas do Arquivo KML/KMZ", type="primary", use_container_width=True):
+                        try:
+                            novas_g = importar_arquivo_kml_kmz(up_kml.name, up_kml.getvalue())
+                            if novas_g:
+                                lista_atual_g = list(st.session_state.get("glebas_kml") or [])
+                                lista_atual_g.extend(novas_g)
+                                st.session_state["glebas_kml"] = lista_atual_g
+                                sincronizar_anexo_geo()
+                                executar_salvamento_automatico(origem="edicao")
+                                st.success(f"✅ {len(novas_g)} gleba(s) importada(s) de '{up_kml.name}'!")
+                                st.rerun()
+                            else:
+                                st.warning("Nenhuma coordenada/polígono encontrada neste arquivo KML/KMZ.")
+                        except Exception as exc_kml:
+                            st.error(f"❌ Erro ao ler o arquivo KML/KMZ: {exc_kml}")
+
+            with gl_col2:
+                with st.form("form_demarcacao_manual_gleba", clear_on_submit=True):
+                    st.markdown("**➕ Demarcar Gleba Manualmente (ou colando pontos do mapa abaixo):**")
+                    gm1, gm2 = st.columns([1.8, 1.0])
+                    nome_nova_g = gm1.text_input("Nome da Gleba / Talhão *", placeholder="Ex.: Talhão 01 - Plantio Café")
+                    tipo_nova_g = gm2.selectbox("Geometria", ["Polígono", "Linha", "Ponto"])
+                    coords_nova_g = st.text_area(
+                        "Coordenadas (latitude, longitude — uma por linha ou separadas por ';')",
+                        height=68,
+                        placeholder="-20.612100, -42.152300 ; -20.612500, -42.151000 ; -20.613400, -42.151800",
+                    )
+                    obs_nova_g = st.text_input("Observação técnica da gleba (opcional)", placeholder="Ex.: Lavoura nova espaçamento 3,0 x 0,7m")
+                    if st.form_submit_button("📍 Salvar Gleba Demarcada", use_container_width=True):
+                        pts_man = []
+                        for ped in re.split(r"[;\n]+", coords_nova_g or ""):
+                            ped = ped.strip()
+                            if not ped:
+                                continue
+                            partes_c = [x.strip() for x in ped.split(",")]
+                            if len(partes_c) >= 2:
+                                try:
+                                    lat_m = float(partes_c[0])
+                                    lon_m = float(partes_c[1])
+                                    if -90.0 <= lat_m <= 90.0 and -180.0 <= lon_m <= 180.0:
+                                        pts_man.append([round(lat_m, 7), round(lon_m, 7)])
+                                except ValueError:
+                                    pass
+                        min_pts = 3 if tipo_nova_g == "Polígono" else (2 if tipo_nova_g == "Linha" else 1)
+                        if not nome_nova_g.strip():
+                            st.error("❌ Informe o Nome da Gleba / Talhão.")
+                        elif len(pts_man) < min_pts:
+                            st.error(f"❌ Para '{tipo_nova_g}', informe pelo menos {min_pts} coordenada(s) válida(s) no formato latitude, longitude.")
+                        else:
+                            a_ha, p_m, clat, clon = calcular_metricas_gleba(pts_man, tipo_nova_g)
                             lista_atual_g = list(st.session_state.get("glebas_kml") or [])
-                            lista_atual_g.extend(novas_g)
+                            lista_atual_g.append({
+                                "nome": nome_nova_g.strip(),
+                                "tipo": tipo_nova_g,
+                                "area_ha": a_ha,
+                                "perimetro_m": p_m,
+                                "centro_lat": clat,
+                                "centro_lon": clon,
+                                "vertices": len(pts_man),
+                                "coordenadas": pts_man,
+                                "observacao": obs_nova_g.strip(),
+                                "arquivo_origem": "Demarcação no Sistema",
+                            })
                             st.session_state["glebas_kml"] = lista_atual_g
                             sincronizar_anexo_geo()
                             executar_salvamento_automatico(origem="edicao")
-                            st.success(f"✅ {len(novas_g)} gleba(s) importada(s) de '{up_kml.name}'!")
+                            st.success(f"✅ Gleba '{nome_nova_g.strip()}' salva ({a_ha:.4f} ha)!")
                             st.rerun()
-                        else:
-                            st.warning("Nenhuma coordenada/polígono encontrada neste arquivo KML/KMZ.")
-                    except Exception as exc_kml:
-                        st.error(f"❌ Erro ao ler o arquivo KML/KMZ: {exc_kml}")
 
-        with gl_col2:
-            with st.form("form_demarcacao_manual_gleba", clear_on_submit=True):
-                st.markdown("**➕ Demarcar Gleba Manualmente (ou colando pontos do mapa abaixo):**")
-                gm1, gm2 = st.columns([1.8, 1.0])
-                nome_nova_g = gm1.text_input("Nome da Gleba / Talhão *", placeholder="Ex.: Talhão 01 - Plantio Café")
-                tipo_nova_g = gm2.selectbox("Geometria", ["Polígono", "Linha", "Ponto"])
-                coords_nova_g = st.text_area(
-                    "Coordenadas (latitude, longitude — uma por linha ou separadas por ';')",
-                    height=68,
-                    placeholder="-20.612100, -42.152300 ; -20.612500, -42.151000 ; -20.613400, -42.151800",
+            # Mapa de Satélite interativo (mostra todas as glebas e captura vértices com clique)
+            components.html(montar_html_mapa_satelite_glebas(glebas_salvas), height=465)
+
+            if glebas_salvas:
+                df_gl = pd.DataFrame([
+                    {
+                        "#": idx_g + 1,
+                        "Gleba / Talhão": g.get("nome", ""),
+                        "Tipo": g.get("tipo", "Polígono"),
+                        "Área (ha)": round(float(g.get("area_ha") or 0.0), 4),
+                        "Perímetro (m)": round(float(g.get("perimetro_m") or 0.0), 2),
+                        "Vértices": int(g.get("vertices") or len(g.get("coordenadas") or [])),
+                        "Centro (Lat, Lon)": f"{g.get('centro_lat', '')}, {g.get('centro_lon', '')}",
+                        "Origem": g.get("arquivo_origem", ""),
+                        "Observação": g.get("observacao", ""),
+                    }
+                    for idx_g, g in enumerate(glebas_salvas)
+                ])
+                st.dataframe(df_gl, use_container_width=True, hide_index=True)
+
+                # Metadados técnicos do arquivo anexado (Datum SIRGAS 2000 / Finalidade / Resp. Técnico / Obs.)
+                st.markdown("**📄 Dados Técnicos do Anexo Georreferenciado (vinculado à proposta):**")
+                gd1, gd2, gd3 = st.columns([1.4, 1.2, 1.4])
+                gd1.text_input(
+                    "Finalidade da Demarcação",
+                    key=preparar_widget("geo_finalidade"),
+                    on_change=cb_sync_campo,
+                    args=("geo_finalidade",),
+                    placeholder="Ex.: Plantio / Reforma de Lavoura de Café",
                 )
-                obs_nova_g = st.text_input("Observação técnica da gleba (opcional)", placeholder="Ex.: Lavoura nova espaçamento 3,0 x 0,7m")
-                if st.form_submit_button("📍 Salvar Gleba Demarcada", use_container_width=True):
-                    pts_man = []
-                    for ped in re.split(r"[;\n]+", coords_nova_g or ""):
-                        ped = ped.strip()
-                        if not ped:
-                            continue
-                        partes_c = [x.strip() for x in ped.split(",")]
-                        if len(partes_c) >= 2:
-                            try:
-                                lat_m = float(partes_c[0])
-                                lon_m = float(partes_c[1])
-                                if -90.0 <= lat_m <= 90.0 and -180.0 <= lon_m <= 180.0:
-                                    pts_man.append([round(lat_m, 7), round(lon_m, 7)])
-                            except ValueError:
-                                pass
-                    min_pts = 3 if tipo_nova_g == "Polígono" else (2 if tipo_nova_g == "Linha" else 1)
-                    if not nome_nova_g.strip():
-                        st.error("❌ Informe o Nome da Gleba / Talhão.")
-                    elif len(pts_man) < min_pts:
-                        st.error(f"❌ Para '{tipo_nova_g}', informe pelo menos {min_pts} coordenada(s) válida(s) no formato latitude, longitude.")
-                    else:
-                        a_ha, p_m, clat, clon = calcular_metricas_gleba(pts_man, tipo_nova_g)
-                        lista_atual_g = list(st.session_state.get("glebas_kml") or [])
-                        lista_atual_g.append({
-                            "nome": nome_nova_g.strip(),
-                            "tipo": tipo_nova_g,
-                            "area_ha": a_ha,
-                            "perimetro_m": p_m,
-                            "centro_lat": clat,
-                            "centro_lon": clon,
-                            "vertices": len(pts_man),
-                            "coordenadas": pts_man,
-                            "observacao": obs_nova_g.strip(),
-                            "arquivo_origem": "Demarcação no Sistema",
-                        })
-                        st.session_state["glebas_kml"] = lista_atual_g
-                        sincronizar_anexo_geo()
-                        executar_salvamento_automatico(origem="edicao")
-                        st.success(f"✅ Gleba '{nome_nova_g.strip()}' salva ({a_ha:.4f} ha)!")
-                        st.rerun()
-
-        # Mapa de Satélite interativo (mostra todas as glebas e captura vértices com clique)
-        components.html(montar_html_mapa_satelite_glebas(glebas_salvas), height=465)
-
-        if glebas_salvas:
-            df_gl = pd.DataFrame([
-                {
-                    "#": idx_g + 1,
-                    "Gleba / Talhão": g.get("nome", ""),
-                    "Tipo": g.get("tipo", "Polígono"),
-                    "Área (ha)": round(float(g.get("area_ha") or 0.0), 4),
-                    "Perímetro (m)": round(float(g.get("perimetro_m") or 0.0), 2),
-                    "Vértices": int(g.get("vertices") or len(g.get("coordenadas") or [])),
-                    "Centro (Lat, Lon)": f"{g.get('centro_lat', '')}, {g.get('centro_lon', '')}",
-                    "Origem": g.get("arquivo_origem", ""),
-                    "Observação": g.get("observacao", ""),
-                }
-                for idx_g, g in enumerate(glebas_salvas)
-            ])
-            st.dataframe(df_gl, use_container_width=True, hide_index=True)
-
-            # Metadados técnicos do arquivo anexado (Datum SIRGAS 2000 / Finalidade / Resp. Técnico / Obs.)
-            st.markdown("**📄 Dados Técnicos do Anexo Georreferenciado (vinculado à proposta):**")
-            gd1, gd2, gd3 = st.columns([1.4, 1.2, 1.4])
-            gd1.text_input(
-                "Finalidade da Demarcação",
-                key=preparar_widget("geo_finalidade"),
-                on_change=cb_sync_campo,
-                args=("geo_finalidade",),
-                placeholder="Ex.: Plantio / Reforma de Lavoura de Café",
-            )
-            gd2.text_input(
-                "Município / UF da Gleba",
-                key=preparar_widget("geo_municipio"),
-                on_change=cb_sync_campo,
-                args=("geo_municipio",),
-                placeholder="Ex.: Poços de Caldas - MG",
-            )
-            gd3.text_input(
-                "Responsável Técnico / Registro (opcional)",
-                key=preparar_widget("geo_responsavel_tecnico"),
-                on_change=cb_sync_campo,
-                args=("geo_responsavel_tecnico",),
-                placeholder="Ex.: Eng. Agr. Nome — CREA-MG ...",
-            )
-            st.text_input(
-                "Observação Técnica do Croqui / Memorial (opcional)",
-                key=preparar_widget("geo_observacao_tecnica"),
-                on_change=cb_sync_campo,
-                args=("geo_observacao_tecnica",),
-                placeholder="Ex.: Gleba levantada via GPS e conferida no Google Earth (SIRGAS 2000).",
-            )
-
-            anexo_geo_atual = sincronizar_anexo_geo()
-            cod_geo_atual = anexo_geo_atual.get("codigo_anexo") or "GEO-ANEXO"
-            alq_mg_atual = area_total_ha / 4.84 if area_total_ha > 0 else 0.0
-            alq_sp_atual = area_total_ha / 2.42 if area_total_ha > 0 else 0.0
-            perim_total_atual = round(sum(float(g.get("perimetro_m") or 0.0) for g in glebas_salvas), 2)
-
-            with st.container(border=True):
-                st.success(
-                    f"📎 **Arquivo Georreferenciado Anexado à Proposta ({cod_geo_atual}):** "
-                    f"**{len(glebas_salvas)} gleba(s)** | **{area_total_ha:.4f} ha** "
-                    f"({alq_mg_atual:.2f} alq. MG / {alq_sp_atual:.2f} alq. SP) | Perímetro: **{perim_total_atual:.2f} m**.\n\n"
-                    "O arquivo `.kml` e o **Croqui & Memorial em PDF** ficam vinculados à proposta — imprima abaixo somente quando precisar."
+                gd2.text_input(
+                    "Município / UF da Gleba",
+                    key=preparar_widget("geo_municipio"),
+                    on_change=cb_sync_campo,
+                    args=("geo_municipio",),
+                    placeholder="Ex.: Poços de Caldas - MG",
                 )
-                d_geo_pdf = montar_dicionario_proposta()
-                nome_cli_kml = re.sub(r"[^A-Za-z0-9_-]+", "_", d_geo_pdf.get("cliente_nome") or "GLEBAS").strip("_") or "GLEBAS"
-                kml_export_bytes = (anexo_geo_atual.get("kml_conteudo") or "").encode("utf-8") or gerar_kml_google_earth(
-                    glebas_salvas,
-                    titulo_doc=f"{cod_geo_atual} — {d_geo_pdf.get('cliente_nome') or 'Regularize'}",
+                gd3.text_input(
+                    "Responsável Técnico / Registro (opcional)",
+                    key=preparar_widget("geo_responsavel_tecnico"),
+                    on_change=cb_sync_campo,
+                    args=("geo_responsavel_tecnico",),
+                    placeholder="Ex.: Eng. Agr. Nome — CREA-MG ...",
+                )
+                st.text_input(
+                    "Observação Técnica do Croqui / Memorial (opcional)",
+                    key=preparar_widget("geo_observacao_tecnica"),
+                    on_change=cb_sync_campo,
+                    args=("geo_observacao_tecnica",),
+                    placeholder="Ex.: Gleba levantada via GPS e conferida no Google Earth (SIRGAS 2000).",
                 )
 
-                ga_kml, ga_pdf = st.columns(2)
-                ga_kml.download_button(
-                    f"🌍 Baixar Arquivo .KML Anexado ({cod_geo_atual})",
-                    data=kml_export_bytes,
-                    file_name=anexo_geo_atual.get("nome_arquivo_kml") or f"{cod_geo_atual}_{nome_cli_kml}.kml",
-                    mime="application/vnd.google-earth.kml+xml",
-                    use_container_width=True,
-                )
-                if tem_permissao("gerar_pdf"):
-                    pdf_croqui_bytes = gerar_pdf_bytes(
-                        d_geo_pdf,
-                        ["CROQUI GEORREFERENCIADO"],
-                        empresa_cfg=EMPRESA_ATUAL,
-                        taxa_cheia_cfg=TAXA_CHEIA_ATUAL,
+                anexo_geo_atual = sincronizar_anexo_geo()
+                cod_geo_atual = anexo_geo_atual.get("codigo_anexo") or "GEO-ANEXO"
+                alq_mg_atual = area_total_ha / 4.84 if area_total_ha > 0 else 0.0
+                alq_sp_atual = area_total_ha / 2.42 if area_total_ha > 0 else 0.0
+                perim_total_atual = round(sum(float(g.get("perimetro_m") or 0.0) for g in glebas_salvas), 2)
+
+                with st.container(border=True):
+                    st.success(
+                        f"📎 **Arquivo Georreferenciado Anexado à Proposta ({cod_geo_atual}):** "
+                        f"**{len(glebas_salvas)} gleba(s)** | **{area_total_ha:.4f} ha** "
+                        f"({alq_mg_atual:.2f} alq. MG / {alq_sp_atual:.2f} alq. SP) | Perímetro: **{perim_total_atual:.2f} m**.\n\n"
+                        "O arquivo `.kml` e o **Croqui & Memorial em PDF** ficam vinculados à proposta — imprima abaixo somente quando precisar."
                     )
-                    ga_pdf.download_button(
-                        f"🖨️ Imprimir / Baixar Croqui & Memorial ({cod_geo_atual}) — PDF (P&B)",
-                        data=pdf_croqui_bytes,
-                        file_name=f"CROQUI_GEO_{cod_geo_atual}_{nome_cli_kml}.pdf",
-                        mime="application/pdf",
-                        type="primary",
+                    d_geo_pdf = montar_dicionario_proposta()
+                    nome_cli_kml = re.sub(r"[^A-Za-z0-9_-]+", "_", d_geo_pdf.get("cliente_nome") or "GLEBAS").strip("_") or "GLEBAS"
+                    kml_export_bytes = (anexo_geo_atual.get("kml_conteudo") or "").encode("utf-8") or gerar_kml_google_earth(
+                        glebas_salvas,
+                        titulo_doc=f"{cod_geo_atual} — {d_geo_pdf.get('cliente_nome') or 'Regularize'}",
+                    )
+
+                    ga_kml, ga_pdf = st.columns(2)
+                    ga_kml.download_button(
+                        f"🌍 Baixar Arquivo .KML Anexado ({cod_geo_atual})",
+                        data=kml_export_bytes,
+                        file_name=anexo_geo_atual.get("nome_arquivo_kml") or f"{cod_geo_atual}_{nome_cli_kml}.kml",
+                        mime="application/vnd.google-earth.kml+xml",
                         use_container_width=True,
                     )
-                else:
-                    ga_pdf.caption("🔒 Impressão de PDF restrita.")
+                    if tem_permissao("gerar_pdf"):
+                        pdf_croqui_bytes = gerar_pdf_bytes(
+                            d_geo_pdf,
+                            ["CROQUI GEORREFERENCIADO"],
+                            empresa_cfg=EMPRESA_ATUAL,
+                            taxa_cheia_cfg=TAXA_CHEIA_ATUAL,
+                        )
+                        ga_pdf.download_button(
+                            f"🖨️ Imprimir / Baixar Croqui & Memorial ({cod_geo_atual}) — PDF (P&B)",
+                            data=pdf_croqui_bytes,
+                            file_name=f"CROQUI_GEO_{cod_geo_atual}_{nome_cli_kml}.pdf",
+                            mime="application/pdf",
+                            type="primary",
+                            use_container_width=True,
+                        )
+                    else:
+                        ga_pdf.caption("🔒 Impressão de PDF restrita.")
 
-            ga2, ga3 = st.columns([2.2, 1.3])
-            op_rem_g = [f"{i + 1} — {g.get('nome', 'Gleba')}" for i, g in enumerate(glebas_salvas)]
-            sel_rem_g = ga2.selectbox("Remover gleba:", [""] + op_rem_g, key="sel_remover_gleba_kml", label_visibility="collapsed")
-            if ga3.button("🗑️ Remover Gleba Selecionada", use_container_width=True):
-                if sel_rem_g:
-                    idx_rem = int(sel_rem_g.split(" — ", 1)[0]) - 1
-                    nova_lista_g = [g for i, g in enumerate(glebas_salvas) if i != idx_rem]
-                    st.session_state["glebas_kml"] = nova_lista_g
-                    sincronizar_anexo_geo()
-                    executar_salvamento_automatico(origem="edicao")
-                    st.rerun()
+                ga2, ga3 = st.columns([2.2, 1.3])
+                op_rem_g = [f"{i + 1} — {g.get('nome', 'Gleba')}" for i, g in enumerate(glebas_salvas)]
+                sel_rem_g = ga2.selectbox("Remover gleba:", [""] + op_rem_g, key="sel_remover_gleba_kml", label_visibility="collapsed")
+                if ga3.button("🗑️ Remover Gleba Selecionada", use_container_width=True):
+                    if sel_rem_g:
+                        idx_rem = int(sel_rem_g.split(" — ", 1)[0]) - 1
+                        nova_lista_g = [g for i, g in enumerate(glebas_salvas) if i != idx_rem]
+                        st.session_state["glebas_kml"] = nova_lista_g
+                        sincronizar_anexo_geo()
+                        executar_salvamento_automatico(origem="edicao")
+                        st.rerun()
 
-    # Checklist de Documentos
-    st.markdown("#### ✅ Checklist de Documentos")
-    chk = st.session_state.get("checklist_docs", {})
-    ck1, ck2, ck3 = st.columns(3)
-    with ck1:
-        st.caption("**PROPONENTE**")
-        for doc_nome in DOCS_PROPONENTE:
-            chave = f"prop_{doc_nome}"
-            wk = f"_w_chk_{chave}"
-            if wk not in st.session_state:
-                st.session_state[wk] = bool(chk.get(chave, False))
-            chk[chave] = st.checkbox(doc_nome, key=wk)
-    with ck2:
-        st.caption("**IMÓVEL**")
-        for doc_nome in DOCS_IMOVEL:
-            chave = f"imov_{doc_nome}"
-            wk = f"_w_chk_{chave}"
-            if wk not in st.session_state:
-                st.session_state[wk] = bool(chk.get(chave, False))
-            chk[chave] = st.checkbox(doc_nome, key=wk)
-        envio_raw = list(listas_cat["TIPO_ENVIO"])
-        if st.session_state["tipo_envio_docs"]:
-            envio_raw.append(st.session_state["tipo_envio_docs"])
-        lista_envio = [""] + ordenar_alfabetico_ptbr(envio_raw)
-        st.selectbox(
-            "Tipo de Envio dos Documentos",
-            lista_envio,
-            key=preparar_widget_lista("tipo_envio_docs", lista_envio),
+        # Checklist de Documentos
+        st.markdown("#### ✅ Checklist de Documentos")
+        chk = st.session_state.get("checklist_docs", {})
+        ck1, ck2, ck3 = st.columns(3)
+        with ck1:
+            st.caption("**PROPONENTE**")
+            for doc_nome in DOCS_PROPONENTE:
+                chave = f"prop_{doc_nome}"
+                wk = f"_w_chk_{chave}"
+                if wk not in st.session_state:
+                    st.session_state[wk] = bool(chk.get(chave, False))
+                chk[chave] = st.checkbox(doc_nome, key=wk)
+        with ck2:
+            st.caption("**IMÓVEL**")
+            for doc_nome in DOCS_IMOVEL:
+                chave = f"imov_{doc_nome}"
+                wk = f"_w_chk_{chave}"
+                if wk not in st.session_state:
+                    st.session_state[wk] = bool(chk.get(chave, False))
+                chk[chave] = st.checkbox(doc_nome, key=wk)
+            envio_raw = list(listas_cat["TIPO_ENVIO"])
+            if st.session_state["tipo_envio_docs"]:
+                envio_raw.append(st.session_state["tipo_envio_docs"])
+            lista_envio = [""] + ordenar_alfabetico_ptbr(envio_raw)
+            st.selectbox(
+                "Tipo de Envio dos Documentos",
+                lista_envio,
+                key=preparar_widget_lista("tipo_envio_docs", lista_envio),
+                on_change=cb_sync_campo,
+                args=("tipo_envio_docs",),
+            )
+            st.text_input(
+                "Data de Envio dos Docs",
+                key=preparar_widget("data_envio_docs"),
+                on_change=cb_sync_campo,
+                args=("data_envio_docs",),
+                placeholder="",
+            )
+        with ck3:
+            st.caption("**COOBRIGADOS**")
+            for doc_nome in DOCS_COOBRIGADOS:
+                chave = f"coob_{doc_nome}"
+                wk = f"_w_chk_{chave}"
+                if wk not in st.session_state:
+                    st.session_state[wk] = bool(chk.get(chave, False))
+                chk[chave] = st.checkbox(doc_nome, key=wk)
+        st.session_state["checklist_docs"] = chk
+
+        # Botão rápido de impressão do Checklist de Documentos (para entregar ao cliente no atendimento)
+        if tem_permissao("gerar_pdf"):
+            sincronizar_widgets_para_estado()
+            d_chk_pdf = montar_dicionario_proposta()
+            nome_arq_chk = re.sub(r"[^A-Za-z0-9_-]+", "_", d_chk_pdf["cliente_nome"] or "CLIENTE").strip("_")
+            pdf_chk_bytes = gerar_pdf_bytes(d_chk_pdf, ["CHECKLIST DE DOCUMENTOS"], empresa_cfg=EMPRESA_ATUAL, taxa_cheia_cfg=TAXA_CHEIA_ATUAL)
+            c_chk_btn, c_chk_info = st.columns([1.6, 2.4])
+            c_chk_btn.download_button(
+                label="🖨️ Baixar / Imprimir Checklist de Documentos (PDF)",
+                data=pdf_chk_bytes,
+                file_name=f"CHECKLIST_DOCUMENTOS_{nome_arq_chk}.pdf",
+                mime="application/pdf",
+                use_container_width=True,
+            )
+            c_chk_info.caption(
+                "💡 Dica: gera uma folha A4 em Preto e Branco pronta para imprimir e entregar ao cliente "
+                "(funciona mesmo em branco ou já com os itens marcados acima)."
+            )
+
+        # MARGEM CRÉDITO PESSOAL E AVALISTAS SEPARADOS
+        st.divider()
+        col_margem, col_aval = st.columns(2)
+
+        with col_margem:
+            st.markdown("#### 💳 Margem Crédito Pessoal e Consórcio")
+            wk_mods = "_w_credito_modalidades"
+            if wk_mods not in st.session_state:
+                st.session_state[wk_mods] = [
+                    m for m in (st.session_state.get("credito_modalidades") or [])
+                    if m in TIPOS_CREDITO_PESSOAL_PADRAO
+                ]
+            st.multiselect(
+                "Modalidade (marca com X no PDF — deixe vazio para marcar à mão na impressão)",
+                options=ordenar_alfabetico_ptbr(TIPOS_CREDITO_PESSOAL_PADRAO),
+                key=wk_mods,
+                on_change=cb_sync_campo,
+                args=("credito_modalidades",),
+                placeholder="Selecione se desejar marcar automaticamente no PDF",
+            )
+            st.text_input(
+                "Valor (R$)",
+                key=preparar_widget_moeda("credito_valor"),
+                on_change=cb_sync_campo,
+                args=("credito_valor", False, True),
+                placeholder="Ex.: R$ 1.200,00",
+            )
+            st.caption("**Consórcio:**")
+            m3, m4 = st.columns(2)
+            m3.text_input(
+                "Valor da Parcela do Consórcio (R$)",
+                key=preparar_widget_moeda("parcela_consorcio"),
+                on_change=cb_sync_campo,
+                args=("parcela_consorcio", False, True),
+                placeholder="Ex.: R$ 850,00",
+            )
+            m4.number_input(
+                "Quantidade de Parcelas do Consórcio",
+                min_value=0,
+                step=1,
+                key=preparar_widget("num_parcelas_consorcio"),
+                on_change=cb_sync_campo,
+                args=("num_parcelas_consorcio",),
+                placeholder="",
+            )
+
+        with col_aval:
+            st.markdown("#### 🤝 Avalistas (Avalista e Cônjuge)")
+            st.text_input("Nome Completo do Avalista", key=preparar_widget("avalista_nome"), on_change=cb_sync_campo, args=("avalista_nome",))
+            st.text_input(
+                "CPF (11 núm.) ou CNPJ (14 núm.) do Avalista",
+                key=preparar_widget("avalista_cpf"),
+                max_chars=18,
+                placeholder="000.000.000-00 ou 00.000.000/0000-00",
+                help="Aceita exclusivamente 11 números (CPF) ou 14 números (CNPJ).",
+                on_change=cb_sync_campo,
+                args=("avalista_cpf", True),
+            )
+            ok_av_ui, msg_av_ui, _ = validar_cpf_cnpj(st.session_state.get("_w_avalista_cpf", ""), permitir_vazio=True)
+            if not ok_av_ui:
+                st.error(f"❌ {msg_av_ui}")
+
+            st.text_input("Nome Completo do Cônjuge do Avalista", key=preparar_widget("conjuge_avalista_nome"), on_change=cb_sync_campo, args=("conjuge_avalista_nome",))
+            st.text_input(
+                "CPF do Cônjuge do Avalista (11 números)",
+                key=preparar_widget("conjuge_avalista_cpf"),
+                max_chars=14,
+                placeholder="000.000.000-00",
+                help="Aceita exclusivamente 11 números (CPF).",
+                on_change=cb_sync_campo,
+                args=("conjuge_avalista_cpf", True, False, False, True),
+            )
+            ok_cj_ui, msg_cj_ui, _ = validar_cpf_cnpj(st.session_state.get("_w_conjuge_avalista_cpf", ""), permitir_vazio=True, somente_cpf=True)
+            if not ok_cj_ui:
+                st.error(f"❌ {msg_cj_ui}")
+
+        # PARECER DA AGÊNCIA BANCÁRIA
+        st.divider()
+        st.markdown("#### 🏦 Parecer da Agência Bancária")
+        st.text_area(
+            "Observações / Parecer da Agência (opcional — deixe em branco para preencher à mão no documento impresso):",
+            key=preparar_widget("parecer_agencia"),
             on_change=cb_sync_campo,
-            args=("tipo_envio_docs",),
+            args=("parecer_agencia",),
+            height=75,
         )
-        st.text_input(
-            "Data de Envio dos Docs",
-            key=preparar_widget("data_envio_docs"),
-            on_change=cb_sync_campo,
-            args=("data_envio_docs",),
-            placeholder="",
-        )
-    with ck3:
-        st.caption("**COOBRIGADOS**")
-        for doc_nome in DOCS_COOBRIGADOS:
-            chave = f"coob_{doc_nome}"
-            wk = f"_w_chk_{chave}"
-            if wk not in st.session_state:
-                st.session_state[wk] = bool(chk.get(chave, False))
-            chk[chave] = st.checkbox(doc_nome, key=wk)
-    st.session_state["checklist_docs"] = chk
 
-    # Botão rápido de impressão do Checklist de Documentos (para entregar ao cliente no atendimento)
-    if tem_permissao("gerar_pdf"):
-        sincronizar_widgets_para_estado()
-        d_chk_pdf = montar_dicionario_proposta()
-        nome_arq_chk = re.sub(r"[^A-Za-z0-9_-]+", "_", d_chk_pdf["cliente_nome"] or "CLIENTE").strip("_")
-        pdf_chk_bytes = gerar_pdf_bytes(d_chk_pdf, ["CHECKLIST DE DOCUMENTOS"], empresa_cfg=EMPRESA_ATUAL, taxa_cheia_cfg=TAXA_CHEIA_ATUAL)
-        c_chk_btn, c_chk_info = st.columns([1.6, 2.4])
-        c_chk_btn.download_button(
-            label="🖨️ Baixar / Imprimir Checklist de Documentos (PDF)",
-            data=pdf_chk_bytes,
-            file_name=f"CHECKLIST_DOCUMENTOS_{nome_arq_chk}.pdf",
-            mime="application/pdf",
+        # OBSERVAÇÃO INTERNA DA EQUIPE (NÃO IMPRESSA NOS PDFs!)
+        st.divider()
+        st.markdown("#### 📝 Observações Internas da Equipe (NÃO sai na impressão)")
+        st.text_area(
+            "Anotações internas de acompanhamento, pendências ou recados entre a equipe (uso exclusivo no sistema — nunca é impresso em nenhum PDF):",
+            key=preparar_widget("observacoes_internas"),
+            on_change=cb_sync_campo,
+            args=("observacoes_internas",),
+            height=85,
+            placeholder="Ex.: Cliente ficou de enviar CCIR atualizado na quinta-feira; gerente solicitou reforço de garantia...",
+        )
+
+
+    with tab_a1_docs:
+        st.subheader("📎 Documentos Anexados & Análise de Enquadramento (Crédito Rural / Bancos)")
+        st.caption(
+            "Anexe os documentos do produtor, do imóvel e dos avalistas diretamente na proposta (PDF ou fotos). "
+            "O sistema verifica automaticamente o enquadramento no **Plano Safra 2026/2027 (MCR)**, a conformidade "
+            "com as **solicitações do banco selecionado** e permite **análise inteligente por IA (Gemini)** dos arquivos."
+        )
+
+        if st.session_state.get("_msg_doc_acao"):
+            tp_md, tx_md = st.session_state["_msg_doc_acao"]
+            if tp_md == "ok":
+                st.success(tx_md)
+            elif tp_md == "warn":
+                st.warning(tx_md)
+            else:
+                st.error(tx_md)
+            st.session_state["_msg_doc_acao"] = None
+
+        pid_doc_atual = st.session_state.get("proposta_id_edicao")
+        d_prop_analise = montar_dicionario_proposta()
+        docs_anexados_atual = listar_documentos_proposta_db(pid_doc_atual, incluir_bytes=False) if pid_doc_atual else []
+
+        with st.container(border=True):
+            st.markdown("#### 📤 Adicionar Documentos à Proposta")
+            if not pid_doc_atual:
+                st.info(
+                    "💡 Para vincular arquivos à proposta, preencha o **Nome** e o **CPF/CNPJ real** na aba "
+                    "**📝 Dados da Proposta & Cliente** e clique abaixo para salvar o cadastro inicial."
+                )
+                if tem_permissao("criar_editar_proposta"):
+                    if st.button("💾 Salvar Proposta Agora para Liberar Anexos", type="primary", key="btn_salvar_antes_doc"):
+                        pid_novo_d = salvar_tudo_no_banco(silencioso=False)
+                        if pid_novo_d:
+                            st.session_state["_msg_doc_acao"] = ("ok", f"✅ Proposta #{pid_novo_d} salva! Agora você já pode anexar os documentos abaixo.")
+                            st.rerun()
+            elif not tem_permissao("criar_editar_proposta"):
+                st.caption("🔒 Seu perfil é Somente Consulta (você pode baixar documentos e consultar as análises abaixo).")
+            else:
+                cats_doc = ["TODAS", "PROPONENTE", "IMOVEL", "COOBRIGADOS", "OPERACAO_BANCO", "OUTROS"]
+                rot_cats = {
+                    "TODAS": "Todas as Categorias",
+                    "PROPONENTE": "Proponente (Produtor / Cônjuge)",
+                    "IMOVEL": "Imóvel Rural (CAR, ITR, CCIR, Matrícula)",
+                    "COOBRIGADOS": "Coobrigados / Avalistas",
+                    "OPERACAO_BANCO": "Operação / Exigências Bancárias",
+                    "OUTROS": "Outros Documentos",
+                }
+                u1, u2 = st.columns([1.2, 2.2])
+                cat_filtro_up = u1.selectbox(
+                    "Filtrar Categoria:",
+                    options=cats_doc,
+                    format_func=lambda k: rot_cats[k],
+                    key="doc_up_cat_filtro",
+                )
+                tipos_filtrados_up = [
+                    k for k, v in CATALOGO_DOCS_ANEXOS.items()
+                    if (cat_filtro_up == "TODAS" or v.get("categoria") == cat_filtro_up)
+                ]
+                tipos_filtrados_up = ordenar_alfabetico_ptbr(tipos_filtrados_up)
+                tipo_doc_up = u2.selectbox(
+                    "Tipo de Documento *",
+                    options=tipos_filtrados_up,
+                    key="doc_up_tipo_sel",
+                )
+                dica_doc_sel = (CATALOGO_DOCS_ANEXOS.get(tipo_doc_up) or {}).get("dica") or ""
+                prazo_doc_sel = (CATALOGO_DOCS_ANEXOS.get(tipo_doc_up) or {}).get("validade_dias")
+                if dica_doc_sel:
+                    prazo_txt = f" • ⏱️ Prazo bancário: até **{prazo_doc_sel} dias**." if prazo_doc_sel else ""
+                    st.caption(f"ℹ️ **O que os bancos conferem:** {dica_doc_sel}{prazo_txt}")
+
+                with st.form("form_upload_docs_proposta", clear_on_submit=True):
+                    arqs_up = st.file_uploader(
+                        "Selecione 1 ou mais arquivos (PDF, JPG, PNG ou WEBP — máx. 10 MB por arquivo):",
+                        type=["pdf", "jpg", "jpeg", "png", "webp"],
+                        accept_multiple_files=True,
+                    )
+                    ud1, ud2, ud3 = st.columns([1.0, 1.0, 2.0])
+                    dt_emi_up = ud1.date_input("Data de Emissão (opcional)", value=None, format="DD/MM/YYYY")
+                    dt_val_up = ud2.date_input("Data de Validade (opcional)", value=None, format="DD/MM/YYYY")
+                    obs_doc_up = ud3.text_input("Observação do documento (opcional)", placeholder="Ex.: Frente e verso / Matrícula atualizada")
+
+                    if st.form_submit_button("📎 Anexar Documento(s) à Proposta", type="primary", use_container_width=True):
+                        if not arqs_up:
+                            st.error("❌ Selecione pelo menos um arquivo PDF ou imagem para anexar.")
+                        else:
+                            qtd_ok = 0
+                            erros_up = []
+                            for arq in arqs_up:
+                                try:
+                                    salvar_documento_proposta_db(
+                                        pid_doc_atual,
+                                        tipo_doc_up,
+                                        arq.name,
+                                        getattr(arq, "type", ""),
+                                        arq.getvalue(),
+                                        data_emissao=dt_emi_up,
+                                        data_validade=dt_val_up,
+                                        observacao=obs_doc_up,
+                                    )
+                                    qtd_ok += 1
+                                except Exception as exc_u:
+                                    erros_up.append(f"{arq.name}: {exc_u}")
+                            if qtd_ok and not erros_up:
+                                st.session_state["_msg_doc_acao"] = ("ok", f"✅ {qtd_ok} arquivo(s) anexado(s) em '{tipo_doc_up}' e marcado(s) automaticamente no Checklist!")
+                                st.rerun()
+                            elif qtd_ok and erros_up:
+                                st.session_state["_msg_doc_acao"] = ("warn", f"⚠️ {qtd_ok} arquivo(s) anexado(s), mas houve erro em: " + "; ".join(erros_up))
+                                st.rerun()
+                            else:
+                                st.error("❌ Não foi possível anexar: " + "; ".join(erros_up))
+
+        resultado_regras = avaliar_enquadramento_e_banco(d_prop_analise, docs_anexados_atual)
+        api_key_gem = obter_chave_api_gemini()
+        analise_salva_prop = d_prop_analise.get("analise_enquadramento") if isinstance(d_prop_analise.get("analise_enquadramento"), dict) else {}
+        parecer_ia_salvo = analise_salva_prop.get("parecer_ia") if isinstance(analise_salva_prop.get("parecer_ia"), dict) else {}
+
+        st.divider()
+        st.markdown("#### 🌾 Verificação de Enquadramento (Crédito Rural — MCR 2026/2027) & Conformidade Bancária")
+
+        mk1, mk2, mk3, mk4 = st.columns(4)
+        mk1.metric("Status Geral", resultado_regras["status_geral"])
+        mk2.metric("Enquadramento MCR", resultado_regras["faixa_mcr_recomendada"])
+        mk3.metric("Compatibilidade Linha", resultado_regras["compatibilidade_linha"])
+        mk4.metric(
+            "Prontidão p/ Banco",
+            f"{resultado_regras['score_prontidao']}%",
+            delta=f"{resultado_regras['total_anexados_exigidos']}/{resultado_regras['total_exigidos_banco']} obrig. anexados",
+        )
+
+        if resultado_regras.get("resumo_mcr"):
+            pct_ag_str = f" | **Receita Agropecuária:** {resultado_regras['pct_agro']:.1f}%".replace(".", ",") if resultado_regras.get("pct_agro") is not None else ""
+            st.info(
+                f"📘 **Critério MCR ({resultado_regras['faixa_mcr_recomendada']}):** {resultado_regras['resumo_mcr']}  \n"
+                f"**Taxas de Referência (Plano Safra 2026/2027):** {resultado_regras['taxas_referencia']}{pct_ag_str}"
+            )
+
+        for al_e in resultado_regras.get("alertas_enquadramento") or []:
+            st.error(f"🚨 **Enquadramento:** {al_e}")
+        for bl_b in resultado_regras.get("bloqueantes") or []:
+            st.error(f"⛔ **Bloqueio Documental:** {bl_b}")
+        for rec_e in resultado_regras.get("recomendacoes") or []:
+            st.warning(f"💡 **Recomendação Técnica:** {rec_e}")
+
+        st.markdown(f"**🏦 Matriz de Exigências — {resultado_regras['banco_exibicao']}**")
+        df_conf_b = pd.DataFrame([
+            {
+                "Documento Exigido": it["documento"],
+                "Categoria": it["categoria"],
+                "Arquivos": it["arquivos"],
+                "Situação": it["situacao"],
+                "Validade / Conferência Bancária": it["detalhe"],
+            }
+            for it in resultado_regras["itens_conformidade"]
+        ])
+        st.dataframe(df_conf_b, use_container_width=True, hide_index=True)
+
+        if resultado_regras.get("observacoes_banco"):
+            with st.expander(f"📋 Regras e Solicitações Específicas de {resultado_regras['banco_exibicao']}", expanded=False):
+                for obs_b in resultado_regras["observacoes_banco"]:
+                    st.markdown(f"- {obs_b}")
+
+        ac1, ac2, ac3, ac4 = st.columns(4)
+
+        if ac1.button(
+            "🤖 Analisar Pendentes (IA)",
+            type="primary",
+            disabled=(not pid_doc_atual) or (not docs_anexados_atual) or (not tem_permissao("criar_editar_proposta")),
             use_container_width=True,
-        )
-        c_chk_info.caption(
-            "💡 Dica: gera uma folha A4 em Preto e Branco pronta para imprimir e entregar ao cliente "
-            "(funciona mesmo em branco ou já com os itens marcados acima)."
-        )
+            help="Analisa automaticamente com a IA Gemini todos os PDFs/fotos anexados que ainda estão PENDENTES.",
+        ):
+            if not api_key_gem:
+                st.error("🔑 Chave da API Gemini não configurada. Adicione `GEMINI_API_KEY` nos Secrets do Streamlit ou configure na Aba 7 (Admin Master).")
+            else:
+                pendentes = [dx for dx in docs_anexados_atual if str(dx.get("status_analise") or "").upper() == "PENDENTE"]
+                alvos = pendentes if pendentes else docs_anexados_atual
+                prog = st.progress(0.0, text="Iniciando análise dos documentos com IA...")
+                oks_ia, errs_ia = 0, []
+                for idx_a, d_meta in enumerate(alvos, start=1):
+                    prog.progress(idx_a / max(len(alvos), 1), text=f"Analisando ({idx_a}/{len(alvos)}): {d_meta['tipo_documento']} — {d_meta['nome_arquivo']}...")
+                    doc_full = obter_documento_completo_db(d_meta["id"])
+                    if not doc_full:
+                        continue
+                    ok_ia, res_ia, err_ia = analisar_documento_gemini(doc_full, d_prop_analise, api_key_gem)
+                    if ok_ia and res_ia:
+                        atualizar_analise_documento_db(d_meta["id"], res_ia["status"], analise_ia_dict=res_ia)
+                        oks_ia += 1
+                    else:
+                        errs_ia.append(f"{d_meta['nome_arquivo']}: {err_ia}")
+                prog.empty()
+                if oks_ia and not errs_ia:
+                    st.session_state["_msg_doc_acao"] = ("ok", f"🤖 {oks_ia} documento(s) analisado(s) com sucesso pela IA!")
+                elif oks_ia:
+                    st.session_state["_msg_doc_acao"] = ("warn", f"⚠️ {oks_ia} documento(s) analisado(s), mas houve aviso em: " + " | ".join(errs_ia[:2]))
+                else:
+                    st.session_state["_msg_doc_acao"] = ("err", "❌ " + (" | ".join(errs_ia[:2]) or "Falha ao analisar documentos."))
+                st.rerun()
 
-    # MARGEM CRÉDITO PESSOAL E AVALISTAS SEPARADOS
-    st.divider()
-    col_margem, col_aval = st.columns(2)
+        if ac2.button(
+            "🧠 Parecer Consolidado (IA)",
+            disabled=(not pid_doc_atual) or (not tem_permissao("criar_editar_proposta")),
+            use_container_width=True,
+            help="Gera um parecer técnico consolidado cruzando os dados da proposta, regras MCR 2026/2027 e todas as análises de documentos.",
+        ):
+            if not api_key_gem:
+                st.error("🔑 Chave da API Gemini não configurada. Adicione `GEMINI_API_KEY` nos Secrets do Streamlit ou configure na Aba 7 (Admin Master).")
+            else:
+                with st.spinner("Gerando parecer técnico consolidado de enquadramento e conformidade bancária..."):
+                    ok_c, res_c, err_c = gerar_parecer_consolidado_ia(d_prop_analise, resultado_regras, docs_anexados_atual, api_key_gem)
+                if ok_c and res_c:
+                    pacote_an = {
+                        "regras": resultado_regras,
+                        "parecer_ia": res_c,
+                        "documentos": [
+                            {
+                                "id": x["id"],
+                                "tipo_documento": x["tipo_documento"],
+                                "nome_arquivo": x["nome_arquivo"],
+                                "status_analise": x["status_analise"],
+                                "observacao": x.get("observacao", ""),
+                                "analise_ia": x.get("analise_ia") or {},
+                            }
+                            for x in docs_anexados_atual
+                        ],
+                    }
+                    salvar_analise_enquadramento_proposta_db(pid_doc_atual, pacote_an)
+                    registrar_auditoria("PARECER_ENQUADRAMENTO_IA", f"Proposta #{pid_doc_atual} | Veredito: {res_c.get('veredito_protocolo')}")
+                    st.session_state["_msg_doc_acao"] = ("ok", "🧠 Parecer técnico consolidado gerado e salvo na proposta!")
+                    st.rerun()
+                else:
+                    st.error(f"❌ {err_c}")
 
-    with col_margem:
-        st.markdown("#### 💳 Margem Crédito Pessoal e Consórcio")
-        wk_mods = "_w_credito_modalidades"
-        if wk_mods not in st.session_state:
-            st.session_state[wk_mods] = [
-                m for m in (st.session_state.get("credito_modalidades") or [])
-                if m in TIPOS_CREDITO_PESSOAL_PADRAO
-            ]
-        st.multiselect(
-            "Modalidade (marca com X no PDF — deixe vazio para marcar à mão na impressão)",
-            options=ordenar_alfabetico_ptbr(TIPOS_CREDITO_PESSOAL_PADRAO),
-            key=wk_mods,
-            on_change=cb_sync_campo,
-            args=("credito_modalidades",),
-            placeholder="Selecione se desejar marcar automaticamente no PDF",
-        )
-        st.text_input(
-            "Valor (R$)",
-            key=preparar_widget_moeda("credito_valor"),
-            on_change=cb_sync_campo,
-            args=("credito_valor", False, True),
-            placeholder="Ex.: R$ 1.200,00",
-        )
-        st.caption("**Consórcio:**")
-        m3, m4 = st.columns(2)
-        m3.text_input(
-            "Valor da Parcela do Consórcio (R$)",
-            key=preparar_widget_moeda("parcela_consorcio"),
-            on_change=cb_sync_campo,
-            args=("parcela_consorcio", False, True),
-            placeholder="Ex.: R$ 850,00",
-        )
-        m4.number_input(
-            "Quantidade de Parcelas do Consórcio",
-            min_value=0,
-            step=1,
-            key=preparar_widget("num_parcelas_consorcio"),
-            on_change=cb_sync_campo,
-            args=("num_parcelas_consorcio",),
-            placeholder="",
-        )
+        d_parecer_pdf = dict(d_prop_analise)
+        d_parecer_pdf["analise_enquadramento"] = {
+            "regras": resultado_regras,
+            "parecer_ia": parecer_ia_salvo,
+            "documentos": [
+                {
+                    "id": x["id"],
+                    "tipo_documento": x["tipo_documento"],
+                    "nome_arquivo": x["nome_arquivo"],
+                    "status_analise": x["status_analise"],
+                    "observacao": x.get("observacao", ""),
+                    "analise_ia": x.get("analise_ia") or {},
+                }
+                for x in docs_anexados_atual
+            ],
+        }
+        nome_slug_doc = re.sub(r"[^A-Za-z0-9_-]+", "_", d_prop_analise.get("cliente_nome") or "PROPOSTA").strip("_") or "PROPOSTA"
+        if tem_permissao("gerar_pdf"):
+            pdf_parecer_bytes = gerar_pdf_bytes(
+                d_parecer_pdf,
+                ["PARECER DE ENQUADRAMENTO E DOCUMENTOS"],
+                empresa_cfg=EMPRESA_ATUAL,
+                taxa_cheia_cfg=TAXA_CHEIA_ATUAL,
+            )
+            ac3.download_button(
+                "🖨️ Parecer (PDF)",
+                data=pdf_parecer_bytes,
+                file_name=f"PARECER_ENQUADRAMENTO_{nome_slug_doc}.pdf",
+                mime="application/pdf",
+                use_container_width=True,
+            )
+        else:
+            ac3.caption("🔒 PDF restrito")
 
-    with col_aval:
-        st.markdown("#### 🤝 Avalistas (Avalista e Cônjuge)")
-        st.text_input("Nome Completo do Avalista", key=preparar_widget("avalista_nome"), on_change=cb_sync_campo, args=("avalista_nome",))
-        st.text_input(
-            "CPF (11 núm.) ou CNPJ (14 núm.) do Avalista",
-            key=preparar_widget("avalista_cpf"),
-            max_chars=18,
-            placeholder="000.000.000-00 ou 00.000.000/0000-00",
-            help="Aceita exclusivamente 11 números (CPF) ou 14 números (CNPJ).",
-            on_change=cb_sync_campo,
-            args=("avalista_cpf", True),
-        )
-        ok_av_ui, msg_av_ui, _ = validar_cpf_cnpj(st.session_state.get("_w_avalista_cpf", ""), permitir_vazio=True)
-        if not ok_av_ui:
-            st.error(f"❌ {msg_av_ui}")
+        if pid_doc_atual and docs_anexados_atual:
+            zip_docs_bytes = gerar_zip_documentos_proposta(pid_doc_atual, d_prop_analise.get("cliente_nome") or "PROPOSTA")
+            ac4.download_button(
+                f"📦 Dossiê (.ZIP) [{len(docs_anexados_atual)}]",
+                data=zip_docs_bytes,
+                file_name=f"DOSSIE_DOCS_PROP_{pid_doc_atual}_{nome_slug_doc}.zip",
+                mime="application/zip",
+                use_container_width=True,
+            )
+        else:
+            ac4.button("📦 Dossiê (.ZIP)", disabled=True, use_container_width=True)
 
-        st.text_input("Nome Completo do Cônjuge do Avalista", key=preparar_widget("conjuge_avalista_nome"), on_change=cb_sync_campo, args=("conjuge_avalista_nome",))
-        st.text_input(
-            "CPF do Cônjuge do Avalista (11 números)",
-            key=preparar_widget("conjuge_avalista_cpf"),
-            max_chars=14,
-            placeholder="000.000.000-00",
-            help="Aceita exclusivamente 11 números (CPF).",
-            on_change=cb_sync_campo,
-            args=("conjuge_avalista_cpf", True, False, False, True),
-        )
-        ok_cj_ui, msg_cj_ui, _ = validar_cpf_cnpj(st.session_state.get("_w_conjuge_avalista_cpf", ""), permitir_vazio=True, somente_cpf=True)
-        if not ok_cj_ui:
-            st.error(f"❌ {msg_cj_ui}")
+        if not api_key_gem:
+            st.caption(
+                "ℹ️ *Dica:* O verificador automático MCR 2026/2027 e o checklist bancário já estão funcionando acima. "
+                "Para ativar a leitura visual dos PDFs e fotos com IA Gemini, adicione `GEMINI_API_KEY = \"sua_chave\"` "
+                "nos **Secrets** do Streamlit Cloud ou cadastre-a em **⚙️ 7. Sistema → 👑 Admins Master & Banco**."
+            )
 
-    # PARECER DA AGÊNCIA BANCÁRIA
-    st.divider()
-    st.markdown("#### 🏦 Parecer da Agência Bancária")
-    st.text_area(
-        "Observações / Parecer da Agência (opcional — deixe em branco para preencher à mão no documento impresso):",
-        key=preparar_widget("parecer_agencia"),
-        on_change=cb_sync_campo,
-        args=("parecer_agencia",),
-        height=75,
-    )
+        if parecer_ia_salvo and (parecer_ia_salvo.get("parecer_enquadramento") or parecer_ia_salvo.get("parecer_bancario")):
+            with st.container(border=True):
+                verd = str(parecer_ia_salvo.get("veredito_protocolo") or "").replace("_", " ")
+                st.markdown(f"#### 🧠 Parecer Técnico Consolidado (IA) — `{verd}`")
+                st.caption(
+                    f"Enquadramento sugerido: **{parecer_ia_salvo.get('enquadramento_final_sugerido', '—')}** | "
+                    f"Modelo: `{parecer_ia_salvo.get('modelo_ia', 'Gemini')}` | Gerado em: {parecer_ia_salvo.get('gerado_em', '')}"
+                )
+                st.markdown(f"**Enquadramento no Crédito Rural (MCR):** {parecer_ia_salvo.get('parecer_enquadramento', '')}")
+                st.markdown(f"**Conformidade Bancária:** {parecer_ia_salvo.get('parecer_bancario', '')}")
+                if parecer_ia_salvo.get("acoes_prioritarias"):
+                    st.markdown("**Ações Prioritárias antes do Protocolo:**")
+                    for ac_p in parecer_ia_salvo["acoes_prioritarias"]:
+                        st.markdown(f"- {ac_p}")
 
-    # OBSERVAÇÃO INTERNA DA EQUIPE (NÃO IMPRESSA NOS PDFs!)
-    st.divider()
-    st.markdown("#### 📝 Observações Internas da Equipe (NÃO sai na impressão)")
-    st.text_area(
-        "Anotações internas de acompanhamento, pendências ou recados entre a equipe (uso exclusivo no sistema — nunca é impresso em nenhum PDF):",
-        key=preparar_widget("observacoes_internas"),
-        on_change=cb_sync_campo,
-        args=("observacoes_internas",),
-        height=85,
-        placeholder="Ex.: Cliente ficou de enviar CCIR atualizado na quinta-feira; gerente solicitou reforço de garantia...",
-    )
+        with st.expander("📲 Mensagem Pronta de Pendências para Enviar no WhatsApp do Produtor", expanded=False):
+            st.caption("Clique no ícone de copiar no canto superior direito da caixa abaixo para colar direto no WhatsApp Business:")
+            st.code(resultado_regras["mensagem_whatsapp"], language="text")
+
+        st.divider()
+        st.markdown(f"#### 📁 Documentos Anexados nesta Proposta ({len(docs_anexados_atual)})")
+        if not docs_anexados_atual:
+            st.info("Nenhum arquivo anexado ainda nesta proposta. Use o painel de envio no topo desta aba.")
+        else:
+            badge_map = {
+                "APROVADO": "🟢 APROVADO",
+                "ALERTA": "🟡 ALERTA",
+                "REPROVADO": "🔴 REPROVADO",
+                "PENDENTE": "⚪ PENDENTE",
+            }
+            for doc_item in docs_anexados_atual:
+                did = doc_item["id"]
+                st_d = str(doc_item.get("status_analise") or "PENDENTE").upper()
+                bdg = badge_map.get(st_d, "⚪ PENDENTE")
+                val_cod, val_msg = verificar_validade_documento(doc_item)
+                val_badge = " | ⛔ VENCIDO" if val_cod == "VENCIDO" else (" | ⚠️ A VENCER" if val_cod == "A_VENCER" else "")
+                tam_kb = max(1, int(round((doc_item.get("tamanho_bytes") or 0) / 1024.0)))
+                dt_env_txt = fmt_dt_brasilia(doc_item.get("enviado_em"))
+                titulo_doc_exp = f"{bdg}{val_badge} — **{doc_item['tipo_documento']}** ({doc_item['nome_arquivo']} • {tam_kb} KB)"
+
+                with st.expander(titulo_doc_exp, expanded=(st_d in ("ALERTA", "REPROVADO") or val_cod == "VENCIDO")):
+                    st.caption(
+                        f"Categoria: **{doc_item.get('categoria', 'OUTROS')}** | Enviado em: **{dt_env_txt}** por `{doc_item.get('enviado_por', '')}` | "
+                        f"Validade: {val_msg}"
+                    )
+
+                    ia_info = doc_item.get("analise_ia") if isinstance(doc_item.get("analise_ia"), dict) else {}
+                    if ia_info and (ia_info.get("resumo") or ia_info.get("documento_identificado")):
+                        st.markdown(
+                            f"**🤖 Análise IA (`{ia_info.get('modelo_ia', 'Gemini')}` em {ia_info.get('analisado_em', '')}):**  \n"
+                            f"- **Documento lido:** {ia_info.get('documento_identificado', '—')} "
+                            f"({'✅ Confere com o tipo' if ia_info.get('corresponde_tipo_selecionado', True) else '⚠️ Tipo divergente!'})  \n"
+                            f"- **Legibilidade:** `{ia_info.get('legibilidade', '—')}` | **Titular confere:** `{ia_info.get('titular_confere', '—')}`"
+                        )
+                        if ia_info.get("resumo"):
+                            st.info(ia_info["resumo"])
+                        if ia_info.get("enquadramento_credito_rural"):
+                            st.markdown(f"**🌾 Impacto no Enquadramento Rural:** {ia_info['enquadramento_credito_rural']}")
+                        if ia_info.get("conformidade_bancaria"):
+                            st.markdown(f"**🏦 Conformidade Bancária:** {ia_info['conformidade_bancaria']}")
+                        if ia_info.get("dados_extraidos"):
+                            itens_ext = " | ".join(f"**{k}:** {v}" for k, v in ia_info["dados_extraidos"].items() if str(v).strip())
+                            if itens_ext:
+                                st.caption(f"📌 **Dados extraídos:** {itens_ext}")
+                        if ia_info.get("pendencias"):
+                            st.warning("**Pendências apontadas na análise:**\n" + "\n".join(f"- {p}" for p in ia_info["pendencias"]))
+
+                    db1, db2, db3, db4 = st.columns([1.2, 1.3, 1.2, 0.9])
+                    doc_full_dl = obter_documento_completo_db(did)
+                    if doc_full_dl:
+                        db1.download_button(
+                            "📥 Baixar Arquivo",
+                            data=doc_full_dl["conteudo_bytes"],
+                            file_name=doc_item["nome_arquivo"],
+                            mime=doc_item.get("mime_type") or "application/octet-stream",
+                            key=f"dl_doc_anexo_{did}",
+                            use_container_width=True,
+                        )
+
+                    if tem_permissao("criar_editar_proposta"):
+                        if db2.button("🤖 Analisar com IA", key=f"btn_ia_doc_{did}", use_container_width=True):
+                            if not api_key_gem:
+                                st.error("🔑 Configure `GEMINI_API_KEY` nos Secrets do Streamlit ou na Aba 7 (Admin Master).")
+                            elif doc_full_dl:
+                                with st.spinner(f"Analisando '{doc_item['nome_arquivo']}' com Gemini..."):
+                                    ok_i, res_i, err_i = analisar_documento_gemini(doc_full_dl, d_prop_analise, api_key_gem)
+                                if ok_i and res_i:
+                                    atualizar_analise_documento_db(did, res_i["status"], analise_ia_dict=res_i)
+                                    st.session_state["_msg_doc_acao"] = ("ok", f"🤖 '{doc_item['nome_arquivo']}' analisado -> Status: {res_i['status']}.")
+                                    st.rerun()
+                                else:
+                                    st.error(f"❌ {err_i}")
+
+                        if doc_full_dl and str(doc_item.get("mime_type") or "").startswith("image/"):
+                            if db3.checkbox("👁️ Visualizar Foto", key=f"chk_prev_img_{did}"):
+                                st.image(doc_full_dl["conteudo_bytes"], caption=doc_item["nome_arquivo"], use_container_width=True)
+
+                        if db4.button("🗑️ Excluir", key=f"btn_del_doc_{did}", use_container_width=True):
+                            excluir_documento_proposta_db(did)
+                            st.session_state["_msg_doc_acao"] = ("ok", f"🗑️ Documento '{doc_item['nome_arquivo']}' removido.")
+                            st.rerun()
+
+                        with st.form(f"form_rev_doc_{did}"):
+                            rv1, rv2, rv3 = st.columns([1.0, 2.2, 0.9])
+                            op_st_m = ["PENDENTE", "APROVADO", "ALERTA", "REPROVADO"]
+                            idx_st_m = op_st_m.index(st_d) if st_d in op_st_m else 0
+                            novo_st_m = rv1.selectbox("Status manual", op_st_m, index=idx_st_m, key=f"sel_st_doc_{did}")
+                            nova_obs_m = rv2.text_input("Observação interna do documento", value=doc_item.get("observacao") or "", key=f"txt_obs_doc_{did}")
+                            rv3.write("")
+                            rv3.write("")
+                            if rv3.form_submit_button("💾 Salvar", use_container_width=True):
+                                atualizar_analise_documento_db(did, novo_st_m, observacao=nova_obs_m)
+                                st.session_state["_msg_doc_acao"] = ("ok", f"✅ Status de '{doc_item['nome_arquivo']}' atualizado para {novo_st_m}.")
+                                st.rerun()
 
     executar_salvamento_automatico(origem="edicao")
     renderizar_rodape_navegacao(
         aba_proxima="🌱 2. Análise Produtiva",
         rotulo_prox="Avançar para 2. Produção",
     )
-
 
 # ----------------------------------------------------------------------------
 # ABA 2: ANÁLISE PRODUTIVA (COM R$ 0,00 E LINHA INTEIRA PARA NOME DA PROPRIEDADE)
@@ -4654,6 +5511,42 @@ elif aba_ativa == "🖨️ 4. Imprimir / PDFs (P&B)":
                 use_container_width=True,
             )
 
+        # Parecer de Enquadramento (MCR 2026/2027) e Conformidade Bancária — impressão sob demanda!
+        docs_a4 = listar_documentos_proposta_db(d_pdf.get("proposta_id"), incluir_bytes=False) if d_pdf.get("proposta_id") else []
+        if docs_a4 or d_pdf.get("analise_enquadramento"):
+            st.divider()
+            regras_a4 = avaliar_enquadramento_e_banco(d_pdf, docs_a4)
+            ae_salvo_a4 = d_pdf.get("analise_enquadramento") if isinstance(d_pdf.get("analise_enquadramento"), dict) else {}
+            d_par_a4 = dict(d_pdf)
+            d_par_a4["analise_enquadramento"] = {
+                "regras": regras_a4,
+                "parecer_ia": ae_salvo_a4.get("parecer_ia") if isinstance(ae_salvo_a4.get("parecer_ia"), dict) else {},
+                "documentos": docs_a4,
+            }
+            st.info(
+                f"🌾 **Parecer de Enquadramento & Documentos:** {regras_a4['status_geral']} | "
+                f"Faixa MCR: **{regras_a4['faixa_mcr_recomendada']}** | Prontidão: **{regras_a4['score_prontidao']}%** "
+                f"({len(docs_a4)} documento(s) anexado(s))."
+            )
+            c_p4_pdf, c_p4_zip = st.columns(2)
+            pdf_par_a4 = gerar_pdf_bytes(d_par_a4, ["PARECER DE ENQUADRAMENTO E DOCUMENTOS"], empresa_cfg=EMPRESA_ATUAL, taxa_cheia_cfg=TAXA_CHEIA_ATUAL)
+            c_p4_pdf.download_button(
+                label="🖨️ Imprimir / Baixar Parecer de Enquadramento & Docs — PDF (P&B)",
+                data=pdf_par_a4,
+                file_name=f"PARECER_ENQUADRAMENTO_{nome_arquivo_base}.pdf",
+                mime="application/pdf",
+                use_container_width=True,
+            )
+            if docs_a4 and d_pdf.get("proposta_id"):
+                zip_a4_bytes = gerar_zip_documentos_proposta(d_pdf["proposta_id"], d_pdf.get("cliente_nome") or "PROPOSTA")
+                c_p4_zip.download_button(
+                    label=f"📦 Baixar Todos os Documentos Anexados (.ZIP) [{len(docs_a4)}]",
+                    data=zip_a4_bytes,
+                    file_name=f"DOSSIE_DOCS_PROP_{d_pdf['proposta_id']}_{nome_arquivo_base}.zip",
+                    mime="application/zip",
+                    use_container_width=True,
+                )
+
         # Anexo Georreferenciado (NÃO entra no pacote padrão — impresso exclusivamente quando solicitado!)
         if d_pdf.get("glebas_kml"):
             st.divider()
@@ -4726,9 +5619,21 @@ elif aba_ativa == "🗂️ 5. Histórico & Cadastros":
         else:
             st.error(txt_mh)
         st.session_state["_msg_hist_acao"] = None
+    ver_todas_sedes = pode_acessar_todas_unidades()
+    sede_u_hist = unidade_usuario_logado()
+
     f1, f2, f3, f4, f5 = st.columns([1.8, 1.2, 1.1, 1.0, 0.75])
     busca_hist = f1.text_input("Filtrar por Nome ou CPF/CNPJ:", placeholder="")
-    sede_hist = f2.selectbox("Filtrar por Sede:", ["TODAS"] + list(SEDES_REGULARIZE.keys()))
+    if ver_todas_sedes:
+        sede_hist = f2.selectbox("Filtrar por Sede:", ["TODAS"] + list(SEDES_REGULARIZE.keys()))
+    else:
+        sede_hist = f2.selectbox(
+            "Unidade / Sede:",
+            [sede_u_hist],
+            disabled=True,
+            help="🔒 Somente Administradores podem visualizar dados das demais unidades do escritório.",
+        )
+
     todas_insts_filtro = set(listas_cat["BANCO"])
     for mp_s in INSTITUICOES_POR_SEDE.values():
         for lst_i in mp_s.values():
@@ -4738,7 +5643,13 @@ elif aba_ativa == "🗂️ 5. Histórico & Cadastros":
     limite_hist = f5.number_input("Máx.", min_value=20, max_value=2000, value=200, step=50)
 
     ver_todos = tem_permissao("ver_historico_todos")
-    if not ver_todos:
+    if not ver_todas_sedes:
+        rot_u_h = (SEDES_REGULARIZE.get(sede_u_hist) or {}).get("rotulo", sede_u_hist)
+        if ver_todos:
+            st.caption(f"🏢 Exibindo propostas da unidade **{rot_u_h}**. O acesso às demais unidades do escritório é exclusivo para Administradores.")
+        else:
+            st.caption(f"🔒 Exibindo apenas as suas propostas na unidade **{rot_u_h}**.")
+    elif not ver_todos:
         st.caption("🔒 Exibindo apenas as propostas criadas pelo seu usuário. (Para ver a equipe toda, solicite autorização ao Administrador).")
 
     sql_hist = text("""
@@ -4752,6 +5663,7 @@ elif aba_ativa == "🗂️ 5. Histórico & Cadastros":
                COALESCE(p.recibo_anexado, '{}'::jsonb) AS recibo_anexado,
                COALESCE(p.glebas_kml, '[]'::jsonb) AS glebas_kml,
                COALESCE(p.geo_anexo, '{}'::jsonb) AS geo_anexo,
+               (SELECT COUNT(*) FROM proposta_documentos pd WHERE pd.proposta_id = p.id) AS qtd_docs,
                COALESCE(p.garantia_real_tipo, '') AS garantia_real_tipo,
                p.criado_por, COALESCE(u_cri.nome, '') AS criado_por_nome, p.criado_em,
                COALESCE(p.atualizado_em, p.criado_em) AS ultima_atualizacao,
@@ -4764,6 +5676,7 @@ elif aba_ativa == "🗂️ 5. Histórico & Cadastros":
         LEFT JOIN usuarios_sistema u_upd
                ON LOWER(u_upd.email) = LOWER(COALESCE(NULLIF(p.atualizado_por, ''), p.criado_por))
         WHERE (:busca = '' OR UPPER(c.nome) LIKE :termo OR p.cliente_cpf_cnpj LIKE :termo_num)
+          AND (:ver_todas_sedes = TRUE OR COALESCE(NULLIF(p.sede_regularize, ''), 'MATRIZ — DIVINO (MG)') = :sede_usuario)
           AND (:sede = 'TODAS' OR COALESCE(NULLIF(p.sede_regularize, ''), 'MATRIZ — DIVINO (MG)') = :sede)
           AND (:banco = 'TODOS' OR p.banco_destino = :banco)
           AND (:status = 'TODAS' OR COALESCE(NULLIF(p.status_proposta, ''), 'EM ANDAMENTO') = :status)
@@ -4779,6 +5692,8 @@ elif aba_ativa == "🗂️ 5. Histórico & Cadastros":
                 "busca": busca_hist.strip(),
                 "termo": f"%{busca_hist.strip().upper()}%",
                 "termo_num": f"%{apenas_digitos(busca_hist) or busca_hist.strip()}%",
+                "ver_todas_sedes": ver_todas_sedes,
+                "sede_usuario": sede_u_hist,
                 "sede": sede_hist,
                 "banco": banco_hist,
                 "status": status_hist,
@@ -4822,11 +5737,14 @@ elif aba_ativa == "🗂️ 5. Histórico & Cadastros":
             else ""
             for gl in df_exibir["glebas_kml"]
         ]
+        df_exibir["docs_fmt"] = df_exibir["qtd_docs"].apply(
+            lambda q: f"📎 {int(q)} doc(s)" if (pd.notna(q) and int(q) > 0) else ""
+        )
 
         pode_ver_faturamento = eh_admin_ou_supervisor()
         if pode_ver_faturamento:
             colunas_hist_exib = [
-                "id", "sede_regularize", "status_fmt", "data_baixa_fmt", "recibo_fmt", "geo_fmt",
+                "id", "sede_regularize", "status_fmt", "data_baixa_fmt", "recibo_fmt", "docs_fmt", "geo_fmt",
                 "data_proposta", "cliente", "cpf_cnpj", "banco", "banco_municipio",
                 "servico", "item", "garantia_real_tipo", "valor_proposto_fmt", "valor_total_os_fmt",
                 "ultima_atualizacao_fmt", "atualizado_por_fmt",
@@ -4835,7 +5753,7 @@ elif aba_ativa == "🗂️ 5. Histórico & Cadastros":
         else:
             # Demais usuários visualizam Status, Data de Baixa, Recibo Anexado e Geo (sem coluna Total OS de faturamento)
             colunas_hist_exib = [
-                "id", "sede_regularize", "status_fmt", "data_baixa_fmt", "recibo_fmt", "geo_fmt",
+                "id", "sede_regularize", "status_fmt", "data_baixa_fmt", "recibo_fmt", "docs_fmt", "geo_fmt",
                 "data_proposta", "cliente", "cpf_cnpj", "banco", "banco_municipio",
                 "servico", "item", "garantia_real_tipo", "valor_proposto_fmt",
                 "ultima_atualizacao_fmt", "atualizado_por_fmt",
@@ -4848,6 +5766,7 @@ elif aba_ativa == "🗂️ 5. Histórico & Cadastros":
             "status_fmt": "Status",
             "data_baixa_fmt": "Data de Baixa",
             "recibo_fmt": "Recibo Anexado",
+            "docs_fmt": "Docs Anexos",
             "geo_fmt": "Geo / KML",
             "data_proposta": "Data",
             "cliente": "Produtor / Cliente",
@@ -5400,7 +6319,9 @@ elif aba_ativa == "🔐 6. Administração (Usuários)" and eh_admin_painel:
     with engine.connect() as conn:
         df_users = pd.read_sql(
             text("""
-                SELECT email, nome, perfil, ativo, permissoes, criado_por, criado_em, atualizado_em, ultimo_acesso
+                SELECT email, nome, perfil, ativo, permissoes,
+                       COALESCE(NULLIF(sede_unidade, ''), 'MATRIZ — DIVINO (MG)') AS sede_unidade,
+                       criado_por, criado_em, atualizado_em, ultimo_acesso
                 FROM usuarios_sistema
                 ORDER BY LOWER(email)
             """),
@@ -5444,6 +6365,7 @@ elif aba_ativa == "🔐 6. Administração (Usuários)" and eh_admin_painel:
             for k in PERMISSOES_DESCRICAO.keys()
             if (eh_m or ru["perfil"] == "ADMIN" or p_dict.get(k, False))
         ]
+        sede_u_reg = normalizar_sede_unidade(ru.get("sede_unidade"))
         registros_u.append({
             "email": email_u,
             "nome": ru["nome"] or email_u.split("@")[0].title(),
@@ -5452,6 +6374,7 @@ elif aba_ativa == "🔐 6. Administração (Usuários)" and eh_admin_painel:
             "ativo": esta_ativo,
             "online": esta_online,
             "ultimo_acesso_txt": ult_txt,
+            "sede_unidade": sede_u_reg,
             "perms_resumo": ", ".join(perms_ativas) if perms_ativas else "Nenhuma",
         })
 
@@ -5530,9 +6453,14 @@ elif aba_ativa == "🔐 6. Administração (Usuários)" and eh_admin_painel:
                 badge_presenca = "🟢 **Online agora**" if r["online"] else f"⚪ Acesso: {r['ultimo_acesso_txt']}"
                 c_usr.markdown(f"**{r['nome']}**  \n`{r['email']}`  \n{badge_presenca}")
 
-                # 3. Perfil
+                # 3. Perfil + Unidade / Escopo de Acesso
                 rot_p = "👑 ADMIN MASTER" if r["eh_master"] else f"🛡️ {r['perfil']}"
-                c_prf.markdown(f"**{rot_p}**")
+                rot_sede_r = (SEDES_REGULARIZE.get(r["sede_unidade"]) or {}).get("rotulo", r["sede_unidade"])
+                if r["eh_master"] or r["perfil"] == "ADMIN":
+                    badge_unid = f"🌐 Todas as unidades  \n*(Base: {rot_sede_r})*"
+                else:
+                    badge_unid = f"🏢 {rot_sede_r}"
+                c_prf.markdown(f"**{rot_p}**  \n{badge_unid}")
 
                 # 4. Autorizações resumidas
                 c_prm.caption(r["perms_resumo"])
@@ -5574,6 +6502,12 @@ elif aba_ativa == "🔐 6. Administração (Usuários)" and eh_admin_painel:
         with st.form("form_adm_add_usuario", clear_on_submit=True):
             novo_nome_u = st.text_input("Nome completo do usuário *")
             novo_email_u = st.text_input("E-mail de acesso *").strip().lower()
+            nova_sede_u = st.selectbox(
+                "🏢 Unidade / Sede do Usuário *",
+                options=list(SEDES_REGULARIZE.keys()),
+                format_func=lambda k: SEDES_REGULARIZE[k]["rotulo"],
+                help="Define qual unidade este colaborador pode acessar. Perfis ADMIN têm acesso a todas as unidades automaticamente.",
+            )
             nova_senha_u = st.text_input("Senha inicial do usuário *", type="password")
             nova_senha_u2 = st.text_input("Confirmar senha inicial *", type="password")
 
@@ -5635,9 +6569,9 @@ elif aba_ativa == "🔐 6. Administração (Usuários)" and eh_admin_painel:
                             conn.execute(
                                 text("""
                                     INSERT INTO usuarios_sistema (
-                                        email, nome, senha_hash, perfil, ativo, permissoes, criado_por
+                                        email, nome, senha_hash, perfil, ativo, permissoes, sede_unidade, criado_por
                                     ) VALUES (
-                                        :e, :n, :sh, :perf, TRUE, CAST(:perms AS jsonb), :cp
+                                        :e, :n, :sh, :perf, TRUE, CAST(:perms AS jsonb), :sede_u, :cp
                                     )
                                 """),
                                 {
@@ -5646,6 +6580,7 @@ elif aba_ativa == "🔐 6. Administração (Usuários)" and eh_admin_painel:
                                     "sh": gerar_hash_senha(nova_senha_u),
                                     "perf": perfil_novo,
                                     "perms": json.dumps(perms_finais, ensure_ascii=False),
+                                    "sede_u": nova_sede_u,
                                     "cp": usuario_atual,
                                 },
                             )
@@ -5657,7 +6592,7 @@ elif aba_ativa == "🔐 6. Administração (Usuários)" and eh_admin_painel:
                                 usuario_atual,
                                 origem="Criação de usuário",
                             )
-                            registrar_auditoria("CRIAR_USUARIO", f"{novo_email_u} | Perfil: {perfil_novo}")
+                            registrar_auditoria("CRIAR_USUARIO", f"{novo_email_u} | Perfil: {perfil_novo} | Unidade: {nova_sede_u}")
                             st.session_state["_msg_admin_acao"] = ("ok", f"✅ Usuário '{novo_nome_u.strip()}' ({novo_email_u}) criado com sucesso!")
                             st.rerun()
 
@@ -5706,8 +6641,19 @@ elif aba_ativa == "🔐 6. Administração (Usuários)" and eh_admin_painel:
                     else dict(u_edit["permissoes"])
                 )
 
-                with st.form(f"form_adm_edit_u_{email_sel}_{u_edit['ativo']}"):
+                with st.form(f"form_adm_edit_u_{email_sel}_{u_edit['ativo']}_{u_edit['sede_unidade']}"):
                     edit_nome = st.text_input("Nome do usuário", value=u_edit["nome"], key=f"adm_ed_nome_{email_sel}")
+                    op_sedes_ed = list(SEDES_REGULARIZE.keys())
+                    idx_sede_u = op_sedes_ed.index(u_edit["sede_unidade"]) if u_edit["sede_unidade"] in op_sedes_ed else 0
+                    edit_sede_u = st.selectbox(
+                        "🏢 Unidade / Sede do Usuário",
+                        options=op_sedes_ed,
+                        index=idx_sede_u,
+                        format_func=lambda k: SEDES_REGULARIZE[k]["rotulo"],
+                        disabled=eh_sel_admin_restrito,
+                        key=f"adm_ed_sede_{email_sel}_{u_edit['sede_unidade']}",
+                        help="Usuários comuns (Atendente, Supervisor, Consulta, Personalizado) visualizam somente os dados da unidade escolhida. Admins acessam todas as unidades.",
+                    )
                     edit_ativo = st.checkbox(
                         "Usuário ATIVO (desmarque para bloquear o login)",
                         value=True if eh_sel_master else u_edit["ativo"],
@@ -5781,6 +6727,7 @@ elif aba_ativa == "🔐 6. Administração (Usuários)" and eh_admin_painel:
                                                 perfil = :perf,
                                                 ativo = :at,
                                                 permissoes = CAST(:perms AS jsonb),
+                                                sede_unidade = :sede_u,
                                                 atualizado_em = NOW()
                                             WHERE LOWER(email) = :e
                                         """),
@@ -5790,6 +6737,7 @@ elif aba_ativa == "🔐 6. Administração (Usuários)" and eh_admin_painel:
                                             "perf": perfil_gravar,
                                             "at": ativo_gravar,
                                             "perms": json.dumps(perms_gravar, ensure_ascii=False),
+                                            "sede_u": edit_sede_u,
                                             "e": email_sel.lower(),
                                         },
                                     )
@@ -5809,6 +6757,7 @@ elif aba_ativa == "🔐 6. Administração (Usuários)" and eh_admin_painel:
                                                 perfil = :perf,
                                                 ativo = :at,
                                                 permissoes = CAST(:perms AS jsonb),
+                                                sede_unidade = :sede_u,
                                                 atualizado_em = NOW()
                                             WHERE LOWER(email) = :e
                                         """),
@@ -5817,11 +6766,12 @@ elif aba_ativa == "🔐 6. Administração (Usuários)" and eh_admin_painel:
                                             "perf": perfil_gravar,
                                             "at": ativo_gravar,
                                             "perms": json.dumps(perms_gravar, ensure_ascii=False),
+                                            "sede_u": edit_sede_u,
                                             "e": email_sel.lower(),
                                         },
                                     )
                             limpar_cache_form_admin_usuario(email_sel)
-                            registrar_auditoria("EDITAR_USUARIO", f"{email_sel} | Perfil: {perfil_gravar} | Ativo: {ativo_gravar}" + (" | Senha redefinida" if edit_nova_senha else ""))
+                            registrar_auditoria("EDITAR_USUARIO", f"{email_sel} | Perfil: {perfil_gravar} | Unidade: {edit_sede_u} | Ativo: {ativo_gravar}" + (" | Senha redefinida" if edit_nova_senha else ""))
                             st.session_state["_msg_admin_acao"] = ("ok", f"✅ Dados e autorizações de '{email_sel}' atualizados com sucesso!")
                             st.rerun()
 
@@ -5999,6 +6949,12 @@ elif aba_ativa == "⚙️ 7. Configurações do Sistema":
                 value=bool(SISTEMA_ATUAL.get("auto_save_padrao", True)),
                 disabled=not master_liberado,
             )
+            restringir_unid_cfg = st.checkbox(
+                "🏢 Isolamento de Unidades: somente Admins (Master e Operacional) têm acesso aos dados das demais unidades do escritório",
+                value=bool(SISTEMA_ATUAL.get("restringir_dados_por_unidade", True)),
+                disabled=not master_liberado,
+                help="Ativado por padrão: cada usuário não-Admin visualiza e edita apenas os clientes, propostas, histórico e recibos da sua própria unidade/sede.",
+            )
 
             st.divider()
             st.markdown("**Faixas de Honorários da Ordem de Serviço (Taxas Finais em %):**")
@@ -6049,6 +7005,7 @@ elif aba_ativa == "⚙️ 7. Configurações do Sistema":
                     "mensagem_manutencao": msg_manut.strip() or CONFIG_SISTEMA_PADRAO["mensagem_manutencao"],
                     "aviso_equipe": aviso_eq.strip(),
                     "minutos_online": int(min_online),
+                    "restringir_dados_por_unidade": bool(restringir_unid_cfg),
                 }
                 novas_faixas_json = {}
                 for kf, pct_val in faixas_editadas.items():
@@ -6072,7 +7029,7 @@ elif aba_ativa == "⚙️ 7. Configurações do Sistema":
                     "sistema",
                     novo_sis,
                     "EDITAR_PARAMETROS_SISTEMA",
-                    f"Taxa cheia: {taxa_cheia_pct:.2f}% | Manutenção: {modo_manut} | Auto-save padrão: {auto_save_def}",
+                    f"Taxa cheia: {taxa_cheia_pct:.2f}% | Manutenção: {modo_manut} | Auto-save: {auto_save_def} | Isolamento unidades: {restringir_unid_cfg}",
                 )
                 salvar_configuracao_sistema(
                     "faixas_honorarios",
@@ -6347,16 +7304,54 @@ elif aba_ativa == "⚙️ 7. Configurações do Sistema":
                 tot_propostas = conn.execute(text("SELECT COUNT(*) FROM propostas")).scalar() or 0
                 tot_contab = conn.execute(text("SELECT COUNT(*) FROM contabilidades")).scalar() or 0
                 tot_usrs = conn.execute(text("SELECT COUNT(*) FROM usuarios_sistema")).scalar() or 0
+                tot_docs_db = conn.execute(text("SELECT COUNT(*) FROM proposta_documentos")).scalar() or 0
                 tot_aud = conn.execute(text("SELECT COUNT(*) FROM auditoria_sistema")).scalar() or 0
-            b1, b2, b3, b4, b5, b6 = st.columns(6)
+            b1, b2, b3, b4, b5, b6, b7 = st.columns(7)
             b1.metric("Clientes", tot_cli)
             b2.metric("Propriedades", tot_prop_r)
             b3.metric("Propostas", tot_propostas)
-            b4.metric("Contabilidades", tot_contab)
-            b5.metric("Usuários", tot_usrs)
-            b6.metric("Logs Auditoria", tot_aud)
+            b4.metric("Docs Anexos", tot_docs_db)
+            b5.metric("Contabilidades", tot_contab)
+            b6.metric("Usuários", tot_usrs)
+            b7.metric("Auditoria", tot_aud)
         except Exception as exc_db:
             st.warning(f"Não foi possível consultar as estatísticas do banco: {exc_db}")
+
+        st.divider()
+        st.markdown("#### 🤖 Chave da API Gemini (Análise Inteligente de PDFs e Fotos)")
+        tem_key_sec = bool(str(st.secrets.get("GEMINI_API_KEY") or "").strip())
+        tem_key_db = bool(str((SISTEMA_ATUAL or {}).get("gemini_api_key_cofre") or "").strip())
+        if tem_key_sec:
+            st.success("✅ **API Gemini ativa via Streamlit Secrets (`GEMINI_API_KEY`).** A equipe já pode usar a análise por IA na Aba 1.")
+        elif tem_key_db:
+            st.success("✅ **API Gemini ativa (chave salva criptografada no banco pelo Admin Master).** A equipe já pode usar a análise por IA na Aba 1.")
+        else:
+            st.info(
+                "ℹ️ A verificação por regras oficiais MCR 2026/2027 funciona sem chave. Para ativar a **leitura de PDFs e fotos com IA Gemini**, "
+                "salve sua chave do Google AI Studio abaixo (armazenada criptografada) ou adicione `GEMINI_API_KEY` nos Secrets do Streamlit."
+            )
+        with st.form("form_cfg_gemini_key_master", clear_on_submit=True):
+            gk_in = st.text_input(
+                "Chave da API Gemini (Google AI Studio — começa com AIza...)",
+                type="password",
+                disabled=not master_liberado,
+                placeholder="Cole a chave da API Gemini aqui",
+            )
+            cg1, cg2 = st.columns(2)
+            btn_save_gk = cg1.form_submit_button("💾 Salvar Chave Criptografada", type="primary", disabled=not master_liberado, use_container_width=True)
+            btn_rem_gk = cg2.form_submit_button("🗑️ Remover Chave Salva", disabled=(not master_liberado) or (not tem_key_db), use_container_width=True)
+            if btn_save_gk:
+                if len(gk_in.strip()) < 15:
+                    st.error("❌ Informe uma chave de API Gemini válida.")
+                else:
+                    tok_gk = criptografar_senha_cofre(gk_in.strip())
+                    salvar_configuracao_sistema("gemini_api_key_cofre", {"token": tok_gk}, "CONFIGURAR_GEMINI_API", "Chave da API Gemini salva criptografada")
+                    st.session_state["_msg_cfg_master"] = ("ok", "✅ Chave da API Gemini salva com criptografia! Análise por IA ativada.")
+                    st.rerun()
+            if btn_rem_gk:
+                salvar_configuracao_sistema("gemini_api_key_cofre", {"token": ""}, "REMOVER_GEMINI_API", "Chave da API Gemini removida")
+                st.session_state["_msg_cfg_master"] = ("ok", "🗑️ Chave da API Gemini removida do banco.")
+                st.rerun()
 
         st.divider()
         with st.expander("♻️ Restaurar Configurações Padrão de Fábrica (não apaga clientes nem propostas)"):

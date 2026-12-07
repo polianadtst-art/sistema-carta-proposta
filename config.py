@@ -1,5 +1,5 @@
 # ============================================================================
-# ARQUIVO: config.py (Versão 29.0 — Regularize Assessoria Rural)
+# ARQUIVO: config.py (Versão 31.0 — Regularize Assessoria Rural)
 # O QUE ESTE ARQUIVO FAZ:
 #   Centraliza TODAS as configurações da Regularize Assessoria Rural com
 #   todas as listas selecionáveis organizadas em ORDEM ALFABÉTICA (A–Z, PT-BR):
@@ -749,13 +749,14 @@ CONFIG_SISTEMA_PADRAO = {
     'mensagem_manutencao': 'Sistema em manutenção programada pela administração. Tente novamente em alguns minutos.',
     'aviso_equipe': '',
     'minutos_online': 10,
+    'restringir_dados_por_unidade': True,
 }
 
 PERMISSOES_DESCRICAO = {
     'criar_editar_proposta': 'Criar e editar propostas / clientes / análise produtiva',
     'aplicar_desconto_os': 'Conceder desconto na Ordem de Serviço (visível exclusivamente para Admin e Supervisor)',
     'gerar_pdf': 'Gerar e baixar PDFs (pacotes bancários, documentos avulsos e checklist)',
-    'ver_historico_todos': 'Ver propostas de TODA a equipe no Histórico (desmarcado = vê apenas as próprias)',
+    'ver_historico_todos': 'Ver propostas de toda a equipe da sua unidade no Histórico (demais unidades: somente Admins)',
     'editar_proposta_outros': 'Abrir e editar propostas criadas por outros atendentes',
     'exportar_excel': 'Exportar histórico de propostas para Excel (.xlsx)',
     'cadastrar_contabilidade': 'Cadastrar novas contabilidades parceiras',
@@ -764,7 +765,7 @@ PERMISSOES_DESCRICAO = {
 
 PERFIS_AUTORIZACAO = {
     'ADMIN': {
-        'rotulo': 'Administrador Operacional (Gerencia equipe; NÃO altera Configurações do Sistema)',
+        'rotulo': 'Administrador Operacional (Acessa todas as unidades e gerencia equipe; NÃO altera Config. do Sistema)',
         'permissoes': {
             'criar_editar_proposta': True,
             'aplicar_desconto_os': True,
@@ -816,7 +817,7 @@ PERFIS_AUTORIZACAO = {
         },
     },
     'SUPERVISOR': {
-        'rotulo': 'Supervisor / Gerente (Tudo operacional, exceto gerenciar usuários e sistema)',
+        'rotulo': 'Supervisor / Gerente da Unidade (Tudo operacional na sua unidade; sem acesso às demais unidades)',
         'permissoes': {
             'criar_editar_proposta': True,
             'aplicar_desconto_os': True,
@@ -1043,5 +1044,372 @@ INSTITUICOES_POR_MUNICIPIO_100KM_VARGINHA = {
 INSTITUICOES_POR_SEDE = {
     'POÇOS DE CALDAS (MG)': INSTITUICOES_POR_MUNICIPIO_100KM_POCOS_DE_CALDAS,
     'VARGINHA (MG)': INSTITUICOES_POR_MUNICIPIO_100KM_VARGINHA,
+}
+
+
+# ============================================================================
+# 12. CATÁLOGO DE DOCUMENTOS ANEXÁVEIS, REGRAS MCR (PLANO SAFRA 2026/2027)
+#     E EXIGÊNCIAS POR INSTITUIÇÃO FINANCEIRA
+# ============================================================================
+CATALOGO_DOCS_ANEXOS = {
+    # --- PROPONENTE ---
+    'Identidade ou CNH': {
+        'categoria': 'PROPONENTE',
+        'checklist_key': 'prop_Identidade ou CNH',
+        'validade_dias': None,
+        'dica': 'Documento oficial com foto, legível (frente e verso), CPF visível e dentro da validade.',
+    },
+    'Comp. de endereço (atual)': {
+        'categoria': 'PROPONENTE',
+        'checklist_key': 'prop_Comp. de endereço (atual)',
+        'validade_dias': 90,
+        'dica': 'Conta de luz (CEMIG), água, telefone ou declaração emitida há no máximo 90 dias.',
+    },
+    'Cartão do Produtor': {
+        'categoria': 'PROPONENTE',
+        'checklist_key': 'prop_Cartão do Produtor',
+        'validade_dias': None,
+        'dica': 'Inscrição Estadual de Produtor Rural ativa em MG (SEF/MG) com dados da propriedade.',
+    },
+    'IRPF': {
+        'categoria': 'PROPONENTE',
+        'checklist_key': 'prop_IRPF',
+        'validade_dias': 365,
+        'dica': 'Declaração completa do último exercício + Recibo de Entrega + Anexo da Atividade Rural.',
+    },
+    'Guias (NF da Cultura)': {
+        'categoria': 'PROPONENTE',
+        'checklist_key': 'prop_Guias (NF da Cultura)',
+        'validade_dias': 365,
+        'dica': 'Notas Fiscais de Produtor / Guias de comercialização da safra para comprovar Renda Bruta Agropecuária.',
+    },
+    'Orçamento do bem': {
+        'categoria': 'PROPONENTE',
+        'checklist_key': 'prop_Orçamento do bem',
+        'validade_dias': 60,
+        'dica': 'Orçamento formal (com CNPJ do fornecedor, descrição técnica, valor unitário/total e validade) — obrigatório em Investimento.',
+    },
+    'CAF/DAP (Pronaf)': {
+        'categoria': 'PROPONENTE',
+        'checklist_key': 'prop_CAF/DAP (Pronaf)',
+        'validade_dias': None,
+        'dica': 'Cadastro Nacional da Agricultura Familiar (CAF) ATIVO e dentro da validade — obrigatório para PRONAF.',
+    },
+    'Cert. Casamento': {
+        'categoria': 'PROPONENTE',
+        'checklist_key': 'prop_Cert. Casamento',
+        'validade_dias': None,
+        'dica': 'Certidão de Casamento ou Escritura de União Estável (regime de bens visível).',
+    },
+    'Identidade/CNH Cônjuge': {
+        'categoria': 'PROPONENTE',
+        'checklist_key': 'prop_Identidade/CNH Cônjuge',
+        'validade_dias': None,
+        'dica': 'RG ou CNH legível do cônjuge/companheiro(a), obrigatória quando casado ou em união estável.',
+    },
+    'Contrato (Arrendamento, Parceria ou Comodato)': {
+        'categoria': 'PROPONENTE',
+        'checklist_key': 'prop_Contrato (Arrendamento, Parceria ou Comodato)',
+        'validade_dias': None,
+        'dica': 'Contrato vigente com prazo superior ao vencimento da operação, área definida, matrícula e firmas reconhecidas/registro.',
+    },
+    # --- IMÓVEL ---
+    'CAR': {
+        'categoria': 'IMOVEL',
+        'checklist_key': 'imov_CAR',
+        'validade_dias': None,
+        'dica': 'Recibo de Inscrição no CAR (SICAR) ATIVO, sem embargos ambientais, sobreposição em TI/UC ou desmatamento irregular (Res. CMN 5.193/2024).',
+    },
+    'ITR': {
+        'categoria': 'IMOVEL',
+        'checklist_key': 'imov_ITR',
+        'validade_dias': 365,
+        'dica': 'DIAC/DIAT e Recibo de Entrega do último exercício + CIB/NIRF e situação regular.',
+    },
+    'CCIR': {
+        'categoria': 'IMOVEL',
+        'checklist_key': 'imov_CCIR',
+        'validade_dias': 365,
+        'dica': 'Certificado de Cadastro de Imóvel Rural (INCRA) do exercício vigente com taxa quitada.',
+    },
+    'Certidão de Inteiro Teor (atual)': {
+        'categoria': 'IMOVEL',
+        'checklist_key': 'imov_Certidão de Inteiro Teor (atual)',
+        'validade_dias': 30,
+        'dica': 'Matrícula atualizada do Cartório de Registro de Imóveis (emitida há no máximo 30 dias) com certidão de ônus reais.',
+    },
+    # --- COOBRIGADOS / AVALISTAS ---
+    'Avalista — Identidade ou CNH': {
+        'categoria': 'COOBRIGADOS',
+        'checklist_key': 'coob_Identidade ou CNH',
+        'validade_dias': None,
+        'dica': 'Documento oficial com foto e CPF legível do Avalista.',
+    },
+    'Avalista — Identidade/CNH Cônjuge': {
+        'categoria': 'COOBRIGADOS',
+        'checklist_key': 'coob_Identidade/CNH Cônjuge',
+        'validade_dias': None,
+        'dica': 'RG ou CNH legível do Cônjuge do Avalista (obrigatória para outorga uxória quando casado).',
+    },
+    'Avalista — Certidão de Casamento': {
+        'categoria': 'COOBRIGADOS',
+        'checklist_key': 'coob_Certidão de Casamento',
+        'validade_dias': None,
+        'dica': 'Certidão de Casamento do Avalista com regime de bens.',
+    },
+    'Avalista — Comp. Endereço (atual)': {
+        'categoria': 'COOBRIGADOS',
+        'checklist_key': 'coob_Comp. Endereço (atual)',
+        'validade_dias': 90,
+        'dica': 'Comprovante de residência recente (até 90 dias) do Avalista.',
+    },
+    # --- OPERAÇÃO / EXIGÊNCIAS COMPLEMENTARES DOS BANCOS ---
+    'CND Federal / ITR (Receita Federal)': {
+        'categoria': 'OPERACAO_BANCO',
+        'checklist_key': '',
+        'validade_dias': 180,
+        'dica': 'Certidão Negativa de Débitos Relativos a Tributos Federais ou CND do Imóvel Rural (ITR) válida.',
+    },
+    'Levantamento Patrimonial / Balanço': {
+        'categoria': 'OPERACAO_BANCO',
+        'checklist_key': '',
+        'validade_dias': 180,
+        'dica': 'Exigido especialmente pelo Banco do Brasil (PRONAMP / Empresarial) e cooperativas para operações de maior porte.',
+    },
+    'Análise de Solo / Recomendação Agronômica': {
+        'categoria': 'OPERACAO_BANCO',
+        'checklist_key': '',
+        'validade_dias': 730,
+        'dica': 'Laudo de análise de solo para justificar correção, adubação e custeio agrícola.',
+    },
+    'Projeto Técnico / Planilha de Custos': {
+        'categoria': 'OPERACAO_BANCO',
+        'checklist_key': '',
+        'validade_dias': 90,
+        'dica': 'Projeto técnico agronômico ou plano simples assinado por responsável técnico (exigido em investimento/reforma).',
+    },
+    'Licença ou Dispensa Ambiental / Outorga': {
+        'categoria': 'OPERACAO_BANCO',
+        'checklist_key': '',
+        'validade_dias': None,
+        'dica': 'Licença ambiental, dispensa (SEMAD/MG) ou outorga de uso de água quando exigida para irrigação/construção.',
+    },
+    'Declaração / Comprovante de Renda Agropecuária (80%)': {
+        'categoria': 'OPERACAO_BANCO',
+        'checklist_key': '',
+        'validade_dias': 180,
+        'dica': 'Declaração/comprovação de que no mínimo 80% da renda bruta anual advém da atividade agropecuária (exigência MCR para PRONAMP).',
+    },
+    'Formulários / Autorizações Bancárias Assinadas (SCR/SICOR)': {
+        'categoria': 'OPERACAO_BANCO',
+        'checklist_key': '',
+        'validade_dias': 60,
+        'dica': 'Autorizações de consulta ao BACEN/SCR, SICOR, Termo Sicoob/BNDES ou Invest Caixa assinados.',
+    },
+    'Outro Documento Complementar': {
+        'categoria': 'OUTROS',
+        'checklist_key': '',
+        'validade_dias': None,
+        'dica': 'Qualquer documento adicional solicitado pela agência ou cooperativa.',
+    },
+}
+
+# Regras oficiais de enquadramento — Plano Safra 2026/2027 (Manual de Crédito Rural — MCR)
+REGRAS_ENQUADRAMENTO_MCR_2026_2027 = {
+    'PRONAF': {
+        'nome': 'PRONAF — Agricultura Familiar',
+        'rba_max': 500000.00,
+        'pct_agro_min': 50.0,
+        'exige_caf_dap': True,
+        'taxas_ref': '0,5% a 7,5% a.a. (Plano Safra 2026/2027)',
+        'resumo_mcr': 'Renda Bruta Familiar Anual até R$ 500.000,00, CAF/DAP ativa, até 4 módulos fiscais e mão de obra predominantemente familiar (MCR 10-2).',
+    },
+    'PRONAMP': {
+        'nome': 'PRONAMP — Médio Produtor Rural',
+        'rba_max': 3500000.00,
+        'pct_agro_min': 80.0,
+        'exige_caf_dap': False,
+        'taxas_ref': 'Até 9,0% a.a. custeio/investimento; Moderfrota Pronamp 11,5% a.a. (Plano Safra 2026/2027)',
+        'resumo_mcr': 'Renda Bruta Agropecuária Anual até R$ 3.500.000,00 com mínimo de 80% da renda originária da atividade agropecuária (MCR 8-1).',
+    },
+    'DEMAIS PRODUTORES': {
+        'nome': 'Demais Produtores — Empresarial / Grande Porte',
+        'rba_max': None,
+        'pct_agro_min': 0.0,
+        'exige_caf_dap': False,
+        'taxas_ref': 'Custeio Empresarial 12,5% a.a.; PCA 8%–9,5%; RenovAgro 8,5%–9,5%; Moderfrota 12,5%; Inovagro/Proirriga 11,5% a.a.',
+        'resumo_mcr': 'Produtores com Renda Bruta Anual acima de R$ 3.500.000,00 ou que não atendem ao critério de 80% de renda agropecuária do PRONAMP.',
+    },
+}
+
+# Exigências documentais específicas por instituição financeira
+EXIGENCIAS_BANCOS_CREDITO_RURAL = {
+    'BANCO DO BRASIL': {
+        'nome_exib': 'Banco do Brasil',
+        'docs_base': [
+            'Identidade ou CNH',
+            'Comp. de endereço (atual)',
+            'Cartão do Produtor',
+            'IRPF',
+            'Guias (NF da Cultura)',
+            'CAR',
+            'ITR',
+            'CCIR',
+            'Certidão de Inteiro Teor (atual)',
+        ],
+        'docs_pronaf': ['CAF/DAP (Pronaf)'],
+        'docs_pronamp': ['Levantamento Patrimonial / Balanço', 'Declaração / Comprovante de Renda Agropecuária (80%)'],
+        'docs_investimento': ['Orçamento do bem', 'Projeto Técnico / Planilha de Custos'],
+        'docs_nao_proprietario': ['Contrato (Arrendamento, Parceria ou Comodato)'],
+        'docs_avalista': ['Avalista — Identidade ou CNH', 'Avalista — Comp. Endereço (atual)'],
+        'observacoes': [
+            'Exige Autorização SCR/BACEN e SICOR assinados para Proponente, Avalista e Cônjuge.',
+            'Matrícula (Certidão de Inteiro Teor) com validade máxima de 30 dias.',
+            'No PRONAMP e Demais Produtores, o BB costuma exigir Levantamento Patrimonial atualizado e comprovação de ≥ 80% de renda agropecuária.',
+            'CAR ativo e sem sobreposição/embargo obrigatório (Res. CMN 5.193/2024).',
+        ],
+    },
+    'SICOOB': {
+        'nome_exib': 'Sicoob (Cooperativas Regionais)',
+        'docs_base': [
+            'Identidade ou CNH',
+            'Comp. de endereço (atual)',
+            'Cartão do Produtor',
+            'IRPF',
+            'Guias (NF da Cultura)',
+            'CAR',
+            'ITR',
+            'CCIR',
+            'Certidão de Inteiro Teor (atual)',
+        ],
+        'docs_pronaf': ['CAF/DAP (Pronaf)'],
+        'docs_pronamp': ['Declaração / Comprovante de Renda Agropecuária (80%)'],
+        'docs_investimento': ['Orçamento do bem', 'Projeto Técnico / Planilha de Custos'],
+        'docs_nao_proprietario': ['Contrato (Arrendamento, Parceria ou Comodato)'],
+        'docs_avalista': ['Avalista — Identidade ou CNH', 'Avalista — Comp. Endereço (atual)'],
+        'observacoes': [
+            'Exige Consulta BACEN/SCR, Autorização de Compartilhamento e Termo Sicoob assinados.',
+            'Operações com recursos BNDES exigem Declaração de Inexistência de Impedimento BNDES (Sicoob BNDES).',
+            'Para PRONAMP ou Moderfrota PRONAMP, exige declaração formal de mínimo de 80% de renda agropecuária.',
+            'Matrícula atualizada (≤ 30 dias) e CAR/CCIR/ITR regulares.',
+        ],
+    },
+    'CRESOL': {
+        'nome_exib': 'Cresol',
+        'docs_base': [
+            'Identidade ou CNH',
+            'Comp. de endereço (atual)',
+            'Cartão do Produtor',
+            'Guias (NF da Cultura)',
+            'CAR',
+            'ITR',
+            'CCIR',
+            'Certidão de Inteiro Teor (atual)',
+        ],
+        'docs_pronaf': ['CAF/DAP (Pronaf)'],
+        'docs_pronamp': ['IRPF', 'Declaração / Comprovante de Renda Agropecuária (80%)'],
+        'docs_investimento': ['Orçamento do bem', 'Projeto Técnico / Planilha de Custos'],
+        'docs_nao_proprietario': ['Contrato (Arrendamento, Parceria ou Comodato)'],
+        'docs_avalista': ['Avalista — Identidade ou CNH', 'Avalista — Comp. Endereço (atual)'],
+        'observacoes': [
+            'Exige Autorização de Consulta BACEN/SCR e Compartilhamento Cresol assinados.',
+            'Forte conferência da CAF/DAP ativa no PRONAF (verificar validade e renda familiar declarada).',
+            'CAR regular, CCIR quitado e matrícula atualizada (≤ 30 dias).',
+        ],
+    },
+    'CAIXA': {
+        'nome_exib': 'Caixa Econômica Federal',
+        'docs_base': [
+            'Identidade ou CNH',
+            'Comp. de endereço (atual)',
+            'Cartão do Produtor',
+            'IRPF',
+            'Guias (NF da Cultura)',
+            'CAR',
+            'ITR',
+            'CCIR',
+            'Certidão de Inteiro Teor (atual)',
+            'CND Federal / ITR (Receita Federal)',
+        ],
+        'docs_pronaf': ['CAF/DAP (Pronaf)'],
+        'docs_pronamp': ['Declaração / Comprovante de Renda Agropecuária (80%)'],
+        'docs_investimento': ['Orçamento do bem', 'Projeto Técnico / Planilha de Custos'],
+        'docs_nao_proprietario': ['Contrato (Arrendamento, Parceria ou Comodato)'],
+        'docs_avalista': ['Avalista — Identidade ou CNH', 'Avalista — Comp. Endereço (atual)'],
+        'observacoes': [
+            'Exige Autorização Caixa, formulário Invest Caixa (para investimentos) e CND Federal / ITR regular.',
+            'Matrícula atualizada (≤ 30 dias) e comprovante de endereço recente (≤ 90 dias).',
+            'CAR ativo e regularidade ambiental obrigatória (Res. CMN 5.193/2024).',
+        ],
+    },
+    'BRADESCO': {
+        'nome_exib': 'Banco Bradesco',
+        'docs_base': [
+            'Identidade ou CNH',
+            'Comp. de endereço (atual)',
+            'Cartão do Produtor',
+            'IRPF',
+            'Guias (NF da Cultura)',
+            'CAR',
+            'ITR',
+            'CCIR',
+            'Certidão de Inteiro Teor (atual)',
+        ],
+        'docs_pronaf': ['CAF/DAP (Pronaf)'],
+        'docs_pronamp': ['Declaração / Comprovante de Renda Agropecuária (80%)'],
+        'docs_investimento': ['Orçamento do bem', 'Projeto Técnico / Planilha de Custos'],
+        'docs_nao_proprietario': ['Contrato (Arrendamento, Parceria ou Comodato)'],
+        'docs_avalista': ['Avalista — Identidade ou CNH', 'Avalista — Comp. Endereço (atual)'],
+        'observacoes': [
+            'Exige Termo Bradesco e Autorização de Compartilhamento assinados.',
+            'Matrícula atualizada (≤ 30 dias), IRPF completo com Anexo da Atividade Rural e CAR regular.',
+        ],
+    },
+    'SICREDI': {
+        'nome_exib': 'Sicredi',
+        'docs_base': [
+            'Identidade ou CNH',
+            'Comp. de endereço (atual)',
+            'Cartão do Produtor',
+            'IRPF',
+            'Guias (NF da Cultura)',
+            'CAR',
+            'ITR',
+            'CCIR',
+            'Certidão de Inteiro Teor (atual)',
+        ],
+        'docs_pronaf': ['CAF/DAP (Pronaf)'],
+        'docs_pronamp': ['Declaração / Comprovante de Renda Agropecuária (80%)'],
+        'docs_investimento': ['Orçamento do bem', 'Projeto Técnico / Planilha de Custos'],
+        'docs_nao_proprietario': ['Contrato (Arrendamento, Parceria ou Comodato)'],
+        'docs_avalista': ['Avalista — Identidade ou CNH', 'Avalista — Comp. Endereço (atual)'],
+        'observacoes': [
+            'Exige cadastro de associado atualizado, consulta SCR/SICOR, matrícula ≤ 30 dias e CAR ativo.',
+            'Comprovação de renda agropecuária via IRPF e Notas Fiscais de Produtor.',
+        ],
+    },
+    'PADRAO': {
+        'nome_exib': 'Instituição Financeira (Padrão MCR)',
+        'docs_base': [
+            'Identidade ou CNH',
+            'Comp. de endereço (atual)',
+            'Cartão do Produtor',
+            'IRPF',
+            'Guias (NF da Cultura)',
+            'CAR',
+            'ITR',
+            'CCIR',
+            'Certidão de Inteiro Teor (atual)',
+        ],
+        'docs_pronaf': ['CAF/DAP (Pronaf)'],
+        'docs_pronamp': ['Declaração / Comprovante de Renda Agropecuária (80%)'],
+        'docs_investimento': ['Orçamento do bem', 'Projeto Técnico / Planilha de Custos'],
+        'docs_nao_proprietario': ['Contrato (Arrendamento, Parceria ou Comodato)'],
+        'docs_avalista': ['Avalista — Identidade ou CNH', 'Avalista — Comp. Endereço (atual)'],
+        'observacoes': [
+            'Aplica os critérios padrão do Manual de Crédito Rural (MCR — Plano Safra 2026/2027) e Res. CMN 5.193/2024.',
+            'Matrícula atualizada (≤ 30 dias), comprovante de residência (≤ 90 dias), CAR ativo, CCIR e ITR em dia.',
+        ],
+    },
 }
 

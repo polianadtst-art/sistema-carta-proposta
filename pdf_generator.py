@@ -1,5 +1,5 @@
 # ============================================================================
-# ARQUIVO: pdf_generator.py (Versão 29.0 — Regularize Assessoria Rural)
+# ARQUIVO: pdf_generator.py (Versão 31.0 — Regularize Assessoria Rural)
 # O QUE ESTE ARQUIVO FAZ:
 #   Gera TODOS os 23 documentos oficiais em PDF (100% Preto e Branco):
 #   - Margens confortáveis (1,4 cm nas laterais e 1,3 cm no topo/rodapé)
@@ -15,6 +15,7 @@
 import base64
 import io
 import math
+import re
 import threading
 from datetime import date, datetime
 from xml.sax.saxutils import escape
@@ -1947,6 +1948,168 @@ def doc_croqui_georreferenciado(d, est):
 
 
 # ============================================================================
+# 5E. PARECER TÉCNICO DE ENQUADRAMENTO (MCR 2026/2027) E CONFORMIDADE BANCÁRIA
+#     Gerado sob demanda a partir dos documentos anexados e análise técnica/IA.
+# ============================================================================
+def doc_parecer_enquadramento(d, est):
+    W = LARGURA_UTIL
+    analise = d.get("analise_enquadramento") if isinstance(d.get("analise_enquadramento"), dict) else {}
+    regras = analise.get("regras") if isinstance(analise.get("regras"), dict) else {}
+    ia_cons = analise.get("parecer_ia") if isinstance(analise.get("parecer_ia"), dict) else {}
+    docs_lista = analise.get("documentos") if isinstance(analise.get("documentos"), list) else []
+
+    pid = d.get("proposta_id") or ""
+    subtit = (
+        "Plano Safra 2026/2027 (MCR) & Conformidade Bancária"
+        + (f" — Proposta #{pid}" if pid else "")
+        + (f" | Gerado em {safe(regras.get('gerado_em'))}" if regras.get("gerado_em") else "")
+    )
+    story_p = []
+    story_p.extend(bloco_cabecalho_planilha("PARECER DE ENQUADRAMENTO E ANÁLISE DOCUMENTAL", est, subtit))
+    story_p.append(Spacer(1, 5))
+
+    banco_txt = safe(d.get("banco_destino") or regras.get("banco_exibicao"))
+    mun_b = safe(d.get("banco_municipio"))
+    banco_full = f"{banco_txt} — {mun_b}" if (banco_txt and mun_b) else (banco_txt or mun_b)
+    story_p.append(faixa_secao("IDENTIFICAÇÃO DO PROPONENTE E DA OPERAÇÃO", est))
+    story_p.append(tabela_pb([
+        [
+            Paragraph(f"<b>Produtor / Proponente:</b> {safe(d.get('cliente_nome'))}", est["normal"]),
+            Paragraph(f"<b>CPF/CNPJ:</b> {fmt_doc(d.get('cliente_cpf'))}", est["normal"]),
+        ],
+        [
+            Paragraph(f"<b>Banco / Cooperativa:</b> {banco_full}", est["normal"]),
+            Paragraph(f"<b>Vínculo com Imóvel:</b> {safe(d.get('tipo_cliente'))}", est["normal"]),
+        ],
+        [
+            Paragraph(f"<b>Linha / Serviço:</b> {safe(d.get('tipo_servico'))}", est["compacto"]),
+            Paragraph(f"<b>Item / Cultura:</b> {safe(d.get('item_financiado'))} {('(' + safe(d.get('cultura')) + ')') if safe(d.get('cultura')) else ''}", est["compacto"]),
+        ],
+        [
+            Paragraph(f"<b>Valor Proposto:</b> <b>{fmt_moeda(d.get('valor_proposto'))}</b>", est["normal"]),
+            Paragraph(f"<b>Renda Bruta Anual:</b> <b>{fmt_moeda(regras.get('rba') or d.get('renda_bruta_anual'))}</b>", est["normal"]),
+        ],
+    ], [10.6 * cm, 7.6 * cm], est, pad_v=3.0))
+    story_p.append(Spacer(1, 5))
+
+    status_limpo = re.sub(r"[^\w\sÀ-ÿ/%()-]", "", str(regras.get("status_geral") or "EM ANÁLISE")).strip()
+    pct_agro = regras.get("pct_agro")
+    pct_agro_txt = f"{float(pct_agro):.1f}%".replace(".", ",") if pct_agro is not None else "Não calculado"
+    score_p = int(regras.get("score_prontidao") or 0)
+
+    story_p.append(faixa_secao("ENQUADRAMENTO NO CRÉDITO RURAL (MCR — PLANO SAFRA 2026/2027)", est))
+    story_p.append(tabela_pb([
+        [
+            Paragraph(f"<b>Faixa MCR Recomendada:</b> <b>{safe(regras.get('faixa_mcr_recomendada') or 'A DEFINIR')}</b>", est["normal"]),
+            Paragraph(f"<b>Compatibilidade da Linha:</b> <b>{safe(regras.get('compatibilidade_linha') or '—')}</b>", est["normal"]),
+        ],
+        [
+            Paragraph(f"<b>Índice de Prontidão Bancária:</b> <b>{score_p}%</b> ({safe(status_limpo)})", est["normal"]),
+            Paragraph(f"<b>Receita Agropecuária (%):</b> {pct_agro_txt}", est["normal"]),
+        ],
+        [
+            Paragraph(f"<b>Critério MCR:</b> {safe(regras.get('resumo_mcr') or 'Conferir limites do Plano Safra 2026/2027.')}", est["compacto"]),
+            Paragraph(f"<b>Taxas de Referência:</b> {safe(regras.get('taxas_referencia') or 'Conforme MCR vigente')}", est["compacto"]),
+        ],
+    ], [9.8 * cm, 8.4 * cm], est, pad_v=3.0))
+
+    alertas = list(regras.get("alertas_enquadramento") or []) + list(regras.get("bloqueantes") or [])
+    if alertas:
+        story_p.append(Spacer(1, 3))
+        txt_al = "<br/>".join(f"• {safe(a)}" for a in alertas)
+        story_p.append(tabela_pb([[Paragraph(f"<b>ALERTAS CRÍTICOS E DIVERGÊNCIAS:</b><br/>{txt_al}", est["compacto"])]], [W], est, pad_v=3.5))
+
+    itens_conf = list(regras.get("itens_conformidade") or [])
+    if itens_conf:
+        story_p.append(Spacer(1, 5))
+        story_p.append(faixa_secao(f"CONFORMIDADE COM AS SOLICITAÇÕES DO BANCO ({safe(regras.get('banco_exibicao') or banco_txt).upper()})", est))
+        linhas_c = [[
+            Paragraph("<b>Documento Exigido</b>", est["normal_bold"]),
+            Paragraph("<b>Arquivos</b>", est["centro_bold"]),
+            Paragraph("<b>Situação</b>", est["centro_bold"]),
+            Paragraph("<b>Validade / Observação</b>", est["normal_bold"]),
+        ]]
+        for it in itens_conf:
+            sit_limpa = re.sub(r"[^\w\sÀ-ÿ/%()-]", "", str(it.get("situacao") or "")).strip()
+            linhas_c.append([
+                Paragraph(safe(it.get("documento")), est["compacto"]),
+                Paragraph(safe(it.get("arquivos")), est["centro"]),
+                Paragraph(f"<b>{safe(sit_limpa)}</b>", est["centro"]),
+                Paragraph(safe(it.get("detalhe")), est["compacto"]),
+            ])
+        t_conf = Table(linhas_c, colWidths=[5.1 * cm, 2.0 * cm, 4.1 * cm, 7.0 * cm], repeatRows=1)
+        t_conf.setStyle(TableStyle([
+            ("GRID", (0, 0), (-1, -1), 0.45, est["cor_borda"]),
+            ("BACKGROUND", (0, 0), (-1, 0), est["cor_faixa"]),
+            ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+            ("LEFTPADDING", (0, 0), (-1, -1), 3.5),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 3.5),
+            ("TOPPADDING", (0, 0), (-1, -1), 2.5),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 2.5),
+            ("TEXTCOLOR", (0, 0), (-1, -1), colors.black),
+        ]))
+        story_p.append(t_conf)
+
+    if docs_lista:
+        story_p.append(Spacer(1, 5))
+        story_p.append(faixa_secao(f"DOCUMENTOS ANEXADOS À PROPOSTA ({len(docs_lista)} ARQUIVO(S))", est))
+        linhas_d = [[
+            Paragraph("<b>Tipo / Arquivo</b>", est["normal_bold"]),
+            Paragraph("<b>Status</b>", est["centro_bold"]),
+            Paragraph("<b>Parecer da Análise</b>", est["normal_bold"]),
+        ]]
+        for doc_i in docs_lista:
+            ia_d = doc_i.get("analise_ia") if isinstance(doc_i.get("analise_ia"), dict) else {}
+            resumo_d = safe(ia_d.get("resumo") or doc_i.get("observacao") or "Arquivo anexado (aguardando análise detalhada).")
+            pends_d = ia_d.get("pendencias") or []
+            if pends_d:
+                resumo_d += "<br/><b>Pendências:</b> " + "; ".join(safe(x) for x in pends_d)
+            linhas_d.append([
+                Paragraph(f"<b>{safe(doc_i.get('tipo_documento'))}</b><br/>{safe(doc_i.get('nome_arquivo'))}", est["compacto"]),
+                Paragraph(f"<b>{safe(doc_i.get('status_analise') or 'PENDENTE')}</b>", est["centro"]),
+                Paragraph(resumo_d, est["compacto"]),
+            ])
+        t_docs_p = Table(linhas_d, colWidths=[5.4 * cm, 2.5 * cm, 10.3 * cm], repeatRows=1)
+        t_docs_p.setStyle(TableStyle([
+            ("GRID", (0, 0), (-1, -1), 0.45, est["cor_borda"]),
+            ("BACKGROUND", (0, 0), (-1, 0), est["cor_faixa"]),
+            ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+            ("LEFTPADDING", (0, 0), (-1, -1), 3.5),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 3.5),
+            ("TOPPADDING", (0, 0), (-1, -1), 2.5),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 2.5),
+            ("TEXTCOLOR", (0, 0), (-1, -1), colors.black),
+        ]))
+        story_p.append(t_docs_p)
+
+    if ia_cons and (ia_cons.get("parecer_enquadramento") or ia_cons.get("parecer_bancario")):
+        story_p.append(Spacer(1, 5))
+        story_p.append(faixa_secao("PARECER TÉCNICO CONSOLIDADO (ANÁLISE INTELIGENTE)", est))
+        acoes_txt = "<br/>".join(f"• {safe(a)}" for a in (ia_cons.get("acoes_prioritarias") or []))
+        html_cons = (
+            f"<b>Veredito de Protocolo:</b> {safe(str(ia_cons.get('veredito_protocolo') or '').replace('_', ' '))} "
+            f"&nbsp;|&nbsp; <b>Enquadramento Sugerido:</b> {safe(ia_cons.get('enquadramento_final_sugerido'))}<br/><br/>"
+            f"<b>Enquadramento Rural:</b> {safe(ia_cons.get('parecer_enquadramento'))}<br/><br/>"
+            f"<b>Conformidade Bancária:</b> {safe(ia_cons.get('parecer_bancario'))}"
+            + (f"<br/><br/><b>Ações Prioritárias antes do Protocolo:</b><br/>{acoes_txt}" if acoes_txt else "")
+        )
+        story_p.append(tabela_pb([[Paragraph(html_cons, est["justificado_compacto"])]], [W], est, pad_v=4.0))
+
+    story_p.append(Spacer(1, 10))
+    loc = safe(d.get("local_emissao")) or EMPRESA["cidade_padrao"]
+    dt_ext = fmt_data_extenso(d.get("data_proposta"))
+    story_p.append(Paragraph(f"{loc}, {dt_ext}.", est["direita"]))
+    story_p.append(Spacer(1, 6))
+    story_p.append(Paragraph(
+        f"________________________________________________<br/>"
+        f"<b>{safe(EMPRESA['razao_social'])}</b> — CNPJ: {safe(EMPRESA['cnpj'])}<br/>"
+        f"Assessoria Técnica e Crédito Rural | {safe(EMPRESA['telefones'])}",
+        est["centro"],
+    ))
+    return story_p
+
+
+# ============================================================================
 # 6 a 23. FORMULÁRIOS BANCÁRIOS (MARGENS CONFORTÁVEIS E DISTRIBUIÇÃO EQUILIBRADA)
 # ============================================================================
 def doc_autorizacao_compartilhamento(d, est, banco_nome, parceira_txt):
@@ -2322,6 +2485,8 @@ def _gerar_pdf_bytes_interno(dados_proposta, lista_documentos):
             story.extend(doc_recibo_pagamento(dados_proposta, est))
         elif nome_doc == "CROQUI GEORREFERENCIADO":
             story.extend(doc_croqui_georreferenciado(dados_proposta, est))
+        elif nome_doc == "PARECER DE ENQUADRAMENTO E DOCUMENTOS":
+            story.extend(doc_parecer_enquadramento(dados_proposta, est))
         elif nome_doc == "SICOOB BNDES":
             story.extend(doc_sicoob_bndes(dados_proposta, est))
         elif nome_doc == "AUTORIZAÇÃO SICOOB":

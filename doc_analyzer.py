@@ -1,0 +1,678 @@
+# ============================================================================
+# ARQUIVO: doc_analyzer.py (Versão 31.0 — Regularize Assessoria Rural)
+# O QUE ESTE ARQUIVO FAZ:
+#   1. Prepara e valida uploads de documentos (PDF, JPG, PNG, WEBP) para o banco.
+#   2. Executa o Motor Técnico de Enquadramento no Crédito Rural (Plano Safra
+#      2026/2027 — MCR: PRONAF, PRONAMP e Demais Produtores) e de Conformidade
+#      com as Solicitações Bancárias (BB, Sicoob, Cresol, Caixa, Bradesco,
+#      Sicredi e demais bancos) — funciona 100% mesmo sem chave de API!
+#   3. Integra análise inteligente multimodal (PDFs e Imagens) via API Gemini
+#      (REST nativo, zero dependências extras, fallback automático entre
+#      modelos para evitar erros 404/429/503).
+# ============================================================================
+
+import base64
+import io
+import json
+import os
+import re
+import time
+import unicodedata
+import urllib.error
+import urllib.request
+from datetime import date, datetime
+
+from PIL import Image
+
+from config import (
+    CATALOGO_DOCS_ANEXOS,
+    EXIGENCIAS_BANCOS_CREDITO_RURAL,
+    PALAVRAS_CHAVE_GLEBA_KML,
+    REGRAS_ENQUADRAMENTO_MCR_2026_2027,
+)
+from pdf_generator import fmt_doc, fmt_moeda, parse_moeda_br
+
+GEMINI_MODELOS_FALLBACK = [
+    "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
+    "gemini-2.0-flash",
+]
+
+TAMANHO_MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MB por arquivo
+
+
+def _norm_txt(texto):
+    n = unicodedata.normalize("NFKD", str(texto or "").upper())
+    return "".join(c for c in n if not unicodedata.combining(c)).strip()
+
+
+def _parse_data_flex(valor):
+    if not valor:
+        return None
+    if isinstance(valor, date) and not isinstance(valor, datetime):
+        return valor
+    if isinstance(valor, datetime):
+        return valor.date()
+    s = str(valor).strip()
+    for fmt in ("%Y-%m-%d", "%d/%m/%Y", "%Y/%m/%d"):
+        try:
+            return datetime.strptime(s[:10], fmt).date()
+        except ValueError:
+            pass
+    return None
+
+
+def detectar_familia_banco(banco_destino):
+    """Mapeia o nome completo da instituição (ex.: 'SICOOB (Agrocredi)') para a chave do banco."""
+    b = _norm_txt(banco_destino)
+    if not b:
+        return "PADRAO"
+    if "BRASIL" in b or b == "BB":
+        return "BANCO DO BRASIL"
+    if "SICOOB" in b:
+        return "SICOOB"
+    if "CRESOL" in b:
+        return "CRESOL"
+    if "CAIXA" in b or "CEF" in b:
+        return "CAIXA"
+    if "BRADESCO" in b:
+        return "BRADESCO"
+    if "SICREDI" in b:
+        return "SICREDI"
+    return "PADRAO"
+
+
+def detectar_linha_selecionada(tipo_servico):
+    """Identifica o programa principal (PRONAF, PRONAMP, DEMAIS PRODUTORES ou OUTROS) a partir da linha escolhida."""
+    s = _norm_txt(tipo_servico)
+    if not s:
+        return ""
+    if "PRONAF" in s:
+        return "PRONAF"
+    if "PRONAMP" in s:
+        return "PRONAMP"
+    if any(k in s for k in ("EMPRESARIAL", "MODERFROTA", "INOVAGRO", "PCA", "RENOVAGRO", "PROIRRIGA", "PROCAP", "MODERAGRO", "CUSTEIO", "INVESTIMENTO", "COMERCIALIZACAO", "CPR", "FUNCAFE")):
+        return "DEMAIS PRODUTORES"
+    return "OUTROS"
+
+
+def eh_operacao_investimento(tipo_servico="", item_financiado=""):
+    t = _norm_txt(f"{tipo_servico} {item_financiado}")
+    return any(
+        k in t
+        for k in (
+            "INVESTIMENTO", "MAQUINA", "TRATOR", "IMPLEMENTO", "EQUIPAMENTO",
+            "CONSTRUCAO", "GALPAO", "TERREIRO", "IRRIGACAO", "REFORMA",
+            "PLANTIO", "FORMACAO", "MODERFROTA", "INOVAGRO", "PCA", "RENOVAGRO",
+            "PROIRRIGA", "ENERGIA SOLAR", "BENFEITORIA", "VEICULO", "AQUISICAO",
+        )
+    )
+
+
+def preparar_arquivo_para_upload(nome_arquivo, mime_type, raw_bytes):
+    """
+    Valida formato/tamanho e otimiza imagens muito grandes (> 2,5 MB) preservando
+    legibilidade para armazenamento ágil no PostgreSQL e leitura pela IA.
+    """
+    if not raw_bytes:
+        raise ValueError("Arquivo vazio.")
+
+    ext = os.path.splitext(str(nome_arquivo or "").lower())[1]
+    mime_map = {
+        ".pdf": "application/pdf",
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".png": "image/png",
+        ".webp": "image/webp",
+    }
+    mime_norm = mime_map.get(ext) or str(mime_type or "application/octet-stream").lower()
+    if mime_norm not in ("application/pdf", "image/jpeg", "image/png", "image/webp"):
+        raise ValueError("Formato não suportado. Envie arquivos PDF, JPG, PNG ou WEBP.")
+
+    dados_finais = bytes(raw_bytes)
+    if mime_norm.startswith("image/") and len(dados_finais) > int(2.5 * 1024 * 1024):
+        try:
+            img = Image.open(io.BytesIO(dados_finais))
+            if img.mode in ("RGBA", "P"):
+                img = img.convert("RGB")
+            max_lado = 2200
+            if max(img.size) > max_lado:
+                img.thumbnail((max_lado, max_lado), Image.LANCZOS)
+            buf = io.BytesIO()
+            img.save(buf, format="JPEG", quality=84, optimize=True)
+            otimizado = buf.getvalue()
+            if len(otimizado) < len(dados_finais):
+                dados_finais = otimizado
+                mime_norm = "image/jpeg"
+        except Exception:
+            pass
+
+    if len(dados_finais) > TAMANHO_MAX_UPLOAD_BYTES:
+        mb = len(dados_finais) / (1024 * 1024)
+        raise ValueError(f"Arquivo muito grande ({mb:.1f} MB). O limite por documento é de 10 MB.")
+
+    return mime_norm, dados_finais
+
+
+def verificar_validade_documento(doc):
+    """
+    Avalia validade documental com base na data_validade explícita ou no prazo máximo
+    bancário após data_emissao (ex.: 30 dias para Certidão de Inteiro Teor; 90 dias para Endereço).
+    Retorna (situacao_validade, mensagem_detalhe).
+    """
+    hoje = date.today()
+    tipo = doc.get("tipo_documento") or ""
+    cfg_doc = CATALOGO_DOCS_ANEXOS.get(tipo) or {}
+    prazo_dias = cfg_doc.get("validade_dias")
+
+    dt_val = _parse_data_flex(doc.get("data_validade"))
+    dt_emi = _parse_data_flex(doc.get("data_emissao"))
+
+    ia = doc.get("analise_ia") if isinstance(doc.get("analise_ia"), dict) else {}
+    if not dt_val and ia.get("data_validade_detectada"):
+        dt_val = _parse_data_flex(ia.get("data_validade_detectada"))
+    if not dt_emi and ia.get("data_emissao_detectada"):
+        dt_emi = _parse_data_flex(ia.get("data_emissao_detectada"))
+
+    if dt_val:
+        dias_rest = (dt_val - hoje).days
+        if dias_rest < 0:
+            return "VENCIDO", f"Vencido em {dt_val.strftime('%d/%m/%Y')} ({abs(dias_rest)} dia(s) atrás)."
+        if dias_rest <= 15:
+            return "A_VENCER", f"Vence em breve: {dt_val.strftime('%d/%m/%Y')} ({dias_rest} dia(s))."
+        return "VALIDO", f"Válido até {dt_val.strftime('%d/%m/%Y')}."
+
+    if dt_emi and prazo_dias:
+        idade = (hoje - dt_emi).days
+        if idade > prazo_dias:
+            return "VENCIDO", f"Emitido em {dt_emi.strftime('%d/%m/%Y')} ({idade} dias — banco exige até {prazo_dias} dias)."
+        rest = prazo_dias - idade
+        if rest <= 7:
+            return "A_VENCER", f"Emitido em {dt_emi.strftime('%d/%m/%Y')} (restam {rest} dia(s) no prazo de {prazo_dias} dias)."
+        return "VALIDO", f"Emitido em {dt_emi.strftime('%d/%m/%Y')} (dentro do prazo de {prazo_dias} dias)."
+
+    if prazo_dias:
+        return "SEM_DATA", f"Sem data informada (conferir prazo bancário de até {prazo_dias} dias)."
+    return "OK", "Sem restrição fixa de vencimento."
+
+
+def avaliar_enquadramento_e_banco(dados_proposta, docs_anexados):
+    """
+    MOTOR TÉCNICO DETERMINÍSTICO (MCR — PLANO SAFRA 2026/2027 + CONFORMIDADE BANCÁRIA).
+    """
+    d = dados_proposta or {}
+    docs = list(docs_anexados or [])
+    chk = d.get("checklist_docs") if isinstance(d.get("checklist_docs"), dict) else {}
+
+    banco_raw = str(d.get("banco_destino") or "").strip()
+    fam_banco = detectar_familia_banco(banco_raw)
+    cfg_banco = EXIGENCIAS_BANCOS_CREDITO_RURAL.get(fam_banco, EXIGENCIAS_BANCOS_CREDITO_RURAL["PADRAO"])
+
+    tipo_serv = str(d.get("tipo_servico") or "").strip()
+    item_fin = str(d.get("item_financiado") or "").strip()
+    cultura = str(d.get("cultura") or "").strip()
+    tipo_cli = _norm_txt(d.get("tipo_cliente"))
+    val_prop = parse_moeda_br(d.get("valor_proposto")) or 0.0
+    rba = parse_moeda_br(d.get("renda_bruta_anual")) or 0.0
+    vendas_agro = parse_moeda_br(d.get("soma_vendas_2026")) or 0.0
+    rendas_ext = parse_moeda_br(d.get("soma_rendas_extras")) or 0.0
+    if rba <= 0 and (vendas_agro > 0 or rendas_ext > 0):
+        rba = round(vendas_agro + rendas_ext, 2)
+
+    pct_agro = round((vendas_agro / rba) * 100.0, 1) if (rba > 0 and vendas_agro > 0) else None
+
+    linha_escolhida = detectar_linha_selecionada(tipo_serv)
+    eh_invest = eh_operacao_investimento(tipo_serv, item_fin)
+    eh_nao_prop = any(k in tipo_cli for k in ("ARRENDAT", "PARCEIR", "COMODAT", "POSSEIR"))
+    tem_avalista = bool(str(d.get("avalista_nome") or "").strip())
+    tem_conj_aval = bool(str(d.get("conjuge_avalista_nome") or "").strip())
+
+    docs_por_tipo = {}
+    for doc in docs:
+        t_doc = str(doc.get("tipo_documento") or "").strip()
+        docs_por_tipo.setdefault(t_doc, []).append(doc)
+
+    tem_caf_anexo = "CAF/DAP (Pronaf)" in docs_por_tipo
+    tem_caf_chk = bool(chk.get("prop_CAF/DAP (Pronaf)"))
+    tem_caf = tem_caf_anexo or tem_caf_chk
+
+    alertas_enq = []
+    recom_enq = []
+
+    if rba <= 0:
+        if linha_escolhida in ("PRONAF", "PRONAMP", "DEMAIS PRODUTORES"):
+            faixa_mcr = linha_escolhida
+        elif tem_caf:
+            faixa_mcr = "PRONAF"
+        else:
+            faixa_mcr = "A DEFINIR (INFORME A RENDA)"
+        alertas_enq.append("Renda Bruta Anual não preenchida na Aba 2 (Análise Produtiva) — necessária para confirmar o teto MCR (PRONAF até R$ 500 mil | PRONAMP até R$ 3,5 milhões).")
+    else:
+        if rba <= 500000.00 and (tem_caf or linha_escolhida == "PRONAF"):
+            faixa_mcr = "PRONAF"
+        elif rba <= 3500000.00 and (pct_agro is None or pct_agro >= 80.0):
+            faixa_mcr = "PRONAMP"
+            if rba <= 500000.00 and not tem_caf:
+                recom_enq.append("A Renda Bruta Anual (até R$ 500 mil) permite enquadramento no PRONAF caso o produtor possua CAF/DAP ativa e atenda aos critérios da agricultura familiar (juros menores).")
+        else:
+            faixa_mcr = "DEMAIS PRODUTORES"
+            if rba <= 3500000.00 and pct_agro is not None and pct_agro < 80.0:
+                alertas_enq.append(
+                    f"Percentual agropecuário calculado na Aba 2 é de {pct_agro:.1f}% (abaixo do mínimo de 80% exigido pelo MCR para o PRONAMP). "
+                    "Conferir rendas extras ou enquadrar em Demais Produtores."
+                )
+
+    compat_linha = "COMPATÍVEL"
+    if not linha_escolhida:
+        compat_linha = "LINHA NÃO SELECIONADA"
+        alertas_enq.append("Selecione a Linha + Tipo de Serviço na Aba 1 para validar o enquadramento completo.")
+    elif linha_escolhida == "PRONAF":
+        if rba > 500000.00:
+            compat_linha = "INCOMPATÍVEL (RENDA ACIMA DO TETO)"
+            alertas_enq.append(
+                f"DESENQUADRAMENTO PRONAF: Renda Bruta Anual ({fmt_moeda(rba)}) ultrapassa o teto de R$ 500.000,00 do Plano Safra 2026/2027 (MCR 10-2). "
+                "Reenquadrar para PRONAMP (se ≤ R$ 3,5 mi e ≥ 80% agro) ou Demais Produtores."
+            )
+        if not tem_caf_anexo:
+            if compat_linha == "COMPATÍVEL":
+                compat_linha = "PENDENTE DE CAF/DAP"
+            alertas_enq.append("PRONAF exige anexar a CAF/DAP ATIVA e dentro da validade.")
+    elif linha_escolhida == "PRONAMP":
+        if rba > 3500000.00:
+            compat_linha = "INCOMPATÍVEL (RENDA ACIMA DO TETO)"
+            alertas_enq.append(
+                f"DESENQUADRAMENTO PRONAMP: Renda Bruta Anual ({fmt_moeda(rba)}) ultrapassa o teto de R$ 3.500.000,00 do Plano Safra 2026/2027 (MCR 8-1). "
+                "Reenquadrar para Demais Produtores (Empresarial)."
+            )
+        elif pct_agro is not None and pct_agro < 80.0:
+            compat_linha = "ATENÇÃO (REGRA 80% AGRO)"
+            alertas_enq.append(
+                f"ATENÇÃO PRONAMP: A receita agropecuária informada representa {pct_agro:.1f}% da renda bruta total (MCR exige mínimo de 80%)."
+            )
+    elif linha_escolhida == "DEMAIS PRODUTORES":
+        if rba > 0 and rba <= 500000.00 and tem_caf:
+            recom_enq.append("Produtor possui CAF/DAP e renda até R$ 500 mil — avalie se o PRONAF oferece taxa de juros mais vantajosa.")
+        elif rba > 0 and rba <= 3500000.00 and (pct_agro is None or pct_agro >= 80.0):
+            recom_enq.append("Produtor tem renda até R$ 3,5 milhões — avalie o PRONAMP (juros de até 9% a.a. no Plano Safra 2026/2027).")
+
+    texto_gleba = _norm_txt(f"{tipo_serv} {item_fin} {cultura}")
+    exige_gleba = any(pal in texto_gleba for pal in PALAVRAS_CHAVE_GLEBA_KML)
+    glebas = d.get("glebas_kml") if isinstance(d.get("glebas_kml"), list) else []
+    if exige_gleba and not glebas:
+        recom_enq.append("Operação envolve plantio/reforma/lavoura: recomenda-se anexar o arquivo .KML (Google Earth) na seção de Georreferenciamento (exigência crescente dos bancos/SICOR).")
+
+    if val_prop >= 200000.00 and not str(d.get("garantia_real_tipo") or "").strip():
+        recom_enq.append(f"Valor proposto de {fmt_moeda(val_prop)} sem Garantia Real preenchida na Aba 1 — confirme se o banco exigirá hipoteca, alienação fiduciária ou penhor.")
+
+    exigidos = list(cfg_banco["docs_base"])
+    if linha_escolhida == "PRONAF" or faixa_mcr == "PRONAF":
+        exigidos.extend(cfg_banco["docs_pronaf"])
+    if linha_escolhida == "PRONAMP" or faixa_mcr == "PRONAMP":
+        exigidos.extend(cfg_banco["docs_pronamp"])
+    if eh_invest:
+        exigidos.extend(cfg_banco["docs_investimento"])
+    if eh_nao_prop:
+        exigidos.extend(cfg_banco["docs_nao_proprietario"])
+    if tem_avalista:
+        exigidos.extend(cfg_banco["docs_avalista"])
+        if tem_conj_aval:
+            exigidos.extend(["Avalista — Certidão de Casamento", "Avalista — Identidade/CNH Cônjuge"])
+
+    exigidos_unicos = []
+    for item_ex in exigidos:
+        if item_ex not in exigidos_unicos:
+            exigidos_unicos.append(item_ex)
+
+    itens_conformidade = []
+    pontos_obtidos = 0.0
+    total_anexados_exig = 0
+    pendencias_banco = []
+    bloqueantes_banco = []
+
+    for doc_nome in exigidos_unicos:
+        cfg_d = CATALOGO_DOCS_ANEXOS.get(doc_nome) or {}
+        chk_key = cfg_d.get("checklist_key") or ""
+        marc_chk = bool(chk.get(chk_key)) if chk_key else False
+        anexos_deste = docs_por_tipo.get(doc_nome) or []
+
+        if anexos_deste:
+            total_anexados_exig += 1
+            tem_reprov = any(str(a.get("status_analise") or "").upper() == "REPROVADO" for a in anexos_deste)
+            tem_alerta_ia = any(str(a.get("status_analise") or "").upper() == "ALERTA" for a in anexos_deste)
+            tem_aprov_ia = any(str(a.get("status_analise") or "").upper() == "APROVADO" for a in anexos_deste)
+
+            val_situacoes = [verificar_validade_documento(a) for a in anexos_deste]
+            tem_vencido = any(sv[0] == "VENCIDO" for sv in val_situacoes)
+            tem_a_vencer = any(sv[0] == "A_VENCER" for sv in val_situacoes)
+            det_val = "; ".join(sv[1] for sv in val_situacoes if sv[1])
+
+            if tem_reprov or tem_vencido:
+                situacao = "🔴 ANEXADO — INCONFORME / VENCIDO"
+                pontos_obtidos += 0.35
+                motivo = det_val if tem_vencido else "Reprovado na análise documental — verificar pendências."
+                bloqueantes_banco.append(f"{doc_nome}: {motivo}")
+                pendencias_banco.append(f"{doc_nome} (substituir/atualizar: {motivo})")
+            elif tem_alerta_ia or tem_a_vencer:
+                situacao = "🟡 ANEXADO — ATENÇÃO"
+                pontos_obtidos += 0.80
+                motivo = det_val if tem_a_vencer else "Análise apontou ponto de atenção."
+                pendencias_banco.append(f"{doc_nome} (conferir: {motivo})")
+            elif tem_aprov_ia:
+                situacao = "✅ ANEXADO E APROVADO"
+                pontos_obtidos += 1.00
+                motivo = det_val
+            else:
+                situacao = "📎 ANEXADO (AGUARDANDO ANÁLISE IA)"
+                pontos_obtidos += 0.90
+                motivo = det_val
+            qtd_txt = f"{len(anexos_deste)} arquivo(s)"
+        elif marc_chk:
+            situacao = "📋 APENAS NO CHECKLIST (SEM ARQUIVO)"
+            pontos_obtidos += 0.35
+            motivo = "Marcado no checklist da Aba 1, mas o arquivo digital ainda não foi anexado."
+            qtd_txt = "0 arquivo"
+            pendencias_banco.append(f"{doc_nome} (anexar arquivo digital PDF/foto)")
+        else:
+            situacao = "❌ FALTANTE"
+            motivo = cfg_d.get("dica") or "Documento obrigatório para este banco/linha."
+            qtd_txt = "0 arquivo"
+            pendencias_banco.append(f"{doc_nome} (faltante)")
+
+        itens_conformidade.append({
+            "documento": doc_nome,
+            "categoria": cfg_d.get("categoria", "OUTROS"),
+            "arquivos": qtd_txt,
+            "situacao": situacao,
+            "detalhe": motivo,
+        })
+
+    for doc in docs:
+        t_doc = str(doc.get("tipo_documento") or "")
+        if t_doc not in exigidos_unicos:
+            st_ia = str(doc.get("status_analise") or "").upper()
+            sv_code, sv_msg = verificar_validade_documento(doc)
+            if st_ia == "REPROVADO" or sv_code == "VENCIDO":
+                bloqueantes_banco.append(f"{t_doc} ({doc.get('nome_arquivo')}): {sv_msg if sv_code == 'VENCIDO' else 'Reprovado na análise IA'}")
+
+    score_pct = int(round((pontos_obtidos / len(exigidos_unicos)) * 100.0)) if exigidos_unicos else 0
+
+    if compat_linha.startswith("INCOMPATÍVEL") or bloqueantes_banco:
+        status_geral = "🔴 INCONFORMIDADE / BLOQUEANTE"
+    elif score_pct >= 85 and not pendencias_banco and not alertas_enq:
+        status_geral = "🟢 PRONTO PARA PROTOCOLO"
+    else:
+        status_geral = "🟡 PENDÊNCIAS / AJUSTES"
+
+    nome_cli = str(d.get("cliente_nome") or "Produtor(a)").strip()
+    banco_exib = banco_raw or cfg_banco["nome_exib"]
+    linhas_wpp = [
+        f"Olá, {nome_cli}! Tudo bem? Aqui é da equipe *Regularize Assessoria Rural*.",
+        f"Conferimos a documentação da sua proposta de crédito rural (*{tipo_serv or faixa_mcr}* — *{banco_exib}*).",
+    ]
+    if pendencias_banco:
+        linhas_wpp.append("")
+        linhas_wpp.append("Para protocolarmos no banco sem pendências, precisamos dos itens abaixo:")
+        for idx_p, pend in enumerate(pendencias_banco, start=1):
+            linhas_wpp.append(f"{idx_p}. {pend}")
+    else:
+        linhas_wpp.append("")
+        linhas_wpp.append("Sua documentação obrigatória está completa para encaminhamento ao banco!")
+    linhas_wpp.append("")
+    linhas_wpp.append("Pode nos enviar por aqui mesmo (em PDF ou foto nítida, pegando a folha inteira). Qualquer dúvida, estamos à disposição!")
+
+    regra_faixa = REGRAS_ENQUADRAMENTO_MCR_2026_2027.get(faixa_mcr) or {}
+
+    return {
+        "gerado_em": datetime.now().strftime("%d/%m/%Y %H:%M"),
+        "status_geral": status_geral,
+        "score_prontidao": score_pct,
+        "banco_familia": fam_banco,
+        "banco_exibicao": banco_raw or cfg_banco["nome_exib"],
+        "linha_escolhida": linha_escolhida or "NÃO INFORMADA",
+        "faixa_mcr_recomendada": faixa_mcr,
+        "compatibilidade_linha": compat_linha,
+        "rba": rba,
+        "vendas_agro": vendas_agro,
+        "rendas_extras": rendas_ext,
+        "pct_agro": pct_agro,
+        "taxas_referencia": regra_faixa.get("taxas_ref", ""),
+        "resumo_mcr": regra_faixa.get("resumo_mcr", ""),
+        "total_docs_anexados": len(docs),
+        "total_exigidos_banco": len(exigidos_unicos),
+        "total_anexados_exigidos": total_anexados_exig,
+        "itens_conformidade": itens_conformidade,
+        "alertas_enquadramento": alertas_enq,
+        "recomendacoes": recom_enq,
+        "bloqueantes": bloqueantes_banco,
+        "pendencias_banco": pendencias_banco,
+        "observacoes_banco": list(cfg_banco.get("observacoes") or []),
+        "mensagem_whatsapp": "\n".join(linhas_wpp),
+    }
+
+
+def _extrair_json_resposta_gemini(texto_bruto):
+    txt = str(texto_bruto or "").strip()
+    if not txt:
+        return None
+    if txt.startswith("```"):
+        txt = re.sub(r"^```(?:json)?\s*", "", txt, flags=re.I)
+        txt = re.sub(r"\s*```$", "", txt)
+    try:
+        return json.loads(txt)
+    except json.JSONDecodeError:
+        m = re.search(r"\{.*\}", txt, flags=re.S)
+        if m:
+            try:
+                return json.loads(m.group(0))
+            except json.JSONDecodeError:
+                return None
+    return None
+
+
+def _chamar_gemini_rest(parts, api_key, timeout_seg=75):
+    chave = str(api_key or "").strip()
+    if not chave:
+        return False, None, "Chave da API Gemini não configurada. Adicione GEMINI_API_KEY nos Secrets do Streamlit ou configure na Aba 7 (Admin Master).", ""
+
+    payload_dict = {
+        "contents": [{"role": "user", "parts": parts}],
+        "generationConfig": {
+            "temperature": 0.15,
+            "responseMimeType": "application/json",
+        },
+    }
+    body = json.dumps(payload_dict, ensure_ascii=False).encode("utf-8")
+
+    erros = []
+    for modelo in GEMINI_MODELOS_FALLBACK:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{modelo}:generateContent"
+        req = urllib.request.Request(
+            url,
+            data=body,
+            headers={
+                "Content-Type": "application/json",
+                "x-goog-api-key": chave,
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout_seg) as resp:
+                raw = resp.read().decode("utf-8", errors="replace")
+            data = json.loads(raw)
+            cands = data.get("candidates") or []
+            if not cands:
+                erros.append(f"{modelo}: resposta vazia")
+                continue
+            partes_resp = ((cands[0].get("content") or {}).get("parts")) or []
+            texto_final = "\n".join(str(p.get("text") or "") for p in partes_resp if p.get("text"))
+            parsed = _extrair_json_resposta_gemini(texto_final)
+            if isinstance(parsed, dict):
+                return True, parsed, "", modelo
+            return True, {"resumo": texto_final}, "", modelo
+        except urllib.error.HTTPError as e:
+            code = e.code
+            try:
+                err_body = e.read().decode("utf-8", errors="ignore")[:300]
+            except Exception:
+                err_body = ""
+            erros.append(f"{modelo}: HTTP {code}")
+            if code in (400, 401, 403):
+                return False, None, f"Erro de autenticação/requisição na API Gemini (HTTP {code}). Confira a chave GEMINI_API_KEY. Detalhe: {err_body}", modelo
+            if code in (404, 429, 503):
+                time.sleep(1.0 if code in (429, 503) else 0.2)
+                continue
+            return False, None, f"Erro HTTP {code} ao consultar API Gemini ({modelo}).", modelo
+        except Exception as exc:
+            erros.append(f"{modelo}: {exc}")
+            continue
+
+    return (
+        False,
+        None,
+        "Não foi possível concluir a análise pela IA no momento (" + "; ".join(erros) + "). "
+        "Se ocorreu erro 429/503, aguarde cerca de 1 minuto e tente novamente (a verificação pelas regras oficiais MCR continua ativa normalmente).",
+        "",
+    )
+
+
+def analisar_documento_gemini(doc_registro, dados_proposta, api_key):
+    raw_bytes = doc_registro.get("conteudo_bytes")
+    if isinstance(raw_bytes, memoryview):
+        raw_bytes = raw_bytes.tobytes()
+    if not raw_bytes:
+        return False, None, "Conteúdo do arquivo não encontrado no banco."
+
+    mime_type = str(doc_registro.get("mime_type") or "application/pdf")
+    tipo_doc = str(doc_registro.get("tipo_documento") or "Documento")
+    nome_arq = str(doc_registro.get("nome_arquivo") or "")
+    d = dados_proposta or {}
+    fam_b = detectar_familia_banco(d.get("banco_destino"))
+    cfg_b = EXIGENCIAS_BANCOS_CREDITO_RURAL.get(fam_b, EXIGENCIAS_BANCOS_CREDITO_RURAL["PADRAO"])
+
+    prompt = f"""Você é um analista sênior de Crédito Rural no Brasil (Manual de Crédito Rural — MCR, Plano Safra 2026/2027 e Resolução CMN nº 5.193/2024).
+Analise o documento anexo ('{nome_arq}') cadastrado pelo usuário como: "{tipo_doc}".
+
+CONTEXTO DA PROPOSTA:
+- Produtor / Proponente: {d.get('cliente_nome') or 'Não informado'}
+- CPF/CNPJ do Proponente: {fmt_doc(d.get('cliente_cpf')) or 'Não informado'}
+- Enquadramento / Vínculo com o Imóvel: {d.get('tipo_cliente') or 'Não informado'}
+- Imóvel Beneficiado: {d.get('imovel_beneficiado_texto') or 'Não informado'}
+- Banco / Cooperativa de Destino: {d.get('banco_destino') or cfg_b['nome_exib']} ({d.get('banco_municipio') or 'Município não informado'})
+- Linha / Serviço Escolhido: {d.get('tipo_servico') or 'Não informado'}
+- Item Financiado / Cultura: {d.get('item_financiado') or 'Não informado'} / {d.get('cultura') or 'Não informado'}
+- Valor Proposto: {fmt_moeda(d.get('valor_proposto')) or 'Não informado'}
+- Renda Bruta Anual informada na proposta: {fmt_moeda(d.get('renda_bruta_anual')) or 'Não informada'}
+- Regras MCR 2026/2027: PRONAF até R$ 500.000,00 (exige CAF/DAP ativa); PRONAMP até R$ 3.500.000,00 (mínimo 80% renda agropecuária); Demais Produtores acima de R$ 3.500.000,00.
+- Exigências principais do banco ({cfg_b['nome_exib']}): {' | '.join(cfg_b['observacoes'])}
+- Data atual de referência: {date.today().strftime('%d/%m/%Y')}.
+
+TAREFA:
+1. Identifique o documento real no arquivo e confirme se corresponde ao tipo informado ("{tipo_doc}").
+2. Avalie a legibilidade, corte, assinaturas e se o titular/CPF/CNPJ conferem com o produtor da proposta (ou cônjuge/avalista quando aplicável).
+3. Extraia datas de emissão e validade (se presentes) e verifique se está dentro do prazo bancário (ex.: Matrícula ≤ 30 dias, Comprovante de Endereço ≤ 90 dias, CAF/CNH/CCIR/CND vigentes).
+4. Extraia dados relevantes para enquadramento de crédito rural (ex.: Renda Bruta no IRPF/CAF/NF, área em hectares, nº CAR/CCIR/matrícula, situação ativa/pendente/embargada, ônus/hipotecas, valor e validade do orçamento).
+5. Indique objetivamente se este documento está de acordo com o enquadramento rural e com as solicitações do banco.
+
+Responda EXCLUSIVAMENTE em JSON válido com exatamente estas chaves:
+{{
+  "status": "APROVADO" ou "ALERTA" ou "REPROVADO",
+  "documento_identificado": "nome real do documento visto no arquivo",
+  "corresponde_tipo_selecionado": true ou false,
+  "legibilidade": "BOA" ou "REGULAR" ou "ILEGIVEL",
+  "titular_confere": "SIM" ou "PARCIAL" ou "NAO" ou "NAO_IDENTIFICADO",
+  "data_emissao_detectada": "YYYY-MM-DD ou vazio",
+  "data_validade_detectada": "YYYY-MM-DD ou vazio",
+  "dados_extraidos": {{"campo": "valor"}},
+  "enquadramento_credito_rural": "parecer objetivo sobre impacto no PRONAF/PRONAMP/Demais Produtores",
+  "conformidade_bancaria": "parecer objetivo se atende às exigências do banco escolhido",
+  "pendencias": ["lista de pendências objetivas, ou lista vazia se tudo OK"],
+  "resumo": "resumo executivo claro em 2 a 3 frases em português"
+}}"""
+
+    parts = [
+        {"text": prompt},
+        {
+            "inline_data": {
+                "mime_type": mime_type,
+                "data": base64.b64encode(raw_bytes).decode("ascii"),
+            }
+        },
+    ]
+
+    ok, parsed, err_msg, modelo_usado = _chamar_gemini_rest(parts, api_key)
+    if not ok:
+        return False, None, err_msg
+
+    status_norm = str(parsed.get("status") or "ALERTA").strip().upper()
+    if status_norm not in ("APROVADO", "ALERTA", "REPROVADO"):
+        status_norm = "ALERTA"
+
+    resultado = {
+        "status": status_norm,
+        "documento_identificado": str(parsed.get("documento_identificado") or tipo_doc),
+        "corresponde_tipo_selecionado": bool(parsed.get("corresponde_tipo_selecionado", True)),
+        "legibilidade": str(parsed.get("legibilidade") or "BOA").upper(),
+        "titular_confere": str(parsed.get("titular_confere") or "NAO_IDENTIFICADO").upper(),
+        "data_emissao_detectada": str(parsed.get("data_emissao_detectada") or "").strip(),
+        "data_validade_detectada": str(parsed.get("data_validade_detectada") or "").strip(),
+        "dados_extraidos": parsed.get("dados_extraidos") if isinstance(parsed.get("dados_extraidos"), dict) else {},
+        "enquadramento_credito_rural": str(parsed.get("enquadramento_credito_rural") or "").strip(),
+        "conformidade_bancaria": str(parsed.get("conformidade_bancaria") or "").strip(),
+        "pendencias": [str(x).strip() for x in (parsed.get("pendencias") or []) if str(x).strip()],
+        "resumo": str(parsed.get("resumo") or "").strip(),
+        "modelo_ia": modelo_usado,
+        "analisado_em": datetime.now().strftime("%d/%m/%Y %H:%M"),
+    }
+    return True, resultado, ""
+
+
+def gerar_parecer_consolidado_ia(dados_proposta, resultado_regras, docs_resumo, api_key):
+    d = dados_proposta or {}
+    resumo_docs_txt = []
+    for dr in (docs_resumo or []):
+        ia_d = dr.get("analise_ia") if isinstance(dr.get("analise_ia"), dict) else {}
+        resumo_docs_txt.append({
+            "tipo": dr.get("tipo_documento"),
+            "arquivo": dr.get("nome_arquivo"),
+            "status": dr.get("status_analise"),
+            "resumo_ia": ia_d.get("resumo", ""),
+            "dados_extraidos": ia_d.get("dados_extraidos", {}),
+            "pendencias_ia": ia_d.get("pendencias", []),
+        })
+
+    prompt = f"""Você é consultor especialista em Crédito Rural no Brasil (MCR — Plano Safra 2026/2027 e Res. CMN 5.193/2024).
+Com base nos dados abaixo da proposta e nas análises dos documentos anexados, elabore um PARECER TÉCNICO CONSOLIDADO para a equipe da Regularize Assessoria Rural antes de protocolar no banco.
+
+DADOS DA PROPOSTA:
+- Produtor: {d.get('cliente_nome')} | CPF/CNPJ: {fmt_doc(d.get('cliente_cpf'))} | Vínculo: {d.get('tipo_cliente')}
+- Banco / Município: {resultado_regras.get('banco_exibicao')} ({d.get('banco_municipio') or ''})
+- Linha / Item / Cultura: {d.get('tipo_servico')} | {d.get('item_financiado')} | {d.get('cultura')}
+- Valor Proposto: {fmt_moeda(d.get('valor_proposto'))} | Renda Bruta Anual: {fmt_moeda(resultado_regras.get('rba'))}
+- Garantia Real: {d.get('garantia_real_tipo') or 'Não informada'} ({d.get('garantia_real_imovel') or ''} Mat. {d.get('garantia_real_matricula') or ''})
+- Glebas KML anexadas: {len(d.get('glebas_kml') or [])}
+
+VERIFICAÇÃO AUTOMÁTICA MCR & BANCO:
+- Faixa MCR sugerida: {resultado_regras.get('faixa_mcr_recomendada')} | Compatibilidade: {resultado_regras.get('compatibilidade_linha')}
+- Índice de Prontidão Bancária: {resultado_regras.get('score_prontidao')}% ({resultado_regras.get('status_geral')})
+- Alertas de Enquadramento: {json.dumps(resultado_regras.get('alertas_enquadramento') or [], ensure_ascii=False)}
+- Pendências Documentais: {json.dumps(resultado_regras.get('pendencias_banco') or [], ensure_ascii=False)}
+
+DOCUMENTOS ANEXADOS E ANÁLISES INDIVIDUAIS:
+{json.dumps(resumo_docs_txt, ensure_ascii=False)}
+
+Responda EXCLUSIVAMENTE em JSON válido com estas chaves:
+{{
+  "veredito_protocolo": "PRONTO_PARA_PROTOCOLO" ou "AJUSTAR_ANTES_DE_PROTOCOLAR" ou "BLOQUEADO_INCONFORMIDADE",
+  "enquadramento_final_sugerido": "PRONAF" ou "PRONAMP" ou "DEMAIS PRODUTORES" ou "A DEFINIR",
+  "parecer_enquadramento": "análise técnica detalhada (3 a 5 frases) validando se o produtor se enquadra na linha escolhida segundo o MCR 2026/2027 e documentos anexados",
+  "parecer_bancario": "análise objetiva (3 a 5 frases) se o dossiê atende às solicitações específicas do banco escolhido e riscos de devolução pela agência",
+  "acoes_prioritarias": ["lista numerada/objetiva das ações que a equipe deve executar antes de enviar ao banco"]
+}}"""
+
+    ok, parsed, err_msg, modelo_usado = _chamar_gemini_rest([{"text": prompt}], api_key)
+    if not ok:
+        return False, None, err_msg
+
+    parsed["modelo_ia"] = modelo_usado
+    parsed["gerado_em"] = datetime.now().strftime("%d/%m/%Y %H:%M")
+    return True, parsed, ""
