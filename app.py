@@ -1,5 +1,5 @@
 # ============================================================================
-# ARQUIVO: app.py (Versão 37.0 — Regularize Assessoria Rural)
+# ARQUIVO: app.py (Versão 38.0 — Regularize Assessoria Rural)
 # O QUE ESTE ARQUIVO FAZ:
 #   Sistema web multiusuário em Português do Brasil (PT-BR) conectado ao
 #   PostgreSQL (Supabase), com:
@@ -27,6 +27,7 @@ import hmac
 import io
 import json
 import math
+import os
 import re
 import secrets
 import ssl
