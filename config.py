@@ -1,5 +1,5 @@
 # ============================================================================
-# ARQUIVO: config.py (Versão 33.0 — Regularize Assessoria Rural)
+# ARQUIVO: config.py (Versão 35.0 — Regularize Assessoria Rural)
 # O QUE ESTE ARQUIVO FAZ:
 #   Centraliza TODAS as configurações da Regularize Assessoria Rural com
 #   todas as listas selecionáveis organizadas em ORDEM ALFABÉTICA (A–Z, PT-BR):
@@ -96,9 +96,17 @@ CULTURAS_MG = [
 # ============================================================================
 # 5. LINHAS DE CRÉDITO, ITENS FINANCIÁVEIS E DESCRIÇÕES (ORDEM ALFABÉTICA A–Z)
 # ============================================================================
+GRUPOS_LINHAS_CREDITO_PADRAO = [
+    '1. PRONAF (Agricultura Familiar)',
+    '2. PRONAMP (Médio Produtor Rural)',
+    '3. CRÉDITO RURAL GERAL (Demais Produtores & Consórcio)',
+    '4. CONTRATOS RURAIS',
+    '5. REGULARIZAÇÃO RURAL (CAR & Cartão do Produtor)',
+]
+
 CATALOGO_SERVICOS = {
     'CAR - CADASTRO AMBIENTAL RURAL': {
-        'linha': 'REGULARIZAÇÃO',
+        'linha': '5. REGULARIZAÇÃO RURAL (CAR & Cartão do Produtor)',
         'descricao': 'Serviço de Regularização Ambiental — CAR: Orientação técnica, conferência de perímetros/matrículas e apoio completo na inscrição, retificação ou regularização do Cadastro Ambiental Rural (CAR) do imóvel, com base nos dados e documentos fornecidos pelo produtor.',
         'itens': [
             'INSCRIÇÃO DE CAR',
@@ -107,7 +115,7 @@ CATALOGO_SERVICOS = {
         ],
     },
     'CARTÃO DE PRODUTOR': {
-        'linha': 'REGULARIZAÇÃO',
+        'linha': '5. REGULARIZAÇÃO RURAL (CAR & Cartão do Produtor)',
         'descricao': 'Serviço de Regularização Cadastral — Cartão de Produtor Rural: Apoio técnico na solicitação, renovação ou regularização do Cartão de Produtor Rural, incluindo conferência das informações cadastrais e organização dos documentos exigidos pelo órgão competente.',
         'itens': [
             'EMISSÃO DE CARTÃO DE PRODUTOR RURAL',
@@ -115,7 +123,7 @@ CATALOGO_SERVICOS = {
         ],
     },
     'CONSÓRCIO': {
-        'linha': 'CONSÓRCIO',
+        'linha': '3. CRÉDITO RURAL GERAL (Demais Produtores & Consórcio)',
         'descricao': 'Linha Consórcio Rural — Serviço de Estruturação de Proposta: Análise cadastral, simulação e organização das informações e documentos da operação vinculada a consórcio de máquinas, veículos, imóveis ou equipamentos, com encaminhamento da proposta à instituição responsável.',
         'itens': [
             'CONSÓRCIO DE CAMINHONETE / VEÍCULO',
@@ -125,7 +133,7 @@ CATALOGO_SERVICOS = {
         ],
     },
     'CONTRATO - ARRENDATÁRIO': {
-        'linha': 'CONTRATOS RURAIS',
+        'linha': '4. CONTRATOS RURAIS',
         'descricao': 'Serviço de Contratos Rurais — Arrendamento Rural: Elaboração e organização de instrumento contratual de arrendamento rural, com qualificação das partes, identificação da área/matrícula, prazo, cultura e condições acordadas entre os envolvidos para fins de crédito rural.',
         'itens': [
             'ADITIVO / RENOVAÇÃO DE CONTRATO DE ARRENDAMENTO',
@@ -133,7 +141,7 @@ CATALOGO_SERVICOS = {
         ],
     },
     'CONTRATO - COMODATÁRIO': {
-        'linha': 'CONTRATOS RURAIS',
+        'linha': '4. CONTRATOS RURAIS',
         'descricao': 'Serviço de Contratos Rurais — Comodato Rural: Elaboração e organização de contrato de comodato rural, com qualificação completa das partes, identificação do imóvel e condições de cessão gratuita informadas pelos envolvidos para instrução bancária.',
         'itens': [
             'ADITIVO / RENOVAÇÃO DE CONTRATO DE COMODATO',
@@ -141,7 +149,7 @@ CATALOGO_SERVICOS = {
         ],
     },
     'CONTRATO - PARCERIA': {
-        'linha': 'CONTRATOS RURAIS',
+        'linha': '4. CONTRATOS RURAIS',
         'descricao': 'Serviço de Contratos Rurais — Parceria Rural: Elaboração e organização de contrato de parceria agrícola ou pecuária, com qualificação das partes, identificação do imóvel, percentual de partilha e demais condições informadas pelos envolvidos.',
         'itens': [
             'ELABORAÇÃO DE CONTRATO DE PARCERIA AGRÍCOLA',
@@ -149,7 +157,7 @@ CATALOGO_SERVICOS = {
         ],
     },
     'CONTRATO - POSSEIRO': {
-        'linha': 'CONTRATOS RURAIS',
+        'linha': '4. CONTRATOS RURAIS',
         'descricao': 'Serviço de Contratos Rurais — Posse / Cessão de Uso: Organização de instrumento contratual e declaração relacionada à posse e ao uso produtivo do imóvel rural, conforme documentos e condições informados pelas partes para instrução cadastral.',
         'itens': [
             'CONTRATO / DECLARAÇÃO DE POSSE RURAL',
@@ -157,7 +165,7 @@ CATALOGO_SERVICOS = {
         ],
     },
     'CRÉDITO RURAL GERAL - CUSTEIO': {
-        'linha': 'CRÉDITO RURAL GERAL',
+        'linha': '3. CRÉDITO RURAL GERAL (Demais Produtores & Consórcio)',
         'descricao': 'Linha Crédito Rural Geral (Demais Produtores) — Serviço de Custeio: Elaboração técnica, levantamento produtivo e instrução de proposta de custeio agrícola ou pecuário com recursos obrigatórios ou livres, com conferência completa dos documentos e protocolo junto à instituição financeira.',
         'itens': [
             'CUSTEIO AGRÍCOLA (ADUBOS, DEFENSIVOS E COLHEITA)',
@@ -166,7 +174,7 @@ CATALOGO_SERVICOS = {
         ],
     },
     'CRÉDITO RURAL GERAL - INVESTIMENTO': {
-        'linha': 'CRÉDITO RURAL GERAL',
+        'linha': '3. CRÉDITO RURAL GERAL (Demais Produtores & Consórcio)',
         'descricao': 'Linha Crédito Rural Geral (Demais Produtores) — Serviço de Investimento: Elaboração de projeto técnico e instrução documental de proposta de investimento rural com recursos controlados ou livres para aquisição de máquinas, benfeitorias, irrigação, energia solar ou implantação de lavouras.',
         'itens': [
             'AQUISIÇÃO DE MATRIZES E ANIMAIS',
@@ -177,7 +185,7 @@ CATALOGO_SERVICOS = {
         ],
     },
     'PRONAF - CUSTEIO AGRÍCOLA': {
-        'linha': 'PRONAF',
+        'linha': '1. PRONAF (Agricultura Familiar)',
         'descricao': 'Linha PRONAF — Serviço de Custeio Agrícola: Elaboração técnica, organização cadastral e instrução completa de proposta de crédito rural para custeio de lavoura no âmbito do PRONAF, abrangendo orçamento de insumos, adubação, defensivos, tratos culturais e colheita, com conferência documental e acompanhamento até a análise bancária.',
         'itens': [
             'COMBUSTÍVEL E ENERGIA PARA CUSTEIO',
@@ -190,7 +198,7 @@ CATALOGO_SERVICOS = {
         ],
     },
     'PRONAF - CUSTEIO PECUÁRIO': {
-        'linha': 'PRONAF',
+        'linha': '1. PRONAF (Agricultura Familiar)',
         'descricao': 'Linha PRONAF — Serviço de Custeio Pecuário: Preparação, enquadramento e instrução técnica de proposta de custeio pecuário no âmbito do PRONAF, contemplando alimentação do rebanho, sanidade animal, manejo e manutenção de pastagens, com conferência de documentação e suporte junto à instituição financeira.',
         'itens': [
             'AQUISIÇÃO DE BEZERROS / ANIMAIS PARA RECRIA',
@@ -202,7 +210,7 @@ CATALOGO_SERVICOS = {
         ],
     },
     'PRONAF - INVESTIMENTO (MAIS ALIMENTOS)': {
-        'linha': 'PRONAF',
+        'linha': '1. PRONAF (Agricultura Familiar)',
         'descricao': 'Linha PRONAF — Serviço de Investimento Rural (Mais Alimentos): Elaboração de projeto técnico e instrução de proposta de investimento no âmbito do PRONAF para modernização da propriedade familiar, abrangendo máquinas, benfeitorias, infraestrutura produtiva, formação de lavouras ou aquisição de matrizes, conforme orçamentos apresentados.',
         'itens': [
             'CAMINHONETE / VEÍCULO UTILITÁRIO',
@@ -230,7 +238,7 @@ CATALOGO_SERVICOS = {
         ],
     },
     'PRONAMP - COMERCIALIZAÇÃO': {
-        'linha': 'COMERCIALIZAÇÃO',
+        'linha': '2. PRONAMP (Médio Produtor Rural)',
         'descricao': 'Linha PRONAMP — Serviço de Crédito de Comercialização: Preparação e instrução de proposta voltada à estocagem, garantia de preços e escoamento planejado da produção agropecuária, com conferência de estoques, documentação fiscal e encaminhamento ao banco.',
         'itens': [
             'DESCONTO DE DUPLICATA RURAL / NPR',
@@ -240,7 +248,7 @@ CATALOGO_SERVICOS = {
         ],
     },
     'PRONAMP - CPR': {
-        'linha': 'CPR',
+        'linha': '2. PRONAMP (Médio Produtor Rural)',
         'descricao': 'Linha CPR (Cédula de Produto Rural) — Serviço de Estruturação de CPR: Organização cadastral, conferência de garantias, cálculo de capacidade produtiva e instrução da operação de Cédula de Produto Rural (física ou financeira) para antecipação de receita e financiamento da safra.',
         'itens': [
             'ANTECIPAÇÃO DE RECEITA DE SAFRA',
@@ -250,7 +258,7 @@ CATALOGO_SERVICOS = {
         ],
     },
     'PRONAMP - CUSTEIO AGRÍCOLA': {
-        'linha': 'PRONAMP',
+        'linha': '2. PRONAMP (Médio Produtor Rural)',
         'descricao': 'Linha PRONAMP — Serviço de Custeio Agrícola: Elaboração técnica e organização de proposta de crédito de custeio agrícola destinada ao médio produtor rural (PRONAMP), incluindo enquadramento de renda, orçamento da atividade financiada, conferência de documentos do imóvel e protocolo junto ao agente financeiro.',
         'itens': [
             'CUSTEIO ADUBOS E CORRETIVOS',
@@ -263,7 +271,7 @@ CATALOGO_SERVICOS = {
         ],
     },
     'PRONAMP - CUSTEIO PECUÁRIO': {
-        'linha': 'PRONAMP',
+        'linha': '2. PRONAMP (Médio Produtor Rural)',
         'descricao': 'Linha PRONAMP — Serviço de Custeio Pecuário: Preparação e instrução técnica de proposta de custeio pecuário na linha PRONAMP, com levantamento de rebanho, orçamento de nutrição, sanidade e pastagens, além da conferência documental necessária à aprovação bancária.',
         'itens': [
             'AQUISIÇÃO DE ANIMAIS PARA RECRIA / ENGORDA',
@@ -274,7 +282,7 @@ CATALOGO_SERVICOS = {
         ],
     },
     'PRONAMP - INDUSTRIALIZAÇÃO': {
-        'linha': 'INDUSTRIALIZAÇÃO',
+        'linha': '2. PRONAMP (Médio Produtor Rural)',
         'descricao': 'Linha PRONAMP — Serviço de Crédito para Industrialização Rural: Organização técnica e documental de proposta para beneficiamento, agregação de valor e processamento agroindustrial na propriedade rural, conforme projeto, licenças e orçamentos apresentados.',
         'itens': [
             'AGROINDÚSTRIA / EQUIPAMENTOS DE PROCESSAMENTO',
@@ -285,7 +293,7 @@ CATALOGO_SERVICOS = {
         ],
     },
     'PRONAMP - INOVAGRO': {
-        'linha': 'INOVAGRO',
+        'linha': '2. PRONAMP (Médio Produtor Rural)',
         'descricao': 'Linha INOVAGRO — Serviço de Inovação Tecnológica na Propriedade Rural: Preparação técnica e instrução de proposta vinculada ao INOVAGRO para incorporação de tecnologias de automação, agricultura de precisão, drones, energia renovável, genética animal e gestão moderna na propriedade rural.',
         'itens': [
             'AGRICULTURA DE PRECISÃO (GPS / PILOTO AUTOMÁTICO)',
@@ -299,7 +307,7 @@ CATALOGO_SERVICOS = {
         ],
     },
     'PRONAMP - INVESTIMENTO': {
-        'linha': 'PRONAMP',
+        'linha': '2. PRONAMP (Médio Produtor Rural)',
         'descricao': 'Linha PRONAMP — Serviço de Investimento Rural: Elaboração de projeto técnico e instrução de proposta de investimento rural para médio produtor (PRONAMP), abrangendo infraestrutura produtiva, formação ou renovação de lavouras, benfeitorias, energia solar, máquinas ou aquisição de matrizes.',
         'itens': [
             'BENEFICIAMENTO E PRÉ-LIMPEZA DE CAFÉ',
@@ -324,7 +332,7 @@ CATALOGO_SERVICOS = {
         ],
     },
     'PRONAMP - MODERFROTA': {
-        'linha': 'MODERFROTA',
+        'linha': '2. PRONAMP (Médio Produtor Rural)',
         'descricao': 'Linha MODERFROTA (PRONAMP) — Serviço de Financiamento de Máquinas e Equipamentos: Elaboração técnica e instrução documental de proposta vinculada ao MODERFROTA para aquisição de tratores, colheitadeiras, pulverizadores e implementos agrícolas novos ou usados, conforme orçamentos e regras do BNDES/banco.',
         'itens': [
             'CARRETA AGRÍCOLA E GUINCHO',
@@ -338,7 +346,7 @@ CATALOGO_SERVICOS = {
         ],
     },
     'PRONAMP - PCA (ARMAZENAGEM)': {
-        'linha': 'PCA',
+        'linha': '2. PRONAMP (Médio Produtor Rural)',
         'descricao': 'Linha PCA (Programa para Construção e Ampliação de Armazéns) — Serviço de Investimento em Armazenagem: Elaboração e organização técnica de proposta vinculada ao PCA para construção, ampliação ou modernização de galpões, armazéns, silos, tulhas e equipamentos de secagem e pré-limpeza de grãos e café.',
         'itens': [
             'AMPLIAÇÃO / MODERNIZAÇÃO DE ARMAZÉM',
@@ -351,7 +359,7 @@ CATALOGO_SERVICOS = {
         ],
     },
     'PRONAMP - PROIRRIGA (IRRIGAÇÃO)': {
-        'linha': 'PROIRRIGA',
+        'linha': '2. PRONAMP (Médio Produtor Rural)',
         'descricao': 'Linha PROIRRIGA — Serviço de Investimento em Irrigação e Cultivo Protegido: Instrução técnica e organização documental de proposta vinculada ao PROIRRIGA para implantação, ampliação ou modernização de sistemas de irrigação, fertirrigação, reservatórios e estruturas de cultivo protegido.',
         'itens': [
             'ASPERSÃO CONVENCIONAL / MICROASPERSÃO',
@@ -364,7 +372,7 @@ CATALOGO_SERVICOS = {
         ],
     },
     'PRONAMP - RENOVAGRO (SUSTENTÁVEL)': {
-        'linha': 'RENOVAGRO',
+        'linha': '2. PRONAMP (Médio Produtor Rural)',
         'descricao': 'Linha RENOVAGRO (antigo Programa ABC) — Serviço de Investimento Sustentável: Elaboração e organização de proposta vinculada ao RENOVAGRO para recuperação de pastagens degradadas, sistemas ILPF, energia limpa, conservação de solo, tratamento de dejetos e regularização/adequação ambiental produtiva.',
         'itens': [
             'AGRICULTURA ORGÂNICA / BIOINSUMOS',

@@ -1,5 +1,5 @@
 # ============================================================================
-# ARQUIVO: app.py (Versão 33.0 — Regularize Assessoria Rural)
+# ARQUIVO: app.py (Versão 35.0 — Regularize Assessoria Rural)
 # O QUE ESTE ARQUIVO FAZ:
 #   Sistema web multiusuário em Português do Brasil (PT-BR) conectado ao
 #   PostgreSQL (Supabase), com:
@@ -29,7 +29,10 @@ import json
 import math
 import re
 import secrets
+import ssl
+import struct
 import unicodedata
+import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 import zipfile
@@ -55,6 +58,7 @@ from config import (
     EMPRESA,
     EXIGENCIAS_BANCOS_CREDITO_RURAL,
     FAIXAS_HONORARIOS,
+    GRUPOS_LINHAS_CREDITO_PADRAO,
     FORMAS_PAGAMENTO_RECIBO_PADRAO,
     INSTITUICOES_POR_SEDE,
     MUNICIPIOS_BANCOS_150KM_DIVINO,
@@ -73,6 +77,7 @@ from config import (
 )
 from doc_analyzer import (
     ROTULOS_CATEGORIAS_DOCS,
+    _extrair_texto_rapido_pdf,
     analisar_documento_gemini,
     avaliar_enquadramento_e_banco,
     gerar_parecer_consolidado_ia,
@@ -242,6 +247,7 @@ def conectar_banco():
             conn.execute(text("ALTER TABLE propostas ADD COLUMN IF NOT EXISTS descricao_acrescimos TEXT DEFAULT ''"))
             conn.execute(text("ALTER TABLE propostas ADD COLUMN IF NOT EXISTS glebas_kml JSONB DEFAULT '[]'::jsonb"))
             conn.execute(text("ALTER TABLE propostas ADD COLUMN IF NOT EXISTS geo_anexo JSONB DEFAULT '{}'::jsonb"))
+            conn.execute(text("ALTER TABLE propostas ADD COLUMN IF NOT EXISTS numero_car VARCHAR(80) DEFAULT ''"))
             conn.execute(text("ALTER TABLE propostas ADD COLUMN IF NOT EXISTS analise_enquadramento JSONB DEFAULT '{}'::jsonb"))
             conn.execute(text("""
                 CREATE TABLE IF NOT EXISTS proposta_documentos (
@@ -1293,13 +1299,369 @@ def _parse_kml_coordinates_text(texto_coords):
     return pts
 
 
+
+def normalizar_numero_car(valor):
+    """
+    Normaliza e valida o número de registro/recibo do CAR (SICAR):
+    Formato padrão: UF-CODIGO_IBGE_7_DIGITOS-HASH_32_HEX
+    Ex.: MG-3122306-4D7E91B8A2C34E5F9A1B2C3D4E5F6789
+    Retorna (eh_valido, codigo_formatado, uf, mensagem_erro).
+    """
+    bruto = re.sub(r"[^A-Za-z0-9]", "", str(valor or "")).upper()
+    if not bruto:
+        return False, "", "", "Informe o número do recibo/registro do CAR (ex.: MG-3122306-4D7E...)."
+    m = re.match(r"^([A-Z]{2})(\d{7})([0-9A-F]{32})$", bruto)
+    if not m:
+        return (
+            False,
+            str(valor or "").strip().upper(),
+            "",
+            "Formato de CAR inválido. O número oficial possui UF + 7 dígitos do município + 32 caracteres (ex.: MG-3122306-4D7E91B8A2C34E5F9A1B2C3D4E5F6789).",
+        )
+    uf, ibge7, hash32 = m.group(1), m.group(2), m.group(3)
+    ufs_validas = {
+        "AC", "AL", "AP", "AM", "BA", "CE", "DF", "ES", "GO", "MA", "MT", "MS",
+        "MG", "PA", "PB", "PR", "PE", "PI", "RJ", "RN", "RS", "RO", "RR", "SC",
+        "SP", "SE", "TO",
+    }
+    if uf not in ufs_validas:
+        return False, f"{uf}-{ibge7}-{hash32}", uf, f"UF '{uf}' inválida no número do CAR."
+    return True, f"{uf}-{ibge7}-{hash32}", uf, ""
+
+
+def extrair_numero_car_de_texto_ou_pdf(texto_ou_bytes):
+    """Localiza o número oficial do CAR (UF-IBGE7-HASH32) em texto ou dentro de um PDF de Recibo/Demonstrativo."""
+    if isinstance(texto_ou_bytes, (bytes, bytearray)):
+        txt = _extrair_texto_rapido_pdf(bytes(texto_ou_bytes), max_chars=15000)
+    else:
+        txt = str(texto_ou_bytes or "")
+    if not txt:
+        return ""
+    m = re.search(r"\b([A-Za-z]{2})\s*-\s*(\d{7})\s*-\s*([0-9A-Fa-f]{32})\b", txt)
+    if m:
+        return f"{m.group(1).upper()}-{m.group(2)}-{m.group(3).upper()}"
+    m2 = re.search(r"\b([A-Za-z]{2})(\d{7})([0-9A-Fa-f]{32})\b", txt)
+    if m2:
+        return f"{m2.group(1).upper()}-{m2.group(2)}-{m2.group(3).upper()}"
+    return ""
+
+
+def _utm_sirgas2000_para_latlon(easting, northing, zona=23, hemisferio_sul=True):
+    """Converte coordenadas UTM (SIRGAS 2000 / WGS84) para (lat, lon) em graus decimais."""
+    a = 6378137.0
+    f = 1.0 / 298.257222101
+    e2 = 2 * f - f * f
+    e_prime2 = e2 / (1.0 - e2)
+    k0 = 0.9996
+
+    x = float(easting) - 500000.0
+    y = float(northing) - (10000000.0 if hemisferio_sul else 0.0)
+
+    lon0 = math.radians((int(zona) - 1) * 6 - 180 + 3)
+    m = y / k0
+    mu = m / (a * (1.0 - e2 / 4.0 - 3.0 * (e2 ** 2) / 64.0 - 5.0 * (e2 ** 3) / 256.0))
+
+    e1 = (1.0 - math.sqrt(1.0 - e2)) / (1.0 + math.sqrt(1.0 - e2))
+    phi1 = (
+        mu
+        + (3.0 * e1 / 2.0 - 27.0 * (e1 ** 3) / 32.0) * math.sin(2.0 * mu)
+        + (21.0 * (e1 ** 2) / 16.0 - 55.0 * (e1 ** 4) / 32.0) * math.sin(4.0 * mu)
+        + (151.0 * (e1 ** 3) / 96.0) * math.sin(6.0 * mu)
+        + (1097.0 * (e1 ** 4) / 512.0) * math.sin(8.0 * mu)
+    )
+
+    sin_p = math.sin(phi1)
+    cos_p = math.cos(phi1)
+    tan_p = math.tan(phi1)
+    n1 = a / math.sqrt(1.0 - e2 * (sin_p ** 2))
+    t1 = tan_p ** 2
+    c1 = e_prime2 * (cos_p ** 2)
+    r1 = a * (1.0 - e2) / ((1.0 - e2 * (sin_p ** 2)) ** 1.5)
+    d = x / (n1 * k0)
+
+    lat = phi1 - (n1 * tan_p / r1) * (
+        (d ** 2) / 2.0
+        - (5.0 + 3.0 * t1 + 10.0 * c1 - 4.0 * (c1 ** 2) - 9.0 * e_prime2) * (d ** 4) / 24.0
+        + (61.0 + 90.0 * t1 + 298.0 * c1 + 45.0 * (t1 ** 2) - 252.0 * e_prime2 - 3.0 * (c1 ** 2)) * (d ** 6) / 720.0
+    )
+    lon = lon0 + (
+        d
+        - (1.0 + 2.0 * t1 + c1) * (d ** 3) / 6.0
+        + (5.0 - 2.0 * c1 + 28.0 * t1 - 3.0 * (c1 ** 2) + 8.0 * e_prime2 + 24.0 * (t1 ** 2)) * (d ** 5) / 120.0
+    ) / cos_p
+
+    return round(math.degrees(lat), 7), round(math.degrees(lon), 7)
+
+
+def importar_shapefile_zip_car(nome_arquivo, conteudo_bytes, zona_utm_padrao=23):
+    """
+    Lê arquivos .ZIP contendo Shapefile (.shp) baixados do portal público do CAR (SICAR)
+    usando apenas struct da biblioteca padrão Python — zero dependências externas.
+    """
+    with zipfile.ZipFile(io.BytesIO(conteudo_bytes), "r") as zf:
+        shp_names = [n for n in zf.namelist() if n.lower().endswith(".shp")]
+        if not shp_names:
+            raise ValueError("O arquivo .ZIP não contém nenhum arquivo Shapefile (.shp) nem .kml.")
+        # Prioriza o shapefile de perímetro do imóvel se houver vários no ZIP do CAR
+        shp_escolhido = shp_names[0]
+        for nm in shp_names:
+            nl = nm.lower()
+            if "imovel" in nl or "area_imovel" in nl or "perimetro" in nl:
+                shp_escolhido = nm
+                break
+        shp_bytes = zf.read(shp_escolhido)
+
+        # Tenta detectar fuso UTM pelo arquivo .prj se existir
+        zona_utm = int(zona_utm_padrao)
+        prj_names = [n for n in zf.namelist() if n.lower().endswith(".prj")]
+        if prj_names:
+            prj_txt = zf.read(prj_names[0]).decode("latin-1", errors="ignore").upper()
+            mz = re.search(r"ZONE[_\s]*(\d{2})S", prj_txt)
+            if mz:
+                zona_utm = int(mz.group(1))
+
+    if len(shp_bytes) < 100:
+        raise ValueError("Arquivo .shp inválido ou corrompido.")
+
+    pos = 100
+    glebas = []
+    idx_rec = 1
+    while pos + 8 <= len(shp_bytes):
+        rec_num, content_len_words = struct.unpack(">ii", shp_bytes[pos:pos + 8])
+        pos += 8
+        content_bytes = content_len_words * 2
+        if content_bytes <= 0 or pos + content_bytes > len(shp_bytes):
+            break
+        rec_data = shp_bytes[pos:pos + content_bytes]
+        pos += content_bytes
+
+        shape_type = struct.unpack("<i", rec_data[:4])[0]
+        if shape_type in (5, 15, 25):  # Polygon, PolygonZ, PolygonM
+            num_parts, num_points = struct.unpack("<ii", rec_data[36:44])
+            parts = list(struct.unpack(f"<{num_parts}i", rec_data[44:44 + 4 * num_parts]))
+            pts_offset = 44 + 4 * num_parts
+            raw_pts = []
+            for i_pt in range(num_points):
+                off = pts_offset + i_pt * 16
+                if off + 16 > len(rec_data):
+                    break
+                x_v, y_v = struct.unpack("<dd", rec_data[off:off + 16])
+                if abs(x_v) > 180.0 or abs(y_v) > 90.0:
+                    lat_v, lon_v = _utm_sirgas2000_para_latlon(x_v, y_v, zona=zona_utm, hemisferio_sul=True)
+                else:
+                    lat_v, lon_v = round(y_v, 7), round(x_v, 7)
+                raw_pts.append([lat_v, lon_v])
+
+            # Extrai o anel externo principal de cada parte do polígono
+            for p_i in range(num_parts):
+                ini = parts[p_i]
+                fim = parts[p_i + 1] if (p_i + 1 < num_parts) else len(raw_pts)
+                anel = raw_pts[ini:fim]
+                if len(anel) >= 3:
+                    a_ha, p_m, clat, clon = calcular_metricas_gleba(anel, "Polígono")
+                    anel_clean = anel[:-1] if (len(anel) > 2 and anel[0] == anel[-1]) else anel
+                    rot_parte = f"Perímetro CAR ({os.path.basename(shp_escolhido)})" if (idx_rec == 1 and num_parts == 1) else f"Perímetro CAR — Parte {idx_rec}.{p_i + 1}"
+                    glebas.append({
+                        "nome": rot_parte,
+                        "tipo": "Polígono",
+                        "area_ha": a_ha,
+                        "perimetro_m": p_m,
+                        "centro_lat": clat,
+                        "centro_lon": clon,
+                        "vertices": len(anel_clean),
+                        "coordenadas": anel_clean,
+                        "observacao": f"Importado de Shapefile CAR ({os.path.basename(shp_escolhido)})",
+                        "arquivo_origem": str(nome_arquivo or ""),
+                    })
+            idx_rec += 1
+
+    return glebas
+
+
+def _traduzir_status_car_sicar(ind_status, des_condic=""):
+    st = str(ind_status or "").strip().upper()
+    mapa = {
+        "AT": "ATIVO",
+        "PE": "PENDENTE",
+        "SU": "SUSPENSO",
+        "CA": "CANCELADO",
+    }
+    rot = mapa.get(st, st or "CONSULTADO")
+    cond = str(des_condic or "").strip()
+    return f"{rot} — {cond}" if cond else rot
+
+
+def extrair_glebas_de_geojson_sicar(geojson_dict, cod_car_padrao=""):
+    """
+    Converte a resposta GeoJSON retornada pelo GeoServer WFS do SICAR em lista de glebas
+    padronizadas + metadados oficiais do imóvel no CAR.
+    """
+    if not isinstance(geojson_dict, dict):
+        return [], {}
+    features = geojson_dict.get("features") or []
+    if not features:
+        return [], {}
+
+    glebas = []
+    meta_principal = {}
+
+    for idx_f, feat in enumerate(features, start=1):
+        if not isinstance(feat, dict):
+            continue
+        props = feat.get("properties") or {}
+        geom = feat.get("geometry") or {}
+        gtype = str(geom.get("type") or "")
+        coords_raw = geom.get("coordinates") or []
+
+        cod_imovel = str(props.get("cod_imovel") or cod_car_padrao or "").strip()
+        municipio = str(props.get("municipio") or props.get("nom_munici") or "").strip()
+        uf = str(props.get("cod_estado") or cod_imovel[:2] or "").strip().upper()
+        area_car_ha = round(float(props.get("num_area") or 0.0), 4)
+        status_car = _traduzir_status_car_sicar(props.get("ind_status"), props.get("des_condic"))
+        tema_car = str(props.get("nom_tema") or "Área do Imóvel").strip()
+
+        if idx_f == 1:
+            meta_principal = {
+                "numero_car": cod_imovel,
+                "municipio": municipio,
+                "uf": uf,
+                "municipio_uf": f"{municipio} - {uf}".strip(" -") if municipio else "",
+                "area_car_ha": area_car_ha,
+                "status_car": status_car,
+                "ind_status_raw": str(props.get("ind_status") or "").strip().upper(),
+                "condicao_car": str(props.get("des_condic") or "").strip(),
+                "tema": tema_car,
+            }
+
+        aneis_externos = []
+        if gtype == "Polygon" and coords_raw:
+            aneis_externos.append(coords_raw[0])
+        elif gtype == "MultiPolygon" and coords_raw:
+            for poly in coords_raw:
+                if poly and poly[0]:
+                    aneis_externos.append(poly[0])
+
+        for idx_a, anel_lonlat in enumerate(aneis_externos, start=1):
+            pts_latlon = []
+            for c_pair in anel_lonlat:
+                try:
+                    lon_v = float(c_pair[0])
+                    lat_v = float(c_pair[1])
+                    if -90.0 <= lat_v <= 90.0 and -180.0 <= lon_v <= 180.0:
+                        pts_latlon.append([round(lat_v, 7), round(lon_v, 7)])
+                except (TypeError, ValueError, IndexError):
+                    continue
+            if len(pts_latlon) >= 3:
+                a_ha, p_m, clat, clon = calcular_metricas_gleba(pts_latlon, "Polígono")
+                pts_clean = pts_latlon[:-1] if (len(pts_latlon) > 2 and pts_latlon[0] == pts_latlon[-1]) else pts_latlon
+                nome_gl = f"CAR {cod_imovel}" if len(aneis_externos) == 1 else f"CAR {cod_imovel} — Gleba {idx_a}"
+                glebas.append({
+                    "nome": nome_gl,
+                    "tipo": "Polígono",
+                    "area_ha": a_ha if a_ha > 0 else area_car_ha,
+                    "perimetro_m": p_m,
+                    "centro_lat": clat,
+                    "centro_lon": clon,
+                    "vertices": len(pts_clean),
+                    "coordenadas": pts_clean,
+                    "observacao": f"Consulta SICAR ({status_car}) | Área oficial CAR: {area_car_ha:.4f} ha",
+                    "arquivo_origem": f"SICAR Online ({cod_imovel})",
+                })
+
+    return glebas, meta_principal
+
+
+def consultar_poligono_car_online(numero_car_raw, timeout_seg=25):
+    """
+    Consulta o perímetro georreferenciado e os dados cadastrais do imóvel diretamente
+    no GeoServer WFS público do SICAR (geoserver.car.gov.br) pelo número do recibo CAR.
+    Retorna (sucesso, glebas_lista, meta_car, mensagem).
+    """
+    ok_fmt, cod_car, uf, msg_err = normalizar_numero_car(numero_car_raw)
+    if not ok_fmt:
+        return False, [], {}, msg_err
+
+    uf_layer = "DF" if uf == "DF" else uf.lower()
+    type_name = f"sicar:sicar_imoveis_{uf_layer}"
+
+    params = {
+        "service": "WFS",
+        "version": "1.0.0",
+        "request": "GetFeature",
+        "typeName": type_name,
+        "outputFormat": "application/json",
+        "srsName": "EPSG:4326",
+        "CQL_FILTER": f"cod_imovel='{cod_car}'",
+    }
+    qs = urllib.parse.urlencode(params)
+    endpoints = [
+        f"https://geoserver.car.gov.br/geoserver/sicar/ows?{qs}",
+        f"https://geoserver.car.gov.br/geoserver/sicar/wfs?{qs}",
+    ]
+
+    # Contexto SSL tolerante a cadeia intermediária ICP-Brasil do servidor federal
+    ctx_ssl = ssl._create_unverified_context()
+    headers = {
+        "User-Agent": "Mozilla/5.0 (compatible; RegularizeAssessoriaRural/35.0)",
+        "Accept": "application/json, text/plain, */*",
+    }
+
+    erros_net = []
+    for url in endpoints:
+        req = urllib.request.Request(url, headers=headers, method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout_seg, context=ctx_ssl) as resp:
+                raw_txt = resp.read().decode("utf-8", errors="replace")
+            if not raw_txt.strip().startswith("{"):
+                erros_net.append("Servidor SICAR retornou resposta XML/HTML (possível indisponibilidade temporária).")
+                continue
+            data_json = json.loads(raw_txt)
+            glebas, meta = extrair_glebas_de_geojson_sicar(data_json, cod_car_padrao=cod_car)
+            if glebas:
+                return (
+                    True,
+                    glebas,
+                    meta,
+                    f"Imóvel localizado no SICAR ({cod_car}) — Status: {meta.get('status_car', 'ATIVO')} | Área CAR: {meta.get('area_car_ha', 0.0):.4f} ha.",
+                )
+            return (
+                False,
+                [],
+                {},
+                f"Nenhum polígono encontrado na base pública do SICAR para o código '{cod_car}'. Confira se o número do recibo está correto ou importe o Shapefile (.zip) / KML.",
+            )
+        except Exception as exc:
+            erros_net.append(str(exc))
+            continue
+
+    return (
+        False,
+        [],
+        {},
+        "O servidor público do SICAR (geoserver.car.gov.br) está instável ou bloqueou a consulta automática no momento ("
+        + "; ".join(erros_net[:1])
+        + "). Você pode baixar o Shapefile (.zip) no portal consulta.car.gov.br e importar logo ao lado!",
+    )
+
+
 def importar_arquivo_kml_kmz(nome_arquivo, conteudo_bytes):
     """
     Lê arquivos .KML ou .KMZ (Google Earth) usando apenas biblioteca padrão Python,
     extraindo todas as glebas (Polígonos, Linhas e Pontos) com área (ha) e perímetro (m).
     """
     kml_bytes = conteudo_bytes
-    if str(nome_arquivo or "").lower().endswith(".kmz"):
+    nome_low = str(nome_arquivo or "").lower()
+    if nome_low.endswith(".zip"):
+        with zipfile.ZipFile(io.BytesIO(conteudo_bytes), "r") as zf:
+            nomes_zip = zf.namelist()
+            if any(n.lower().endswith(".shp") for n in nomes_zip):
+                return importar_shapefile_zip_car(nome_arquivo, conteudo_bytes)
+            kml_names = [n for n in nomes_zip if n.lower().endswith(".kml")]
+            if kml_names:
+                kml_bytes = zf.read(kml_names[0])
+            else:
+                raise ValueError("O arquivo .ZIP não contém nenhum arquivo Shapefile (.shp) nem .kml.")
+    elif nome_low.endswith(".kmz"):
         with zipfile.ZipFile(io.BytesIO(conteudo_bytes), "r") as zf:
             kml_names = [n for n in zf.namelist() if n.lower().endswith(".kml")]
             if not kml_names:
@@ -1757,6 +2119,55 @@ def buscar_cep_online(cep_texto):
     return None
 
 
+def normalizar_grupo_linha_credito(linha_raw, tipo_servico_raw=""):
+    """
+    Agrupa linhas de crédito semelhantes/fragmentadas dentro dos grupos unificados:
+      1. PRONAF (Agricultura Familiar)
+      2. PRONAMP (Médio Produtor Rural) — inclui Moderfrota, Inovagro, PCA, Proirriga, RenovAgro, Industrialização, Comercialização e CPR
+      3. CRÉDITO RURAL GERAL (Demais Produtores & Consórcio)
+      4. CONTRATOS RURAIS
+      5. REGULARIZAÇÃO RURAL (CAR & Cartão do Produtor)
+    """
+    lin = normalizar_espacos(linha_raw).upper()
+    srv = normalizar_espacos(tipo_servico_raw).upper()
+    comb = f"{lin} {srv}"
+
+    if lin in {g.upper() for g in GRUPOS_LINHAS_CREDITO_PADRAO}:
+        for g in GRUPOS_LINHAS_CREDITO_PADRAO:
+            if g.upper() == lin:
+                return g
+
+    if "PRONAF" in comb:
+        return "1. PRONAF (Agricultura Familiar)"
+    if any(k in comb for k in ("PRONAMP", "MODERFROTA", "INOVAGRO", "PCA", "PROIRRIGA", "RENOVAGRO", "INDUSTRIALIZA", "COMERCIALIZA", "CPR")):
+        return "2. PRONAMP (Médio Produtor Rural)"
+    if any(k in comb for k in ("CRÉDITO RURAL GERAL", "CREDITO RURAL GERAL", "DEMAIS PRODUTORES", "CONSÓRCIO", "CONSORCIO", "EMPRESARIAL")):
+        return "3. CRÉDITO RURAL GERAL (Demais Produtores & Consórcio)"
+    if "CONTRATO" in comb:
+        return "4. CONTRATOS RURAIS"
+    if any(k in comb for k in ("REGULARIZA", "CAR -", "CARTÃO DE PRODUTOR", "CARTAO DE PRODUTOR")):
+        return "5. REGULARIZAÇÃO RURAL (CAR & Cartão do Produtor)"
+    return normalizar_espacos(linha_raw) or "3. CRÉDITO RURAL GERAL (Demais Produtores & Consórcio)"
+
+
+def formatar_rotulo_modalidade(chave_servico, info_servico, mostrar_grupo=False):
+    """Exibe o nome limpo da modalidade sem repetir o prefixo quando já filtrado pela Linha."""
+    if not chave_servico:
+        return ""
+    grupo = (info_servico or {}).get("linha") or ""
+    nome_limpo = chave_servico
+    for pref in ("PRONAF - ", "PRONAMP - ", "CRÉDITO RURAL GERAL - ", "CONTRATO - "):
+        if nome_limpo.startswith(pref):
+            nome_limpo = nome_limpo[len(pref):]
+            break
+    if mostrar_grupo and grupo:
+        tag_curta = grupo.split(" (", 1)[0]
+        if ". " in tag_curta:
+            tag_curta = tag_curta.split(". ", 1)[1]
+        return f"[{tag_curta}] {nome_limpo}"
+    return nome_limpo
+
+
 @st.cache_data(ttl=60)
 def carregar_listas_auxiliares():
     """Carrega contabilidades e listas do PostgreSQL combinadas com o catálogo atualizado."""
@@ -1783,7 +2194,7 @@ def carregar_listas_auxiliares():
         s = normalizar_espacos(r["tipo_servico"])
         if s and s not in catalogo_completo:
             catalogo_completo[s] = {
-                "linha": normalizar_espacos(r["linha_credito"] or "OUTROS"),
+                "linha": normalizar_grupo_linha_credito(r["linha_credito"], s),
                 "descricao": str(r["descricao_servico"] or ""),
                 "itens": listas_db.get("ITEM", []),
             }
@@ -1801,7 +2212,7 @@ def carregar_listas_auxiliares():
                 catalogo_completo.pop(nome_s, None)
             else:
                 catalogo_completo[nome_s] = {
-                    "linha": normalizar_espacos(dados_s.get("linha") or "OUTROS"),
+                    "linha": normalizar_grupo_linha_credito(dados_s.get("linha"), nome_s),
                     "descricao": str(dados_s.get("descricao") or ""),
                     "itens": ordenar_alfabetico_ptbr(dados_s.get("itens") or []),
                 }
@@ -1857,7 +2268,7 @@ CAMPOS_ESCALARES = [
     "avalista_nome", "avalista_cpf", "conjuge_avalista_nome", "conjuge_avalista_cpf",
     "credito_modalidades", "credito_valor", "parcela_consorcio", "num_parcelas_consorcio",
     "parecer_agencia", "observacoes_internas", "senha_gov_br",
-    "geo_finalidade", "geo_responsavel_tecnico", "geo_municipio", "geo_observacao_tecnica",
+    "numero_car", "geo_finalidade", "geo_responsavel_tecnico", "geo_municipio", "geo_observacao_tecnica",
     "renda_extra_1_desc", "renda_extra_1_val",
     "renda_extra_2_desc", "renda_extra_2_val", "bens",
 ]
@@ -1947,6 +2358,8 @@ def inicializar_estado_proposta():
         "recibo_anexado": {},
         "glebas_kml": [],
         "geo_anexo": {},
+        "numero_car": "",
+        "car_consulta_dados": {},
         "analise_enquadramento": {},
         "geo_finalidade": "",
         "geo_responsavel_tecnico": "",
@@ -2418,6 +2831,9 @@ def sincronizar_anexo_geo():
         "proposta_id": int(pid) if pid else None,
         "anexado": True,
         "sistema_referencia": "SIRGAS 2000 / WGS84 (Coordenadas Geográficas)",
+        "numero_car": (st.session_state.get("numero_car") or "").strip(),
+        "status_car": str((st.session_state.get("car_consulta_dados") or {}).get("status_car") or "").strip(),
+        "car_dados": dict(st.session_state.get("car_consulta_dados") or {}),
         "finalidade": finalidade,
         "responsavel_tecnico": (st.session_state.get("geo_responsavel_tecnico") or "").strip(),
         "municipio_gleba": mun_gleba,
@@ -2587,8 +3003,11 @@ def cb_carregar_proposta(proposta_id):
     st.session_state["banco_municipio"] = row.get("banco_municipio") or ""
     st.session_state["banco_municipio_custom"] = ""
     st.session_state["imovel_beneficiado_texto"] = row["imovel_beneficiado_texto"] or ""
-    st.session_state["filtro_linha_credito"] = "TODAS AS LINHAS"
-    st.session_state["tipo_servico"] = row["tipo_servico"] or ""
+    srv_salvo_row = row["tipo_servico"] or ""
+    st.session_state["tipo_servico"] = srv_salvo_row
+    st.session_state["filtro_linha_credito"] = (
+        normalizar_grupo_linha_credito("", srv_salvo_row) if srv_salvo_row else "TODAS AS LINHAS"
+    )
     st.session_state["descricao_servico"] = row["descricao_servico"] or ""
     st.session_state["item_financiado"] = row["item_financiado"] or ""
     st.session_state["cultura"] = row["cultura"] or ""
@@ -2633,6 +3052,8 @@ def cb_carregar_proposta(proposta_id):
     st.session_state["geo_anexo"] = ga_dict
     ae_raw = row.get("analise_enquadramento")
     st.session_state["analise_enquadramento"] = dict(ae_raw) if isinstance(ae_raw, dict) else {}
+    st.session_state["numero_car"] = row.get("numero_car") or ga_dict.get("numero_car") or ""
+    st.session_state["car_consulta_dados"] = dict(ga_dict.get("car_dados") or {})
     st.session_state["geo_finalidade"] = ga_dict.get("finalidade") or ""
     st.session_state["geo_responsavel_tecnico"] = ga_dict.get("responsavel_tecnico") or ""
     st.session_state["geo_municipio"] = ga_dict.get("municipio_gleba") or ""
@@ -2787,6 +3208,7 @@ def montar_dicionario_proposta():
         "data_baixa": st.session_state.get("data_baixa"),
         "historico_pagamento": st.session_state.get("historico_pagamento") or [],
         "recibo_anexado": st.session_state.get("recibo_anexado") or {},
+        "numero_car": st.session_state.get("numero_car", "").strip(),
         "glebas_kml": st.session_state.get("glebas_kml") or [],
         "geo_anexo": geo_anexo_dict,
         "analise_enquadramento": st.session_state.get("analise_enquadramento") or {},
@@ -3000,6 +3422,7 @@ def salvar_tudo_no_banco(silencioso=False):
             "parecer_agencia": d["parecer_agencia"],
             "observacoes_internas": d["observacoes_internas"],
             "senha_gov_br": d["senha_gov_br"],
+            "numero_car": d["numero_car"],
             "glebas_kml": json.dumps(d["glebas_kml"], ensure_ascii=False),
             "geo_anexo": json.dumps(d["geo_anexo"], ensure_ascii=False),
             "checklist_docs": json.dumps(d["checklist_docs"], ensure_ascii=False),
@@ -3083,6 +3506,7 @@ def salvar_tudo_no_banco(silencioso=False):
                         parecer_agencia = :parecer_agencia,
                         observacoes_internas = :observacoes_internas,
                         senha_gov_br = :senha_gov_br,
+                        numero_car = :numero_car,
                         glebas_kml = CAST(:glebas_kml AS jsonb),
                         geo_anexo = CAST(:geo_anexo AS jsonb),
                         checklist_docs = CAST(:checklist_docs AS jsonb),
@@ -3112,7 +3536,7 @@ def salvar_tudo_no_banco(silencioso=False):
                         parcela_consorcio, num_parcelas_consorcio,
                         garantia_real_tipo, garantia_real_imovel, garantia_real_matricula,
                         descricao_acrescimos, parecer_agencia, observacoes_internas,
-                        senha_gov_br, glebas_kml, geo_anexo,
+                        senha_gov_br, numero_car, glebas_kml, geo_anexo,
                         checklist_docs, dados_producao, renda_bruta_anual, criado_por,
                         atualizado_em, atualizado_por
                     ) VALUES (
@@ -3129,7 +3553,7 @@ def salvar_tudo_no_banco(silencioso=False):
                         :parcela_consorcio, :num_parcelas_consorcio,
                         :garantia_real_tipo, :garantia_real_imovel, :garantia_real_matricula,
                         :descricao_acrescimos, :parecer_agencia, :observacoes_internas,
-                        :senha_gov_br, CAST(:glebas_kml AS jsonb), CAST(:geo_anexo AS jsonb),
+                        :senha_gov_br, :numero_car, CAST(:glebas_kml AS jsonb), CAST(:geo_anexo AS jsonb),
                         CAST(:checklist_docs AS jsonb), CAST(:dados_producao AS jsonb),
                         :renda_bruta_anual, :criado_por,
                         NOW(), :atualizado_por
@@ -4324,14 +4748,19 @@ if aba_ativa == "📋 1. Nova Proposta & Cliente":
         # OPERAÇÃO DE CRÉDITO
         st.markdown("#### 💰 Operação de Crédito, Linha, Itens Financiáveis e Culturas (MG)")
 
-        linhas_disponiveis = ["TODAS AS LINHAS"] + ordenar_alfabetico_ptbr({v["linha"] for v in catalogo_servicos.values()})
-        fl1, fl2 = st.columns([1.2, 2.8])
+        grupos_presentes = {v["linha"] for v in catalogo_servicos.values()}
+        grupos_ord = [g for g in GRUPOS_LINHAS_CREDITO_PADRAO if g in grupos_presentes] + ordenar_alfabetico_ptbr(
+            [g for g in grupos_presentes if g not in GRUPOS_LINHAS_CREDITO_PADRAO]
+        )
+        linhas_disponiveis = ["TODAS AS LINHAS"] + grupos_ord
+        fl1, fl2 = st.columns([1.55, 2.45])
         fl1.selectbox(
-            "Filtrar por Linha de Crédito",
+            "1º Escolha a Linha de Crédito (Agrupada)",
             linhas_disponiveis,
             key=preparar_widget_lista("filtro_linha_credito", linhas_disponiveis),
             on_change=cb_sync_campo,
             args=("filtro_linha_credito",),
+            help="As linhas semelhantes foram agrupadas em 5 categorias principais (PRONAF, PRONAMP, Crédito Rural Geral, Contratos Rurais e Regularização).",
         )
         linha_filtro = st.session_state["filtro_linha_credito"]
 
@@ -4346,8 +4775,13 @@ if aba_ativa == "📋 1. Nova Proposta & Cliente":
             definir_campo("item_financiado", "")
 
         fl2.selectbox(
-            "Linha + Tipo de Serviço (preenche a descrição da Ordem de Serviço automaticamente)",
+            "2º Modalidade / Tipo de Serviço (preenche a Ordem de Serviço automaticamente)",
             servicos_filtrados,
+            format_func=lambda k: formatar_rotulo_modalidade(
+                k,
+                catalogo_servicos.get(k),
+                mostrar_grupo=(linha_filtro == "TODAS AS LINHAS"),
+            ),
             key=preparar_widget_lista("tipo_servico", servicos_filtrados),
             on_change=cb_ao_trocar_servico,
             args=(catalogo_servicos,),
@@ -4506,15 +4940,151 @@ if aba_ativa == "📋 1. Nova Proposta & Cliente":
                     "Os dados das glebas ficam salvos automaticamente junto à proposta."
                 )
 
-            gl_col1, gl_col2 = st.columns([1.4, 1.6])
-            with gl_col1:
+            tab_geo_car, tab_geo_arq, tab_geo_man = st.tabs([
+                "🌿 Consultar via CAR (SICAR)",
+                "🌍 Importar Arquivo (.KML / .KMZ / Shapefile CAR .ZIP)",
+                "📍 Demarcar Manualmente / Mapa",
+            ])
+
+            # --- SUB-ABA GEO 1: CONSULTA DIRETA VIA CAR (SICAR) ---
+            with tab_geo_car:
+                st.caption(
+                    "Consulte o perímetro oficial do imóvel pelo **Nº do Recibo CAR** (ex.: `MG-3122306-4D7E91B8A2C34E5F9A1B2C3D4E5F6789`) "
+                    "diretamente na base pública do SICAR ou extraia o número automaticamente do Recibo CAR anexado na proposta."
+                )
+
+                cc1, cc2, cc3 = st.columns([2.3, 1.0, 1.1])
+                cc1.text_input(
+                    "Número de Registro / Recibo CAR *",
+                    key=preparar_widget("numero_car"),
+                    on_change=cb_sync_campo,
+                    args=("numero_car",),
+                    placeholder="Ex.: MG-3122306-4D7E91B8A2C34E5F9A1B2C3D4E5F6789",
+                )
+                cc2.write("")
+                cc2.write("")
+                btn_buscar_car = cc2.button(
+                    "🔍 Consultar CAR",
+                    type="primary",
+                    use_container_width=True,
+                    key="btn_consultar_car_sicar",
+                )
+                cc3.write("")
+                cc3.write("")
+                btn_puxar_pdf_car = cc3.button(
+                    "📄 Puxar do Recibo PDF",
+                    use_container_width=True,
+                    key="btn_extrair_car_pdf_anexo",
+                    help="Localiza automaticamente o número do CAR dentro do Recibo/Demonstrativo CAR já anexado na aba Documentos.",
+                )
+
+                if btn_puxar_pdf_car:
+                    pid_c_pdf = st.session_state.get("proposta_id_edicao")
+                    achou_car_pdf = ""
+                    if pid_c_pdf:
+                        docs_c = listar_documentos_proposta_db(pid_c_pdf, incluir_bytes=False)
+                        # Prioriza documentos do tipo CAR, depois qualquer PDF anexado
+                        ordenados_c = sorted(docs_c, key=lambda x: 0 if x.get("tipo_documento") == "CAR" else 1)
+                        for dc in ordenados_c:
+                            if str(dc.get("mime_type") or "") == "application/pdf":
+                                dfull_c = obter_documento_completo_db(dc["id"])
+                                if dfull_c:
+                                    achou_car_pdf = extrair_numero_car_de_texto_ou_pdf(dfull_c["conteudo_bytes"])
+                                    if achou_car_pdf:
+                                        break
+                    if achou_car_pdf:
+                        definir_campo("numero_car", achou_car_pdf)
+                        st.success(f"✅ Número do CAR extraído do PDF anexado: **`{achou_car_pdf}`**! Agora clique em **🔍 Consultar CAR**.")
+                        st.rerun()
+                    else:
+                        st.warning("Nenhum número de recibo CAR encontrado nos PDFs anexados desta proposta. Cole o número acima ou envie o Recibo CAR na aba Documentos.")
+
+                if btn_buscar_car:
+                    num_car_in = st.session_state.get("numero_car") or st.session_state.get("_w_numero_car") or ""
+                    ok_fmt_c, cod_norm_c, _, msg_fmt_c = normalizar_numero_car(num_car_in)
+                    if not ok_fmt_c:
+                        st.error(f"❌ {msg_fmt_c}")
+                    else:
+                        definir_campo("numero_car", cod_norm_c)
+                        with st.spinner(f"Consultando perímetro georreferenciado no SICAR ({cod_norm_c})..."):
+                            ok_sicar, glebas_car, meta_car, msg_sicar = consultar_poligono_car_online(cod_norm_c)
+                        if ok_sicar and glebas_car:
+                            st.session_state["car_consulta_dados"] = meta_car
+                            st.session_state["_car_resultado_pendente"] = {
+                                "glebas": glebas_car,
+                                "meta": meta_car,
+                                "mensagem": msg_sicar,
+                            }
+                            if meta_car.get("municipio_uf") and not st.session_state.get("geo_municipio"):
+                                definir_campo("geo_municipio", meta_car["municipio_uf"])
+                            # Marca CAR automaticamente no checklist
+                            st.session_state.setdefault("checklist_docs", {})["imov_CAR"] = True
+                            st.session_state.setdefault("_pendentes_chk_widgets", []).append("imov_CAR")
+                            st.rerun()
+                        else:
+                            st.warning(f"⚠️ {msg_sicar}")
+
+                # Exibir resultado da última consulta CAR e botão para anexar o polígono às glebas
+                res_car_pend = st.session_state.get("_car_resultado_pendente")
+                if res_car_pend and res_car_pend.get("glebas"):
+                    meta_c = res_car_pend.get("meta") or {}
+                    gl_c = res_car_pend["glebas"]
+                    st_c_str = str(meta_c.get("status_car") or "")
+                    eh_alerta_st = any(k in st_c_str.upper() for k in ("SUSPENSO", "CANCELADO", "PENDENTE"))
+                    if eh_alerta_st:
+                        st.warning(f"⚠️ **Resultado SICAR:** {res_car_pend.get('mensagem')}")
+                    else:
+                        st.success(f"✅ **Resultado SICAR:** {res_car_pend.get('mensagem')}")
+
+                    mc1, mc2, mc3, mc4 = st.columns(4)
+                    mc1.metric("Área Oficial CAR", f"{float(meta_c.get('area_car_ha') or 0.0):.4f} ha".replace(".", ","))
+                    mc2.metric("Município / UF", meta_c.get("municipio_uf") or "—")
+                    mc3.metric("Situação CAR", meta_c.get("ind_status_raw") or "ATIVO")
+                    mc4.metric("Polígonos", len(gl_c))
+
+                    b_car_add, b_car_rep = st.columns(2)
+                    if b_car_add.button(
+                        "➕ Adicionar Perímetro do CAR às Glebas",
+                        type="primary",
+                        use_container_width=True,
+                        key="btn_add_car_glebas",
+                    ):
+                        lista_atual_g = list(st.session_state.get("glebas_kml") or [])
+                        lista_atual_g.extend(gl_c)
+                        st.session_state["glebas_kml"] = lista_atual_g
+                        st.session_state.pop("_car_resultado_pendente", None)
+                        sincronizar_anexo_geo()
+                        executar_salvamento_automatico(origem="edicao")
+                        st.success("✅ Perímetro do CAR anexado às glebas da proposta!")
+                        st.rerun()
+
+                    if glebas_salvas:
+                        if b_car_rep.button(
+                            "🔄 Substituir Glebas Atuais pelo Perímetro do CAR",
+                            use_container_width=True,
+                            key="btn_rep_car_glebas",
+                        ):
+                            st.session_state["glebas_kml"] = list(gl_c)
+                            st.session_state.pop("_car_resultado_pendente", None)
+                            sincronizar_anexo_geo()
+                            executar_salvamento_automatico(origem="edicao")
+                            st.success("🔄 Glebas substituídas pelo perímetro oficial do CAR!")
+                            st.rerun()
+
+                st.caption(
+                    "🌐 Portal oficial para consulta visual ou download manual de Shapefile (`.zip`): "
+                    "[Consulta Pública do CAR (SICAR)](https://consulta.car.gov.br/)"
+                )
+
+            # --- SUB-ABA GEO 2: IMPORTAR ARQUIVO (.KML / .KMZ / SHAPEFILE .ZIP DO CAR) ---
+            with tab_geo_arq:
                 up_kml = st.file_uploader(
-                    "📂 Importar arquivo do Google Earth (.kml ou .kmz)",
-                    type=["kml", "kmz"],
+                    "📂 Selecione arquivo do Google Earth (.kml / .kmz) ou Shapefile do CAR (.zip)",
+                    type=["kml", "kmz", "zip"],
                     key="uploader_gleba_kml",
                 )
                 if up_kml is not None:
-                    if st.button("📥 Processar e Anexar Glebas do Arquivo KML/KMZ", type="primary", use_container_width=True):
+                    if st.button("📥 Processar e Anexar Glebas do Arquivo", type="primary", use_container_width=True):
                         try:
                             novas_g = importar_arquivo_kml_kmz(up_kml.name, up_kml.getvalue())
                             if novas_g:
@@ -4526,11 +5096,12 @@ if aba_ativa == "📋 1. Nova Proposta & Cliente":
                                 st.success(f"✅ {len(novas_g)} gleba(s) importada(s) de '{up_kml.name}'!")
                                 st.rerun()
                             else:
-                                st.warning("Nenhuma coordenada/polígono encontrada neste arquivo KML/KMZ.")
+                                st.warning("Nenhuma coordenada/polígono encontrada neste arquivo.")
                         except Exception as exc_kml:
-                            st.error(f"❌ Erro ao ler o arquivo KML/KMZ: {exc_kml}")
+                            st.error(f"❌ Erro ao ler o arquivo: {exc_kml}")
 
-            with gl_col2:
+            # --- SUB-ABA GEO 3: DEMARCAÇÃO MANUAL / PONTOS DO MAPA ---
+            with tab_geo_man:
                 with st.form("form_demarcacao_manual_gleba", clear_on_submit=True):
                     st.markdown("**➕ Demarcar Gleba Manualmente (ou colando pontos do mapa abaixo):**")
                     gm1, gm2 = st.columns([1.8, 1.0])
@@ -7415,11 +7986,16 @@ elif aba_ativa == "⚙️ 7. Configurações do Sistema":
                 disabled=(not master_liberado) or (not eh_novo_serv),
                 placeholder="Ex.: PRONAF - FLORESTA",
             )
-            linha_serv_in = cs2.text_input(
+            grupo_atual_s = str(info_s_atual.get("linha") or GRUPOS_LINHAS_CREDITO_PADRAO[0])
+            op_grupos_a7 = list(GRUPOS_LINHAS_CREDITO_PADRAO)
+            if grupo_atual_s and grupo_atual_s not in op_grupos_a7:
+                op_grupos_a7.append(grupo_atual_s)
+            idx_g_a7 = op_grupos_a7.index(grupo_atual_s) if grupo_atual_s in op_grupos_a7 else 0
+            linha_serv_in = cs2.selectbox(
                 "Grupo / Linha de Crédito *",
-                value="" if eh_novo_serv else str(info_s_atual.get("linha") or ""),
+                options=op_grupos_a7,
+                index=idx_g_a7,
                 disabled=not master_liberado,
-                placeholder="Ex.: PRONAF",
             )
             desc_serv_in = st.text_area(
                 "Descrição Técnica (preenche a Ordem de Serviço automaticamente)",
@@ -7435,7 +8011,7 @@ elif aba_ativa == "⚙️ 7. Configurações do Sistema":
             )
             if st.form_submit_button("💾 Salvar Linha / Serviço no Sistema", type="primary", disabled=not master_liberado, use_container_width=True):
                 nome_s_limpo = normalizar_espacos(nome_serv_in).upper()
-                linha_s_limpa = normalizar_espacos(linha_serv_in).upper()
+                linha_s_limpa = normalizar_grupo_linha_credito(linha_serv_in, nome_s_limpo)
                 itens_limpos = ordenar_alfabetico_ptbr([normalizar_espacos(x).upper() for x in itens_serv_in.splitlines() if x.strip()])
                 if not nome_s_limpo or not linha_s_limpa:
                     st.error("❌ Preencha o Nome do Serviço e o Grupo / Linha de Crédito.")

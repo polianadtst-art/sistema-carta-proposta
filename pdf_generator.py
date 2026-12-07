@@ -1,5 +1,5 @@
 # ============================================================================
-# ARQUIVO: pdf_generator.py (Versão 33.0 — Regularize Assessoria Rural)
+# ARQUIVO: pdf_generator.py (Versão 35.0 — Regularize Assessoria Rural)
 # O QUE ESTE ARQUIVO FAZ:
 #   Gera TODOS os 23 documentos oficiais em PDF (100% Preto e Branco):
 #   - Margens confortáveis (1,4 cm nas laterais e 1,3 cm no topo/rodapé)
@@ -1770,6 +1770,13 @@ def doc_croqui_georreferenciado(d, est):
     )
     obs_tec = safe(geo_info.get("observacao_tecnica"))
     sede_txt = safe(d.get("sede_regularize")) or "MATRIZ — DIVINO (MG)"
+    num_car_txt = safe(geo_info.get("numero_car") or d.get("numero_car"))
+    status_car_txt = safe(geo_info.get("status_car"))
+    car_linha_html = (
+        f"<b>Nº Recibo CAR (SICAR):</b> {num_car_txt}" + (f" ({status_car_txt})" if status_car_txt else "")
+        if num_car_txt
+        else "<b>Nº Recibo CAR (SICAR):</b>"
+    )
 
     subtit = f"Anexo Técnico {cod_geo}" + (f" — Proposta #{pid}" if pid else "") + f" | {datum_txt}"
     story_geo = []
@@ -1788,14 +1795,18 @@ def doc_croqui_georreferenciado(d, est):
             Paragraph(f"<b>Município / UF da Gleba:</b> {mun_gleba}", est["normal"]),
         ],
         [
+            Paragraph(car_linha_html, est["compacto"]),
+            Paragraph(f"<b>Sede / Resp. Técnico:</b> {sede_txt}" + (f" | {resp_tec}" if resp_tec else ""), est["compacto"]),
+        ],
+        [
             Paragraph(f"<b>Linha / Serviço:</b> {safe(d.get('tipo_servico'))}", est["compacto"]),
             Paragraph(f"<b>Item / Cultura:</b> {safe(d.get('item_financiado'))} {('(' + safe(d.get('cultura')) + ')') if safe(d.get('cultura')) else ''}", est["compacto"]),
         ],
         [
             Paragraph(f"<b>Finalidade:</b> {fin_txt}", est["compacto"]),
-            Paragraph(f"<b>Sede / Resp. Técnico:</b> {sede_txt}" + (f" | {resp_tec}" if resp_tec else ""), est["compacto"]),
+            Paragraph(f"<b>Datum / Sistema:</b> {datum_txt}", est["compacto"]),
         ],
-    ], [10.6 * cm, 7.6 * cm], est, pad_v=3.0))
+    ], [10.6 * cm, 7.6 * cm], est, pad_v=2.8))
     story_geo.append(Spacer(1, 6))
 
     # 2. Croqui Vetorial das Glebas
