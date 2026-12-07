@@ -1,5 +1,5 @@
 # ============================================================================
-# ARQUIVO: app.py (Versão 31.0 — Regularize Assessoria Rural)
+# ARQUIVO: app.py (Versão 32.0 — Regularize Assessoria Rural)
 # O QUE ESTE ARQUIVO FAZ:
 #   Sistema web multiusuário em Português do Brasil (PT-BR) conectado ao
 #   PostgreSQL (Supabase), com:
@@ -3526,7 +3526,7 @@ def salvar_documento_proposta_db(proposta_id, tipo_documento, nome_arquivo, mime
             )
             if st.session_state.get("proposta_id_edicao") == pid:
                 st.session_state.setdefault("checklist_docs", {})[chk_key] = True
-                st.session_state[f"_w_chk_{chk_key}"] = True
+                st.session_state.setdefault("_pendentes_chk_widgets", []).append(chk_key)
 
     registrar_auditoria("ANEXAR_DOCUMENTO", f"Proposta #{pid} | {tipo_documento} ({nome_arquivo})")
     return int(doc_id)
@@ -4548,6 +4548,11 @@ if aba_ativa == "📋 1. Nova Proposta & Cliente":
                         sincronizar_anexo_geo()
                         executar_salvamento_automatico(origem="edicao")
                         st.rerun()
+
+        # Aplica eventuais marcações pendentes vindas do upload de documentos ANTES de instanciar os checkboxes
+        for _chk_pend in st.session_state.pop("_pendentes_chk_widgets", []):
+            st.session_state.setdefault("checklist_docs", {})[_chk_pend] = True
+            st.session_state[f"_w_chk_{_chk_pend}"] = True
 
         # Checklist de Documentos
         st.markdown("#### ✅ Checklist de Documentos")
