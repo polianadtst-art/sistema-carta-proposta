@@ -1,5 +1,5 @@
 # ============================================================================
-# ARQUIVO: app.py (Versão 36.0 — Regularize Assessoria Rural)
+# ARQUIVO: app.py (Versão 37.0 — Regularize Assessoria Rural)
 # O QUE ESTE ARQUIVO FAZ:
 #   Sistema web multiusuário em Português do Brasil (PT-BR) conectado ao
 #   PostgreSQL (Supabase), com:
@@ -5637,7 +5637,7 @@ if aba_ativa == "📋 1. Nova Proposta & Cliente":
                     f"{info_car_auto.get('mensagem') or 'Abra a aba Dados da Proposta & Cliente -> Demarcação Georreferenciada para consultar ou importar o Shapefile.'}"
                 )
 
-                pid_doc_atual = st.session_state.get("proposta_id_edicao")
+        pid_doc_atual = st.session_state.get("proposta_id_edicao")
         d_prop_analise = montar_dicionario_proposta()
         docs_anexados_atual = listar_documentos_proposta_db(pid_doc_atual, incluir_bytes=False) if pid_doc_atual else []
         api_key_gem = obter_chave_api_gemini()
