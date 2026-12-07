@@ -1,5 +1,5 @@
 # ============================================================================
-# ARQUIVO: doc_analyzer.py (Versão 31.0 — Regularize Assessoria Rural)
+# ARQUIVO: doc_analyzer.py (Versão 33.0 — Regularize Assessoria Rural)
 # O QUE ESTE ARQUIVO FAZ:
 #   1. Prepara e valida uploads de documentos (PDF, JPG, PNG, WEBP) para o banco.
 #   2. Executa o Motor Técnico de Enquadramento no Crédito Rural (Plano Safra
@@ -20,6 +20,7 @@ import time
 import unicodedata
 import urllib.error
 import urllib.request
+import zlib
 from datetime import date, datetime
 
 from PIL import Image
@@ -130,16 +131,16 @@ def preparar_arquivo_para_upload(nome_arquivo, mime_type, raw_bytes):
         raise ValueError("Formato não suportado. Envie arquivos PDF, JPG, PNG ou WEBP.")
 
     dados_finais = bytes(raw_bytes)
-    if mime_norm.startswith("image/") and len(dados_finais) > int(2.5 * 1024 * 1024):
+    if mime_norm.startswith("image/") and len(dados_finais) > int(600 * 1024):
         try:
             img = Image.open(io.BytesIO(dados_finais))
             if img.mode in ("RGBA", "P"):
                 img = img.convert("RGB")
-            max_lado = 2200
+            max_lado = 1800
             if max(img.size) > max_lado:
                 img.thumbnail((max_lado, max_lado), Image.LANCZOS)
             buf = io.BytesIO()
-            img.save(buf, format="JPEG", quality=84, optimize=True)
+            img.save(buf, format="JPEG", quality=80, optimize=True)
             otimizado = buf.getvalue()
             if len(otimizado) < len(dados_finais):
                 dados_finais = otimizado
@@ -152,6 +153,160 @@ def preparar_arquivo_para_upload(nome_arquivo, mime_type, raw_bytes):
         raise ValueError(f"Arquivo muito grande ({mb:.1f} MB). O limite por documento é de 10 MB.")
 
     return mime_norm, dados_finais
+
+
+
+ROTULOS_CATEGORIAS_DOCS = {
+    "PROPONENTE": "Proponente (Produtor / Cônjuge)",
+    "IMOVEL": "Imóvel Rural (CAR, ITR, CCIR, Matrícula)",
+    "COOBRIGADOS": "Coobrigados / Avalistas",
+    "OPERACAO_BANCO": "Operação / Exigências Bancárias",
+    "OUTROS": "Outros Documentos",
+}
+
+REGRAS_IDENTIFICACAO_DOC = [
+    ("CAR", ("CAR", "SICAR", "CADASTRO AMBIENTAL", "RECIBO AMBIENTAL", "MG-"), ("CADASTRO AMBIENTAL RURAL", "SICAR", "RECIBO DE INSCRICAO DO IMOVEL RURAL NO CAR", "RESERVA LEGAL", "AREA DE PRESERVACAO PERMANENTE"), 12),
+    ("CAF/DAP (Pronaf)", ("CAF", "DAP", "PRONAF", "AGRICULTURA FAMILIAR"), ("CADASTRO NACIONAL DA AGRICULTURA FAMILIAR", "DECLARACAO DE APTIDAO AO PRONAF", "UNIDADE FAMILIAR DE PRODUCAO AGRARIA", "UFPA", "MDA"), 12),
+    ("CCIR", ("CCIR", "INCRA"), ("CERTIFICADO DE CADASTRO DE IMOVEL RURAL", "INSTITUTO NACIONAL DE COLONIZACAO E REFORMA AGRARIA", "INCRA", "MODULO FISCAL"), 12),
+    ("ITR", ("ITR", "DIAC", "DIAT", "CIB", "NIRF"), ("IMPOSTO SOBRE A PROPRIEDADE TERRITORIAL RURAL", "DIAC", "DIAT", "DECLARACAO DO ITR"), 12),
+    ("Certidão de Inteiro Teor (atual)", ("INTEIRO TEOR", "MATRICULA", "ONUS", "REGISTRO DE IMOVEIS", "CERTIDAO IMOVEL", "ESCRITURA"), ("CERTIDAO DE INTEIRO TEOR", "OFICIAL DE REGISTRO DE IMOVEIS", "LIVRO 2", "REGISTRO GERAL", "ONUS REAIS", "AVERBACAO"), 11),
+    ("Identidade ou CNH", ("CNH", "IDENTIDADE", "RG", "CARTEIRA DE HABILITACAO", "DOC PESSOAL", "DOCUMENTO PESSOAL"), ("CARTEIRA NACIONAL DE HABILITACAO", "REGISTRO GERAL", "SECRETARIA DE SEGURANCA PUBLICA", "DATA DE NASCIMENTO", "FILIACAO"), 10),
+    ("Identidade/CNH Cônjuge", ("CNH CONJUGE", "RG CONJUGE", "IDENTIDADE CONJUGE", "ESPOSA", "MARIDO", "COMPANHEIRA", "COMPANHEIRO"), ("CARTEIRA NACIONAL DE HABILITACAO", "REGISTRO GERAL"), 13),
+    ("Cert. Casamento", ("CASAMENTO", "UNIAO ESTAVEL", "CERTIDAO CASAMENTO"), ("CERTIDAO DE CASAMENTO", "REGISTRO CIVIL DAS PESSOAS NATURAIS", "REGIME DE BENS", "COMUNHAO PARCIAL", "COMUNHAO UNIVERSAL"), 12),
+    ("Comp. de endereço (atual)", ("ENDERECO", "RESIDENCIA", "CEMIG", "COPASA", "ENERGIA", "CONTA DE LUZ", "CONTA DE AGUA", "TELEFONE"), ("COMPANHIA ENERGETICA DE MINAS GERAIS", "CEMIG", "COPASA", "FATURA DE ENERGIA", "COMPROVANTE DE RESIDENCIA", "UNIDADE CONSUMIDORA"), 11),
+    ("Cartão do Produtor", ("CARTAO PRODUTOR", "CARTAO DO PRODUTOR", "INSCRICAO ESTADUAL", "PRODUTOR RURAL"), ("INSCRICAO ESTADUAL", "PRODUTOR RURAL", "SECRETARIA DE ESTADO DE FAZENDA", "CADASTRO DE PRODUTOR RURAL"), 11),
+    ("IRPF", ("IRPF", "IMPOSTO DE RENDA", "DECLARACAO RENDA", "RECIBO IR", "DIRPF"), ("IMPOSTO SOBRE A RENDA DA PESSOA FISICA", "DECLARACAO DE AJUSTE ANUAL", "ATIVIDADE RURAL", "RECEITA FEDERAL DO BRASIL"), 12),
+    ("Guias (NF da Cultura)", ("GUIA", "NOTA FISCAL", "NFE", "NF-E", "NFP", "VENDA CAFE", "COMERCIALIZACAO", "SAFRA"), ("NOTA FISCAL ELETRONICA", "DANFE", "NOTA FISCAL DE PRODUTOR", "OPERACAO COM CAFE", "PESO LIQUIDO"), 10),
+    ("Orçamento do bem", ("ORCAMENTO", "COTACAO", "PROPOSTA COMERCIAL", "FATURA PROFORMA", "EQUIPAMENTO", "TRATOR", "MAQUINA"), ("ORCAMENTO", "VALIDADE DA PROPOSTA", "VALOR UNITARIO", "VALOR TOTAL", "CONDICOES DE PAGAMENTO"), 10),
+    ("Contrato (Arrendamento, Parceria ou Comodato)", ("ARRENDAMENTO", "PARCERIA", "COMODATO", "CONTRATO RURAL", "ANUENCIA"), ("CONTRATO DE ARRENDAMENTO RURAL", "CONTRATO DE PARCERIA AGRICOLA", "CONTRATO DE COMODATO", "ARRENDANTE", "ARRENDATARIO", "COMODANTE", "COMODATARIO"), 12),
+    ("CND Federal / ITR (Receita Federal)", ("CND", "CERTIDAO NEGATIVA", "DEBITOS FEDERAIS", "REGULARIDADE FISCAL"), ("CERTIDAO NEGATIVA DE DEBITOS", "CERTIDAO POSITIVA COM EFEITOS DE NEGATIVA", "TRIBUTOS FEDERAIS", "DIVIDA ATIVA DA UNIAO"), 11),
+    ("Levantamento Patrimonial / Balanço", ("PATRIMONIAL", "BALANCO", "RELACAO DE BENS", "INVENTARIO"), ("LEVANTAMENTO PATRIMONIAL", "BALANCO PATRIMONIAL", "ATIVO CIRCULANTE", "PATRIMONIO LIQUIDO", "RELACAO DE BENS"), 11),
+    ("Análise de Solo / Recomendação Agronômica", ("SOLO", "ANALISE DE SOLO", "RECOMENDACAO AGRONOMICA", "CALAGEM", "ADUBACAO"), ("ANALISE DE SOLO", "LABORATORIO DE SOLOS", "SATURACAO POR BASES", "RECOMENDACAO DE CALAGEM", "FOSFORO", "POTASSIO"), 11),
+    ("Projeto Técnico / Planilha de Custos", ("PROJETO TECNICO", "PLANILHA DE CUSTOS", "PLANO SIMPLES", "CRONOGRAMA", "LAUDO"), ("PROJETO TECNICO", "ORCAMENTO ANALITICO", "CRONOGRAMA FISICO", "RESPONSAVEL TECNICO", "CREA"), 10),
+    ("Licença ou Dispensa Ambiental / Outorga", ("LICENCA", "DISPENSA", "OUTORGA", "IGAM", "SEMAD", "AMBIENTAL", "SUPRESSAO"), ("DISPENSA DE LICENCIAMENTO", "LICENCA AMBIENTAL", "OUTORGA DE DIREITO DE USO", "INSTITUTO MINEIRO DE GESTAO DAS AGUAS", "SEMAD"), 11),
+    ("Declaração / Comprovante de Renda Agropecuária (80%)", ("RENDA AGROPECUARIA", "DECLARACAO 80", "80%", "PRONAMP RENDA"), ("80%", "RENDA BRUTA ANUAL", "ATIVIDADE AGROPECUARIA", "PRONAMP"), 11),
+    ("Formulários / Autorizações Bancárias Assinadas (SCR/SICOR)", ("SCR", "SICOR", "BACEN", "AUTORIZACAO", "TERMO SICOOB", "BNDES", "INVEST CAIXA", "TERMO BRADESCO"), ("SISTEMA DE INFORMACOES DE CREDITO", "SCR", "SICOR", "BANCO CENTRAL DO BRASIL", "AUTORIZACAO PARA CONSULTA"), 11),
+]
+
+
+def _extrair_texto_rapido_pdf(raw_bytes, max_chars=5000):
+    """Extrai texto de streams PDF em milissegundos usando apenas zlib (zero dependências externas)."""
+    if not raw_bytes or not raw_bytes[:10].startswith(b"%PDF"):
+        return ""
+    partes_txt = []
+    for m in re.finditer(rb"stream\r?\n(.*?)\r?\nendstream", raw_bytes[:1_500_000], flags=re.S):
+        bloco = m.group(1)
+        try:
+            dec = zlib.decompress(bloco)
+        except Exception:
+            dec = bloco
+        for tm in re.finditer(rb"\(([^\(\)\\]{2,140})\)", dec):
+            try:
+                s_item = tm.group(1).decode("latin-1", errors="ignore").strip()
+                if s_item and any(ch.isalpha() for ch in s_item):
+                    partes_txt.append(s_item)
+            except Exception:
+                pass
+        if sum(len(x) for x in partes_txt) >= max_chars:
+            break
+    return " ".join(partes_txt)[:max_chars]
+
+
+def identificar_documento_automatico(nome_arquivo, mime_type="", raw_bytes=b"", categoria_forcada=None):
+    """
+    Identifica automaticamente o Tipo de Documento e a Categoria a partir do nome do
+    arquivo e (quando for PDF) do texto interno, em milissegundos e sem depender de API.
+    Se `categoria_forcada` for informada (ex.: 'IMOVEL'), prioriza os tipos daquela categoria.
+    """
+    nome_norm = _norm_txt(os.path.splitext(str(nome_arquivo or ""))[0]).replace("_", " ").replace("-", " ")
+    eh_avalista = any(k in nome_norm for k in ("AVALISTA", "COOBRIGADO", "FIADOR"))
+    eh_conjuge = any(k in nome_norm for k in ("CONJUGE", "ESPOSA", "MARIDO", "COMPANHEIRA", "COMPANHEIRO"))
+
+    texto_pdf = ""
+    if str(mime_type or "").lower() == "application/pdf" or str(nome_arquivo or "").lower().endswith(".pdf"):
+        texto_pdf = _norm_txt(_extrair_texto_rapido_pdf(raw_bytes))
+
+    melhor_tipo = None
+    melhor_score = 0
+    origem_det = "Padrão"
+
+    for tipo_doc, pals_nome, pals_pdf, peso in REGRAS_IDENTIFICACAO_DOC:
+        cfg_d = CATALOGO_DOCS_ANEXOS.get(tipo_doc) or {}
+        cat_d = cfg_d.get("categoria") or "OUTROS"
+
+        if categoria_forcada and categoria_forcada not in ("TODAS", "OUTROS") and cat_d != categoria_forcada:
+            continue
+
+        score = 0
+        bateu_nome = False
+        bateu_pdf = False
+
+        for p in pals_nome:
+            p_n = _norm_txt(p)
+            if not p_n:
+                continue
+            if re.search(rf"(^|\b){re.escape(p_n)}(\b|$)", nome_norm) or (len(p_n) >= 4 and p_n in nome_norm):
+                score += peso + (4 if len(p_n) >= 5 else 2)
+                bateu_nome = True
+
+        if texto_pdf:
+            for pp in pals_pdf:
+                pp_n = _norm_txt(pp)
+                if pp_n and pp_n in texto_pdf:
+                    score += peso
+                    bateu_pdf = True
+
+        if eh_conjuge and "Cônjuge" in tipo_doc:
+            score += 8
+        if eh_avalista and cat_d == "COOBRIGADOS":
+            score += 10
+        elif (not eh_avalista) and cat_d == "COOBRIGADOS" and not categoria_forcada:
+            score -= 8
+
+        if score > melhor_score:
+            melhor_score = score
+            melhor_tipo = tipo_doc
+            if bateu_nome and bateu_pdf:
+                origem_det = "Nome + Conteúdo PDF"
+            elif bateu_pdf:
+                origem_det = "Conteúdo do PDF"
+            elif bateu_nome:
+                origem_det = "Nome do arquivo"
+
+    if melhor_tipo and (eh_avalista or categoria_forcada == "COOBRIGADOS"):
+        mapa_aval = {
+            "Identidade ou CNH": "Avalista — Identidade ou CNH",
+            "Identidade/CNH Cônjuge": "Avalista — Identidade/CNH Cônjuge",
+            "Cert. Casamento": "Avalista — Certidão de Casamento",
+            "Comp. de endereço (atual)": "Avalista — Comp. Endereço (atual)",
+        }
+        if melhor_tipo in mapa_aval:
+            melhor_tipo = mapa_aval[melhor_tipo]
+
+    if melhor_tipo and melhor_score >= 8:
+        cat_final = (CATALOGO_DOCS_ANEXOS.get(melhor_tipo) or {}).get("categoria") or (categoria_forcada or "OUTROS")
+        conf = "ALTA" if melhor_score >= 16 else "MÉDIA"
+        return {
+            "tipo_documento": melhor_tipo,
+            "categoria": cat_final,
+            "confianca": conf,
+            "origem": origem_det,
+        }
+
+    fallback_por_cat = {
+        "PROPONENTE": "Identidade ou CNH",
+        "IMOVEL": "Certidão de Inteiro Teor (atual)",
+        "COOBRIGADOS": "Avalista — Identidade ou CNH",
+        "OPERACAO_BANCO": "Outro Documento Complementar",
+    }
+    tipo_fb = fallback_por_cat.get(categoria_forcada or "", "Outro Documento Complementar")
+    cat_fb = (CATALOGO_DOCS_ANEXOS.get(tipo_fb) or {}).get("categoria") or "OUTROS"
+    return {
+        "tipo_documento": tipo_fb,
+        "categoria": cat_fb,
+        "confianca": "REVISAR",
+        "origem": "Sugestão padrão (revise se necessário)",
+    }
 
 
 def verificar_validade_documento(doc):
@@ -577,6 +732,7 @@ Responda EXCLUSIVAMENTE em JSON válido com exatamente estas chaves:
 {{
   "status": "APROVADO" ou "ALERTA" ou "REPROVADO",
   "documento_identificado": "nome real do documento visto no arquivo",
+  "tipo_catalogo_sugerido": "escolha exatamente um destes valores: Análise de Solo / Recomendação Agronômica | Avalista — Certidão de Casamento | Avalista — Comp. Endereço (atual) | Avalista — Identidade ou CNH | Avalista — Identidade/CNH Cônjuge | CAF/DAP (Pronaf) | CAR | CCIR | CND Federal / ITR (Receita Federal) | Cartão do Produtor | Cert. Casamento | Certidão de Inteiro Teor (atual) | Comp. de endereço (atual) | Contrato (Arrendamento, Parceria ou Comodato) | Declaração / Comprovante de Renda Agropecuária (80%) | Formulários / Autorizações Bancárias Assinadas (SCR/SICOR) | Guias (NF da Cultura) | IRPF | ITR | Identidade ou CNH | Identidade/CNH Cônjuge | Levantamento Patrimonial / Balanço | Licença ou Dispensa Ambiental / Outorga | Orçamento do bem | Outro Documento Complementar | Projeto Técnico / Planilha de Custos",
   "corresponde_tipo_selecionado": true ou false,
   "legibilidade": "BOA" ou "REGULAR" ou "ILEGIVEL",
   "titular_confere": "SIM" ou "PARCIAL" ou "NAO" ou "NAO_IDENTIFICADO",
@@ -610,6 +766,7 @@ Responda EXCLUSIVAMENTE em JSON válido com exatamente estas chaves:
     resultado = {
         "status": status_norm,
         "documento_identificado": str(parsed.get("documento_identificado") or tipo_doc),
+        "tipo_catalogo_sugerido": str(parsed.get("tipo_catalogo_sugerido") or "").strip(),
         "corresponde_tipo_selecionado": bool(parsed.get("corresponde_tipo_selecionado", True)),
         "legibilidade": str(parsed.get("legibilidade") or "BOA").upper(),
         "titular_confere": str(parsed.get("titular_confere") or "NAO_IDENTIFICADO").upper(),

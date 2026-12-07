@@ -1,5 +1,5 @@
 # ============================================================================
-# ARQUIVO: app.py (Versão 32.0 — Regularize Assessoria Rural)
+# ARQUIVO: app.py (Versão 33.0 — Regularize Assessoria Rural)
 # O QUE ESTE ARQUIVO FAZ:
 #   Sistema web multiusuário em Português do Brasil (PT-BR) conectado ao
 #   PostgreSQL (Supabase), com:
@@ -72,9 +72,11 @@ from config import (
     TODOS_OS_DOCUMENTOS,
 )
 from doc_analyzer import (
+    ROTULOS_CATEGORIAS_DOCS,
     analisar_documento_gemini,
     avaliar_enquadramento_e_banco,
     gerar_parecer_consolidado_ia,
+    identificar_documento_automatico,
     preparar_arquivo_para_upload,
     verificar_validade_documento,
 )
@@ -3418,17 +3420,40 @@ def _validar_acesso_proposta_unidade(proposta_id):
     return usuario_pode_acessar_sede(row["sede_r"])
 
 
+@st.cache_data(ttl=120)
+def _listar_documentos_proposta_cached(proposta_id):
+    """Consulta rápida (em cache) apenas dos metadados leves dos documentos — NUNCA baixa BYTEA."""
+    pid = int(proposta_id)
+    cols = (
+        "id, proposta_id, categoria, tipo_documento, nome_arquivo, mime_type, tamanho_bytes, "
+        "data_emissao, data_validade, status_analise, analise_ia, observacao, enviado_por, enviado_em"
+    )
+    with engine.connect() as conn:
+        rows = conn.execute(
+            text(f"SELECT {cols} FROM proposta_documentos WHERE proposta_id = :pid ORDER BY id DESC"),
+            {"pid": pid},
+        ).mappings().all()
+    resultado = []
+    for r in rows:
+        item = dict(r)
+        item["analise_ia"] = dict(item.get("analise_ia") or {}) if isinstance(item.get("analise_ia"), dict) else {}
+        resultado.append(item)
+    return resultado
+
+
 def listar_documentos_proposta_db(proposta_id, incluir_bytes=False):
-    """Lista todos os documentos anexados a uma proposta (respeitando isolamento de unidades)."""
+    """Lista os documentos anexados a uma proposta (respeitando isolamento de unidades)."""
     if not proposta_id:
         return []
     pid = int(proposta_id)
     if not _validar_acesso_proposta_unidade(pid):
         return []
+    if not incluir_bytes:
+        return [dict(x) for x in _listar_documentos_proposta_cached(pid)]
+
     cols = (
         "id, proposta_id, categoria, tipo_documento, nome_arquivo, mime_type, tamanho_bytes, "
-        "data_emissao, data_validade, status_analise, analise_ia, observacao, enviado_por, enviado_em"
-        + (", conteudo_bytes" if incluir_bytes else "")
+        "data_emissao, data_validade, status_analise, analise_ia, observacao, enviado_por, enviado_em, conteudo_bytes"
     )
     with engine.connect() as conn:
         rows = conn.execute(
@@ -3445,8 +3470,9 @@ def listar_documentos_proposta_db(proposta_id, incluir_bytes=False):
     return resultado
 
 
-def obter_documento_completo_db(doc_id):
-    """Carrega um documento específico com seus bytes para download, visualização ou análise IA."""
+@st.cache_data(ttl=300)
+def _obter_documento_bytes_cached(doc_id):
+    """Carrega os bytes de um único documento sob demanda e mantém em cache temporário."""
     with engine.connect() as conn:
         row = conn.execute(
             text("""
@@ -3457,7 +3483,7 @@ def obter_documento_completo_db(doc_id):
             """),
             {"did": int(doc_id)},
         ).mappings().first()
-    if not row or not usuario_pode_acessar_sede(row["sede_r"]):
+    if not row:
         return None
     item = dict(row)
     if isinstance(item.get("conteudo_bytes"), memoryview):
@@ -3466,54 +3492,102 @@ def obter_documento_completo_db(doc_id):
     return item
 
 
-def salvar_documento_proposta_db(proposta_id, tipo_documento, nome_arquivo, mime_type, raw_bytes, data_emissao=None, data_validade=None, observacao=""):
-    """Grava arquivo PDF/imagem na tabela proposta_documentos e marca automaticamente o item no checklist."""
+def obter_documento_completo_db(doc_id):
+    """Carrega um documento específico com seus bytes (validando unidade)."""
+    item = _obter_documento_bytes_cached(int(doc_id))
+    if not item or not usuario_pode_acessar_sede(item.get("sede_r")):
+        return None
+    return dict(item)
+
+
+def salvar_lote_documentos_proposta_db(proposta_id, itens_lote):
+    """
+    Salva VÁRIOS documentos de uma só vez em 1 ÚNICA TRANSAÇÃO atômica no PostgreSQL:
+    - Otimiza imagens e valida formatos em memória antes de abrir conexão;
+    - Executa INSERT em lote;
+    - Marca todos os itens correspondentes do Checklist de uma vez;
+    - Registra 1 único evento consolidado no Log de Auditoria.
+    Retorna (lista_ids_criados, erros_lista).
+    """
     if not tem_permissao("criar_editar_proposta"):
         raise PermissionError("Seu perfil não possui permissão para anexar documentos.")
     pid = int(proposta_id)
     if not _validar_acesso_proposta_unidade(pid):
         raise PermissionError("Acesso negado: esta proposta pertence a outra unidade do escritório.")
 
-    mime_ok, bytes_ok = preparar_arquivo_para_upload(nome_arquivo, mime_type, raw_bytes)
-    cfg_doc = CATALOGO_DOCS_ANEXOS.get(tipo_documento) or {}
-    categoria = cfg_doc.get("categoria") or "OUTROS"
+    preparados = []
+    erros = []
+    chaves_checklist_marcar = []
+
+    for it in (itens_lote or []):
+        nome_arq = str(it.get("nome_arquivo") or "").strip()
+        raw_b = it.get("raw_bytes") or b""
+        mime_in = str(it.get("mime_type") or "")
+        tipo_doc = str(it.get("tipo_documento") or "").strip()
+        cat_in = str(it.get("categoria") or "").strip()
+
+        if not tipo_doc:
+            det = identificar_documento_automatico(nome_arq, mime_in, raw_b, categoria_forcada=cat_in or None)
+            tipo_doc = det["tipo_documento"]
+            if not cat_in:
+                cat_in = det["categoria"]
+
+        cfg_doc = CATALOGO_DOCS_ANEXOS.get(tipo_doc) or {}
+        cat_final = cat_in or cfg_doc.get("categoria") or "OUTROS"
+
+        try:
+            mime_ok, bytes_ok = preparar_arquivo_para_upload(nome_arq, mime_in, raw_b)
+        except Exception as exc_prep:
+            erros.append(f"{nome_arq}: {exc_prep}")
+            continue
+
+        preparados.append({
+            "pid": pid,
+            "cat": cat_final[:40],
+            "tipo": tipo_doc[:140],
+            "nome": nome_arq[:255],
+            "mime": mime_ok,
+            "tam": len(bytes_ok),
+            "dados": bytes_ok,
+            "dt_e": it.get("data_emissao"),
+            "dt_v": it.get("data_validade"),
+            "obs": str(it.get("observacao") or "").strip(),
+            "usr": usuario_atual,
+        })
+        chk_k = cfg_doc.get("checklist_key") or ""
+        if chk_k and chk_k not in chaves_checklist_marcar:
+            chaves_checklist_marcar.append(chk_k)
+
+    if not preparados:
+        return [], erros
+
+    ids_criados = []
+    sql_ins_doc = text("""
+        INSERT INTO proposta_documentos (
+            proposta_id, categoria, tipo_documento, nome_arquivo, mime_type,
+            tamanho_bytes, conteudo_bytes, data_emissao, data_validade,
+            status_analise, analise_ia, observacao, enviado_por, enviado_em
+        ) VALUES (
+            :pid, :cat, :tipo, :nome, :mime,
+            :tam, :dados, :dt_e, :dt_v,
+            'PENDENTE', '{}'::jsonb, :obs, :usr, NOW()
+        ) RETURNING id
+    """)
 
     with engine.begin() as conn:
-        doc_id = conn.execute(
-            text("""
-                INSERT INTO proposta_documentos (
-                    proposta_id, categoria, tipo_documento, nome_arquivo, mime_type,
-                    tamanho_bytes, conteudo_bytes, data_emissao, data_validade,
-                    status_analise, analise_ia, observacao, enviado_por, enviado_em
-                ) VALUES (
-                    :pid, :cat, :tipo, :nome, :mime,
-                    :tam, :dados, :dt_e, :dt_v,
-                    'PENDENTE', '{}'::jsonb, :obs, :usr, NOW()
-                ) RETURNING id
-            """),
-            {
-                "pid": pid,
-                "cat": categoria,
-                "tipo": str(tipo_documento).strip()[:140],
-                "nome": str(nome_arquivo).strip()[:255],
-                "mime": mime_ok,
-                "tam": len(bytes_ok),
-                "dados": bytes_ok,
-                "dt_e": data_emissao,
-                "dt_v": data_validade,
-                "obs": str(observacao or "").strip(),
-                "usr": usuario_atual,
-            },
-        ).scalar()
+        for p_row in preparados:
+            new_id = conn.execute(sql_ins_doc, p_row).scalar()
+            if new_id:
+                ids_criados.append(int(new_id))
 
-        chk_key = cfg_doc.get("checklist_key") or ""
-        if chk_key:
+        if chaves_checklist_marcar:
             row_chk = conn.execute(
                 text("SELECT COALESCE(checklist_docs, '{}'::jsonb) AS chk FROM propostas WHERE id = :pid"),
                 {"pid": pid},
             ).mappings().first()
             chk_db = dict(row_chk["chk"] or {}) if row_chk else {}
-            chk_db[chk_key] = True
+            for ck in chaves_checklist_marcar:
+                chk_db[ck] = True
             conn.execute(
                 text("""
                     UPDATE propostas
@@ -3524,20 +3598,50 @@ def salvar_documento_proposta_db(proposta_id, tipo_documento, nome_arquivo, mime
                 """),
                 {"chk": json.dumps(chk_db, ensure_ascii=False), "u": usuario_atual, "pid": pid},
             )
-            if st.session_state.get("proposta_id_edicao") == pid:
-                st.session_state.setdefault("checklist_docs", {})[chk_key] = True
-                st.session_state.setdefault("_pendentes_chk_widgets", []).append(chk_key)
 
-    registrar_auditoria("ANEXAR_DOCUMENTO", f"Proposta #{pid} | {tipo_documento} ({nome_arquivo})")
-    return int(doc_id)
+    _listar_documentos_proposta_cached.clear()
+
+    if st.session_state.get("proposta_id_edicao") == pid and chaves_checklist_marcar:
+        for ck in chaves_checklist_marcar:
+            st.session_state.setdefault("checklist_docs", {})[ck] = True
+            st.session_state.setdefault("_pendentes_chk_widgets", []).append(ck)
+
+    resumo_arqs = ", ".join(f"{p['tipo']} ({p['nome']})" for p in preparados[:6])
+    if len(preparados) > 6:
+        resumo_arqs += f" +{len(preparados) - 6} arquivo(s)"
+    registrar_auditoria("ANEXAR_LOTE_DOCUMENTOS", f"Proposta #{pid} | {len(preparados)} doc(s): {resumo_arqs}")
+    return ids_criados, erros
 
 
-def atualizar_analise_documento_db(doc_id, status_analise, analise_ia_dict=None, data_emissao=None, data_validade=None, observacao=None):
-    """Atualiza status, parecer da IA, datas e observação de um documento anexado."""
+def salvar_documento_proposta_db(proposta_id, tipo_documento, nome_arquivo, mime_type, raw_bytes, data_emissao=None, data_validade=None, observacao=""):
+    """Wrapper compatível para salvar 1 documento usando o mesmo motor em lote otimizado."""
+    ids, errs = salvar_lote_documentos_proposta_db(
+        proposta_id,
+        [{
+            "tipo_documento": tipo_documento,
+            "nome_arquivo": nome_arquivo,
+            "mime_type": mime_type,
+            "raw_bytes": raw_bytes,
+            "data_emissao": data_emissao,
+            "data_validade": data_validade,
+            "observacao": observacao,
+        }],
+    )
+    if errs and not ids:
+        raise ValueError(errs[0])
+    return ids[0]
+
+
+def atualizar_analise_documento_db(doc_id, status_analise, analise_ia_dict=None, data_emissao=None, data_validade=None, observacao=None, novo_tipo_documento=None):
+    """
+    Atualiza status, parecer da IA, datas, observação e (quando reclassificado pela IA ou usuário)
+    o tipo_documento e a categoria, sincronizando também o Checklist!
+    """
     doc_cur = obter_documento_completo_db(doc_id)
     if not doc_cur:
         raise PermissionError("Documento não encontrado ou sem permissão de acesso.")
 
+    pid = int(doc_cur["proposta_id"])
     st_norm = str(status_analise or doc_cur.get("status_analise") or "PENDENTE").strip().upper()
     if st_norm not in ("PENDENTE", "APROVADO", "ALERTA", "REPROVADO"):
         st_norm = "ALERTA"
@@ -3558,11 +3662,29 @@ def atualizar_analise_documento_db(doc_id, status_analise, analise_ia_dict=None,
         except ValueError:
             pass
 
+    tipo_final = str(doc_cur.get("tipo_documento") or "Outro Documento Complementar")
+    cat_final = str(doc_cur.get("categoria") or "OUTROS")
+
+    # Se foi informado novo tipo ou se a IA sugeriu um tipo exato do catálogo quando estava genérico/divergente
+    sugestao_ia = str(ia_final.get("tipo_catalogo_sugerido") or "").strip()
+    if novo_tipo_documento and novo_tipo_documento in CATALOGO_DOCS_ANEXOS:
+        tipo_final = novo_tipo_documento
+        cat_final = CATALOGO_DOCS_ANEXOS[tipo_final].get("categoria") or cat_final
+    elif sugestao_ia in CATALOGO_DOCS_ANEXOS and (
+        tipo_final == "Outro Documento Complementar" or not ia_final.get("corresponde_tipo_selecionado", True)
+    ):
+        tipo_final = sugestao_ia
+        cat_final = CATALOGO_DOCS_ANEXOS[tipo_final].get("categoria") or cat_final
+
+    chk_k = (CATALOGO_DOCS_ANEXOS.get(tipo_final) or {}).get("checklist_key") or ""
+
     with engine.begin() as conn:
         conn.execute(
             text("""
                 UPDATE proposta_documentos
-                SET status_analise = :st,
+                SET categoria = :cat,
+                    tipo_documento = :tipo,
+                    status_analise = :st,
                     analise_ia = CAST(:ia AS jsonb),
                     data_emissao = :dt_e,
                     data_validade = :dt_v,
@@ -3570,6 +3692,8 @@ def atualizar_analise_documento_db(doc_id, status_analise, analise_ia_dict=None,
                 WHERE id = :did
             """),
             {
+                "cat": cat_final,
+                "tipo": tipo_final,
                 "st": st_norm,
                 "ia": json.dumps(ia_final, ensure_ascii=False),
                 "dt_e": dt_e_final,
@@ -3578,6 +3702,24 @@ def atualizar_analise_documento_db(doc_id, status_analise, analise_ia_dict=None,
                 "did": int(doc_id),
             },
         )
+        if chk_k:
+            row_chk = conn.execute(
+                text("SELECT COALESCE(checklist_docs, '{}'::jsonb) AS chk FROM propostas WHERE id = :pid"),
+                {"pid": pid},
+            ).mappings().first()
+            chk_db = dict(row_chk["chk"] or {}) if row_chk else {}
+            if not chk_db.get(chk_k):
+                chk_db[chk_k] = True
+                conn.execute(
+                    text("UPDATE propostas SET checklist_docs = CAST(:chk AS jsonb) WHERE id = :pid"),
+                    {"chk": json.dumps(chk_db, ensure_ascii=False), "pid": pid},
+                )
+                if st.session_state.get("proposta_id_edicao") == pid:
+                    st.session_state.setdefault("checklist_docs", {})[chk_k] = True
+                    st.session_state.setdefault("_pendentes_chk_widgets", []).append(chk_k)
+
+    _listar_documentos_proposta_cached.clear()
+    _obter_documento_bytes_cached.clear()
 
 
 def excluir_documento_proposta_db(doc_id):
@@ -3589,6 +3731,8 @@ def excluir_documento_proposta_db(doc_id):
         raise PermissionError("Documento não encontrado ou pertencente a outra unidade.")
     with engine.begin() as conn:
         conn.execute(text("DELETE FROM proposta_documentos WHERE id = :did"), {"did": int(doc_id)})
+    _listar_documentos_proposta_cached.clear()
+    _obter_documento_bytes_cached.clear()
     registrar_auditoria(
         "EXCLUIR_DOCUMENTO",
         f"Proposta #{doc_cur['proposta_id']} | {doc_cur['tipo_documento']} ({doc_cur['nome_arquivo']})",
@@ -4724,9 +4868,9 @@ if aba_ativa == "📋 1. Nova Proposta & Cliente":
     with tab_a1_docs:
         st.subheader("📎 Documentos Anexados & Análise de Enquadramento (Crédito Rural / Bancos)")
         st.caption(
-            "Anexe os documentos do produtor, do imóvel e dos avalistas diretamente na proposta (PDF ou fotos). "
-            "O sistema verifica automaticamente o enquadramento no **Plano Safra 2026/2027 (MCR)**, a conformidade "
-            "com as **solicitações do banco selecionado** e permite **análise inteligente por IA (Gemini)** dos arquivos."
+            "Envie **vários documentos de uma vez** (em lote único ou separados por categoria): o sistema identifica "
+            "automaticamente cada arquivo pelo nome e conteúdo do PDF, marca o Checklist e valida o enquadramento no "
+            "**Plano Safra 2026/2027 (MCR)** e as **solicitações do banco**."
         )
 
         if st.session_state.get("_msg_doc_acao"):
@@ -4742,9 +4886,13 @@ if aba_ativa == "📋 1. Nova Proposta & Cliente":
         pid_doc_atual = st.session_state.get("proposta_id_edicao")
         d_prop_analise = montar_dicionario_proposta()
         docs_anexados_atual = listar_documentos_proposta_db(pid_doc_atual, incluir_bytes=False) if pid_doc_atual else []
+        api_key_gem = obter_chave_api_gemini()
 
+        # --------------------------------------------------------------------
+        # A. ADICIONAR VÁRIOS DOCUMENTOS POR VEZ (POR CATEGORIA + AUTO-IDENTIFICAÇÃO)
+        # --------------------------------------------------------------------
         with st.container(border=True):
-            st.markdown("#### 📤 Adicionar Documentos à Proposta")
+            st.markdown("#### 📤 Adicionar Documentos (Salvamento Rápido em Lote + Identificação Automática)")
             if not pid_doc_atual:
                 st.info(
                     "💡 Para vincular arquivos à proposta, preencha o **Nome** e o **CPF/CNPJ real** na aba "
@@ -4754,86 +4902,189 @@ if aba_ativa == "📋 1. Nova Proposta & Cliente":
                     if st.button("💾 Salvar Proposta Agora para Liberar Anexos", type="primary", key="btn_salvar_antes_doc"):
                         pid_novo_d = salvar_tudo_no_banco(silencioso=False)
                         if pid_novo_d:
-                            st.session_state["_msg_doc_acao"] = ("ok", f"✅ Proposta #{pid_novo_d} salva! Agora você já pode anexar os documentos abaixo.")
+                            st.session_state["_msg_doc_acao"] = ("ok", f"✅ Proposta #{pid_novo_d} salva! Agora você já pode anexar vários documentos de uma vez.")
                             st.rerun()
             elif not tem_permissao("criar_editar_proposta"):
                 st.caption("🔒 Seu perfil é Somente Consulta (você pode baixar documentos e consultar as análises abaixo).")
             else:
-                cats_doc = ["TODAS", "PROPONENTE", "IMOVEL", "COOBRIGADOS", "OPERACAO_BANCO", "OUTROS"]
-                rot_cats = {
-                    "TODAS": "Todas as Categorias",
-                    "PROPONENTE": "Proponente (Produtor / Cônjuge)",
-                    "IMOVEL": "Imóvel Rural (CAR, ITR, CCIR, Matrícula)",
-                    "COOBRIGADOS": "Coobrigados / Avalistas",
-                    "OPERACAO_BANCO": "Operação / Exigências Bancárias",
-                    "OUTROS": "Outros Documentos",
-                }
-                u1, u2 = st.columns([1.2, 2.2])
-                cat_filtro_up = u1.selectbox(
-                    "Filtrar Categoria:",
-                    options=cats_doc,
-                    format_func=lambda k: rot_cats[k],
-                    key="doc_up_cat_filtro",
-                )
-                tipos_filtrados_up = [
-                    k for k, v in CATALOGO_DOCS_ANEXOS.items()
-                    if (cat_filtro_up == "TODAS" or v.get("categoria") == cat_filtro_up)
-                ]
-                tipos_filtrados_up = ordenar_alfabetico_ptbr(tipos_filtrados_up)
-                tipo_doc_up = u2.selectbox(
-                    "Tipo de Documento *",
-                    options=tipos_filtrados_up,
-                    key="doc_up_tipo_sel",
-                )
-                dica_doc_sel = (CATALOGO_DOCS_ANEXOS.get(tipo_doc_up) or {}).get("dica") or ""
-                prazo_doc_sel = (CATALOGO_DOCS_ANEXOS.get(tipo_doc_up) or {}).get("validade_dias")
-                if dica_doc_sel:
-                    prazo_txt = f" • ⏱️ Prazo bancário: até **{prazo_doc_sel} dias**." if prazo_doc_sel else ""
-                    st.caption(f"ℹ️ **O que os bancos conferem:** {dica_doc_sel}{prazo_txt}")
+                modo_env_lote, modo_env_cats = st.tabs([
+                    "⚡ Envio Rápido em Lote (Sistema Identifica Tudo)",
+                    "🗂️ Separado por Categorias (4 Blocos)",
+                ])
 
-                with st.form("form_upload_docs_proposta", clear_on_submit=True):
-                    arqs_up = st.file_uploader(
-                        "Selecione 1 ou mais arquivos (PDF, JPG, PNG ou WEBP — máx. 10 MB por arquivo):",
+                todos_tipos_ord = ordenar_alfabetico_ptbr(list(CATALOGO_DOCS_ANEXOS.keys()))
+                lote_nonce = int(st.session_state.get("_upload_lote_nonce", 0))
+
+                # --- MODO 1: ENVIO RÁPIDO EM LOTE (MISTURADO -> SISTEMA IDENTIFICA CATEGORIA + TIPO) ---
+                with modo_env_lote:
+                    arqs_lote = st.file_uploader(
+                        "Arraste ou selecione VÁRIOS arquivos de uma vez (CAR, CAF, CNH, Matrícula, ITR, CCIR, Endereço, Orçamento, etc.):",
                         type=["pdf", "jpg", "jpeg", "png", "webp"],
                         accept_multiple_files=True,
+                        key=f"up_lote_geral_{pid_doc_atual}_{lote_nonce}",
                     )
-                    ud1, ud2, ud3 = st.columns([1.0, 1.0, 2.0])
-                    dt_emi_up = ud1.date_input("Data de Emissão (opcional)", value=None, format="DD/MM/YYYY")
-                    dt_val_up = ud2.date_input("Data de Validade (opcional)", value=None, format="DD/MM/YYYY")
-                    obs_doc_up = ud3.text_input("Observação do documento (opcional)", placeholder="Ex.: Frente e verso / Matrícula atualizada")
+                    if arqs_lote:
+                        st.caption(f"🔎 **{len(arqs_lote)} arquivo(s) selecionado(s)** — o sistema identificou automaticamente a categoria e o tipo de cada um (você pode ajustar se precisar):")
+                        itens_revisados_lote = []
+                        for idx_f, arq_f in enumerate(arqs_lote):
+                            raw_f = arq_f.getvalue()
+                            mime_f = getattr(arq_f, "type", "")
+                            det = identificar_documento_automatico(arq_f.name, mime_f, raw_f, categoria_forcada=None)
+                            tipo_det = det["tipo_documento"]
+                            cat_det = det["categoria"]
+                            rot_cat_det = ROTULOS_CATEGORIAS_DOCS.get(cat_det, cat_det)
+                            conf_badge = "🟢" if det["confianca"] == "ALTA" else ("🟡" if det["confianca"] == "MÉDIA" else "⚪")
 
-                    if st.form_submit_button("📎 Anexar Documento(s) à Proposta", type="primary", use_container_width=True):
-                        if not arqs_up:
-                            st.error("❌ Selecione pelo menos um arquivo PDF ou imagem para anexar.")
-                        else:
-                            qtd_ok = 0
-                            erros_up = []
-                            for arq in arqs_up:
-                                try:
-                                    salvar_documento_proposta_db(
-                                        pid_doc_atual,
-                                        tipo_doc_up,
-                                        arq.name,
-                                        getattr(arq, "type", ""),
-                                        arq.getvalue(),
-                                        data_emissao=dt_emi_up,
-                                        data_validade=dt_val_up,
-                                        observacao=obs_doc_up,
-                                    )
-                                    qtd_ok += 1
-                                except Exception as exc_u:
-                                    erros_up.append(f"{arq.name}: {exc_u}")
-                            if qtd_ok and not erros_up:
-                                st.session_state["_msg_doc_acao"] = ("ok", f"✅ {qtd_ok} arquivo(s) anexado(s) em '{tipo_doc_up}' e marcado(s) automaticamente no Checklist!")
+                            c_f1, c_f2, c_f3 = st.columns([1.8, 1.3, 1.9])
+                            tam_f_kb = max(1, int(round(len(raw_f) / 1024.0)))
+                            c_f1.markdown(f"{conf_badge} **{arq_f.name}** ({tam_f_kb} KB)  \n*Detectado por: {det['origem']}*")
+                            c_f2.caption(f"Categoria:  \n**{rot_cat_det}**")
+                            idx_t_default = todos_tipos_ord.index(tipo_det) if tipo_det in todos_tipos_ord else 0
+                            tipo_escolhido_f = c_f3.selectbox(
+                                f"Tipo #{idx_f + 1}",
+                                options=todos_tipos_ord,
+                                index=idx_t_default,
+                                key=f"sel_lote_tipo_{pid_doc_atual}_{lote_nonce}_{idx_f}_{arq_f.name}",
+                                label_visibility="collapsed",
+                            )
+                            itens_revisados_lote.append({
+                                "tipo_documento": tipo_escolhido_f,
+                                "categoria": (CATALOGO_DOCS_ANEXOS.get(tipo_escolhido_f) or {}).get("categoria") or cat_det,
+                                "nome_arquivo": arq_f.name,
+                                "mime_type": mime_f,
+                                "raw_bytes": raw_f,
+                                "observacao": "",
+                            })
+
+                        op_ia_lote = False
+                        if api_key_gem:
+                            op_ia_lote = st.checkbox(
+                                "🤖 Também rodar análise detalhada por IA (Gemini) logo após salvar",
+                                value=False,
+                                key=f"chk_ia_apos_lote_{lote_nonce}",
+                            )
+
+                        if st.button(
+                            f"⚡ Salvar Todos os {len(itens_revisados_lote)} Documentos Agora",
+                            type="primary",
+                            use_container_width=True,
+                            key=f"btn_salvar_lote_geral_{lote_nonce}",
+                        ):
+                            with st.spinner(f"Salvando {len(itens_revisados_lote)} documento(s) em lote..."):
+                                ids_salvos, errs_lote = salvar_lote_documentos_proposta_db(pid_doc_atual, itens_revisados_lote)
+
+                            if ids_salvos and op_ia_lote and api_key_gem:
+                                prog_l = st.progress(0.0, text="Analisando documentos salvos com IA Gemini...")
+                                for i_id, did_new in enumerate(ids_salvos, start=1):
+                                    prog_l.progress(i_id / len(ids_salvos), text=f"Analisando com IA ({i_id}/{len(ids_salvos)})...")
+                                    dfull = obter_documento_completo_db(did_new)
+                                    if dfull:
+                                        ok_i, res_i, _ = analisar_documento_gemini(dfull, d_prop_analise, api_key_gem)
+                                        if ok_i and res_i:
+                                            atualizar_analise_documento_db(did_new, res_i["status"], analise_ia_dict=res_i)
+                                prog_l.empty()
+
+                            st.session_state["_upload_lote_nonce"] = lote_nonce + 1
+                            if ids_salvos and not errs_lote:
+                                st.session_state["_msg_doc_acao"] = (
+                                    "ok",
+                                    f"⚡ {len(ids_salvos)} documento(s) salvo(s) com sucesso em lote e marcado(s) automaticamente no Checklist!",
+                                )
                                 st.rerun()
-                            elif qtd_ok and erros_up:
-                                st.session_state["_msg_doc_acao"] = ("warn", f"⚠️ {qtd_ok} arquivo(s) anexado(s), mas houve erro em: " + "; ".join(erros_up))
+                            elif ids_salvos:
+                                st.session_state["_msg_doc_acao"] = (
+                                    "warn",
+                                    f"⚠️ {len(ids_salvos)} documento(s) salvo(s), mas houve aviso em: " + "; ".join(errs_lote),
+                                )
                                 st.rerun()
                             else:
-                                st.error("❌ Não foi possível anexar: " + "; ".join(erros_up))
+                                st.error("❌ Não foi possível salvar: " + "; ".join(errs_lote))
 
+                # --- MODO 2: SEPARADO POR CATEGORIAS (4 BLOCOS DEDICADOS + AUTO-IDENTIFICAÇÃO) ---
+                with modo_env_cats:
+                    st.caption(
+                        "Arraste os arquivos diretamente na caixa da respectiva categoria abaixo — o sistema identifica "
+                        "automaticamente o tipo exato dentro de cada categoria e salva tudo junto com 1 clique."
+                    )
+                    cats_nonce = int(st.session_state.get("_upload_cats_nonce", 0))
+                    blocos_cats = [
+                        ("PROPONENTE", "👤 1. Proponente (CNH, CAF/DAP, Endereço, IRPF, NF, Orçamento, Contrato)"),
+                        ("IMOVEL", "🏡 2. Imóvel Rural (CAR, ITR, CCIR, Certidão de Inteiro Teor)"),
+                        ("COOBRIGADOS", "🤝 3. Coobrigados / Avalistas (CNH, Casamento, Endereço)"),
+                        ("OPERACAO_BANCO", "🏦 4. Operação / Exigências Bancárias (CND, Balanço, Solo, Projeto, SCR)"),
+                    ]
+                    itens_por_categorias = []
+
+                    row_c1 = st.columns(2)
+                    row_c2 = st.columns(2)
+                    pares_cols = [row_c1[0], row_c1[1], row_c2[0], row_c2[1]]
+
+                    for idx_b, (cat_cod, titulo_cat) in enumerate(blocos_cats):
+                        with pares_cols[idx_b]:
+                            with st.container(border=True):
+                                st.markdown(f"**{titulo_cat}**")
+                                arqs_cat = st.file_uploader(
+                                    f"Arquivos de {cat_cod}",
+                                    type=["pdf", "jpg", "jpeg", "png", "webp"],
+                                    accept_multiple_files=True,
+                                    key=f"up_cat_{cat_cod}_{pid_doc_atual}_{cats_nonce}",
+                                    label_visibility="collapsed",
+                                )
+                                if arqs_cat:
+                                    tipos_desta_cat = ordenar_alfabetico_ptbr([
+                                        k for k, v in CATALOGO_DOCS_ANEXOS.items()
+                                        if v.get("categoria") == cat_cod or (cat_cod == "OPERACAO_BANCO" and v.get("categoria") == "OUTROS")
+                                    ])
+                                    for i_ac, arq_c in enumerate(arqs_cat):
+                                        raw_c = arq_c.getvalue()
+                                        mime_c = getattr(arq_c, "type", "")
+                                        det_c = identificar_documento_automatico(arq_c.name, mime_c, raw_c, categoria_forcada=cat_cod)
+                                        t_det_c = det_c["tipo_documento"]
+                                        idx_tc = tipos_desta_cat.index(t_det_c) if t_det_c in tipos_desta_cat else 0
+                                        t_esc_c = st.selectbox(
+                                            f"📄 {arq_c.name}",
+                                            options=tipos_desta_cat,
+                                            index=idx_tc,
+                                            key=f"sel_cat_{cat_cod}_{pid_doc_atual}_{cats_nonce}_{i_ac}_{arq_c.name}",
+                                        )
+                                        itens_por_categorias.append({
+                                            "tipo_documento": t_esc_c,
+                                            "categoria": (CATALOGO_DOCS_ANEXOS.get(t_esc_c) or {}).get("categoria") or cat_cod,
+                                            "nome_arquivo": arq_c.name,
+                                            "mime_type": mime_c,
+                                            "raw_bytes": raw_c,
+                                            "observacao": "",
+                                        })
+
+                    if itens_por_categorias:
+                        if st.button(
+                            f"💾 Salvar Todos os {len(itens_por_categorias)} Documentos das Categorias",
+                            type="primary",
+                            use_container_width=True,
+                            key=f"btn_salvar_todas_cats_{cats_nonce}",
+                        ):
+                            with st.spinner(f"Salvando {len(itens_por_categorias)} documento(s) por categoria..."):
+                                ids_c, errs_c = salvar_lote_documentos_proposta_db(pid_doc_atual, itens_por_categorias)
+                            st.session_state["_upload_cats_nonce"] = cats_nonce + 1
+                            if ids_c and not errs_c:
+                                st.session_state["_msg_doc_acao"] = (
+                                    "ok",
+                                    f"✅ {len(ids_c)} documento(s) salvo(s) nas respectivas categorias e marcado(s) automaticamente no Checklist!",
+                                )
+                                st.rerun()
+                            elif ids_c:
+                                st.session_state["_msg_doc_acao"] = (
+                                    "warn",
+                                    f"⚠️ {len(ids_c)} documento(s) salvo(s), mas houve aviso em: " + "; ".join(errs_c),
+                                )
+                                st.rerun()
+                            else:
+                                st.error("❌ Não foi possível salvar: " + "; ".join(errs_c))
+
+        # --------------------------------------------------------------------
+        # B. MOTOR DE ENQUADRAMENTO (MCR 2026/2027) & CONFORMIDADE BANCÁRIA
+        # --------------------------------------------------------------------
         resultado_regras = avaliar_enquadramento_e_banco(d_prop_analise, docs_anexados_atual)
-        api_key_gem = obter_chave_api_gemini()
         analise_salva_prop = d_prop_analise.get("analise_enquadramento") if isinstance(d_prop_analise.get("analise_enquadramento"), dict) else {}
         parecer_ia_salvo = analise_salva_prop.get("parecer_ia") if isinstance(analise_salva_prop.get("parecer_ia"), dict) else {}
 
@@ -4882,6 +5133,7 @@ if aba_ativa == "📋 1. Nova Proposta & Cliente":
                 for obs_b in resultado_regras["observacoes_banco"]:
                     st.markdown(f"- {obs_b}")
 
+        # Botões de Ação (PDF e ZIP gerados sob demanda para manter a tela instantânea!)
         ac1, ac2, ac3, ac4 = st.columns(4)
 
         if ac1.button(
@@ -4952,57 +5204,63 @@ if aba_ativa == "📋 1. Nova Proposta & Cliente":
                 else:
                     st.error(f"❌ {err_c}")
 
-        d_parecer_pdf = dict(d_prop_analise)
-        d_parecer_pdf["analise_enquadramento"] = {
-            "regras": resultado_regras,
-            "parecer_ia": parecer_ia_salvo,
-            "documentos": [
-                {
-                    "id": x["id"],
-                    "tipo_documento": x["tipo_documento"],
-                    "nome_arquivo": x["nome_arquivo"],
-                    "status_analise": x["status_analise"],
-                    "observacao": x.get("observacao", ""),
-                    "analise_ia": x.get("analise_ia") or {},
-                }
-                for x in docs_anexados_atual
-            ],
-        }
         nome_slug_doc = re.sub(r"[^A-Za-z0-9_-]+", "_", d_prop_analise.get("cliente_nome") or "PROPOSTA").strip("_") or "PROPOSTA"
+
         if tem_permissao("gerar_pdf"):
-            pdf_parecer_bytes = gerar_pdf_bytes(
-                d_parecer_pdf,
-                ["PARECER DE ENQUADRAMENTO E DOCUMENTOS"],
-                empresa_cfg=EMPRESA_ATUAL,
-                taxa_cheia_cfg=TAXA_CHEIA_ATUAL,
-            )
-            ac3.download_button(
-                "🖨️ Parecer (PDF)",
-                data=pdf_parecer_bytes,
-                file_name=f"PARECER_ENQUADRAMENTO_{nome_slug_doc}.pdf",
-                mime="application/pdf",
-                use_container_width=True,
-            )
+            if ac3.button("🖨️ Gerar Parecer (PDF)", use_container_width=True, key="btn_gerar_parecer_pdf_a1"):
+                d_parecer_pdf = dict(d_prop_analise)
+                d_parecer_pdf["analise_enquadramento"] = {
+                    "regras": resultado_regras,
+                    "parecer_ia": parecer_ia_salvo,
+                    "documentos": docs_anexados_atual,
+                }
+                st.session_state["_parecer_pdf_pronto"] = (
+                    f"PARECER_ENQUADRAMENTO_{nome_slug_doc}.pdf",
+                    gerar_pdf_bytes(
+                        d_parecer_pdf,
+                        ["PARECER DE ENQUADRAMENTO E DOCUMENTOS"],
+                        empresa_cfg=EMPRESA_ATUAL,
+                        taxa_cheia_cfg=TAXA_CHEIA_ATUAL,
+                    ),
+                )
         else:
             ac3.caption("🔒 PDF restrito")
 
         if pid_doc_atual and docs_anexados_atual:
-            zip_docs_bytes = gerar_zip_documentos_proposta(pid_doc_atual, d_prop_analise.get("cliente_nome") or "PROPOSTA")
-            ac4.download_button(
-                f"📦 Dossiê (.ZIP) [{len(docs_anexados_atual)}]",
-                data=zip_docs_bytes,
-                file_name=f"DOSSIE_DOCS_PROP_{pid_doc_atual}_{nome_slug_doc}.zip",
-                mime="application/zip",
-                use_container_width=True,
-            )
+            if ac4.button(f"📦 Gerar Dossiê (.ZIP) [{len(docs_anexados_atual)}]", use_container_width=True, key="btn_gerar_zip_docs_a1"):
+                with st.spinner("Empacotando documentos anexados..."):
+                    st.session_state["_dossie_zip_pronto"] = (
+                        f"DOSSIE_DOCS_PROP_{pid_doc_atual}_{nome_slug_doc}.zip",
+                        gerar_zip_documentos_proposta(pid_doc_atual, d_prop_analise.get("cliente_nome") or "PROPOSTA"),
+                    )
         else:
             ac4.button("📦 Dossiê (.ZIP)", disabled=True, use_container_width=True)
 
+        if st.session_state.get("_parecer_pdf_pronto"):
+            fn_par_dl, b_par_dl = st.session_state["_parecer_pdf_pronto"]
+            st.download_button(
+                f"⬇️ Baixar PDF Pronto: {fn_par_dl}",
+                data=b_par_dl,
+                file_name=fn_par_dl,
+                mime="application/pdf",
+                use_container_width=True,
+                key="dl_parecer_pdf_pronto",
+            )
+        if st.session_state.get("_dossie_zip_pronto"):
+            fn_zip_dl, b_zip_dl = st.session_state["_dossie_zip_pronto"]
+            st.download_button(
+                f"⬇️ Baixar Dossiê ZIP Pronto: {fn_zip_dl}",
+                data=b_zip_dl,
+                file_name=fn_zip_dl,
+                mime="application/zip",
+                use_container_width=True,
+                key="dl_dossie_zip_pronto",
+            )
+
         if not api_key_gem:
             st.caption(
-                "ℹ️ *Dica:* O verificador automático MCR 2026/2027 e o checklist bancário já estão funcionando acima. "
-                "Para ativar a leitura visual dos PDFs e fotos com IA Gemini, adicione `GEMINI_API_KEY = \"sua_chave\"` "
-                "nos **Secrets** do Streamlit Cloud ou cadastre-a em **⚙️ 7. Sistema → 👑 Admins Master & Banco**."
+                "ℹ️ *Dica:* A identificação automática dos arquivos e a verificação MCR 2026/2027 já funcionam sem chave. "
+                "Para ativar a leitura visual aprofundada com IA Gemini, configure `GEMINI_API_KEY` nos Secrets ou na Aba 7."
             )
 
         if parecer_ia_salvo and (parecer_ia_salvo.get("parecer_enquadramento") or parecer_ia_salvo.get("parecer_bancario")):
@@ -5024,10 +5282,13 @@ if aba_ativa == "📋 1. Nova Proposta & Cliente":
             st.caption("Clique no ícone de copiar no canto superior direito da caixa abaixo para colar direto no WhatsApp Business:")
             st.code(resultado_regras["mensagem_whatsapp"], language="text")
 
+        # --------------------------------------------------------------------
+        # C. LISTA DETALHADA DOS DOCUMENTOS ANEXADOS (LEVE — SEM BAIXAR BYTES NO RERUN!)
+        # --------------------------------------------------------------------
         st.divider()
         st.markdown(f"#### 📁 Documentos Anexados nesta Proposta ({len(docs_anexados_atual)})")
         if not docs_anexados_atual:
-            st.info("Nenhum arquivo anexado ainda nesta proposta. Use o painel de envio no topo desta aba.")
+            st.info("Nenhum arquivo anexado ainda nesta proposta. Use o envio rápido em lote ou por categoria acima.")
         else:
             badge_map = {
                 "APROVADO": "🟢 APROVADO",
@@ -5035,6 +5296,8 @@ if aba_ativa == "📋 1. Nova Proposta & Cliente":
                 "REPROVADO": "🔴 REPROVADO",
                 "PENDENTE": "⚪ PENDENTE",
             }
+            doc_dl_ativo = st.session_state.get("_doc_individual_dl_ativo") or {}
+
             for doc_item in docs_anexados_atual:
                 did = doc_item["id"]
                 st_d = str(doc_item.get("status_analise") or "PENDENTE").upper()
@@ -5043,11 +5306,12 @@ if aba_ativa == "📋 1. Nova Proposta & Cliente":
                 val_badge = " | ⛔ VENCIDO" if val_cod == "VENCIDO" else (" | ⚠️ A VENCER" if val_cod == "A_VENCER" else "")
                 tam_kb = max(1, int(round((doc_item.get("tamanho_bytes") or 0) / 1024.0)))
                 dt_env_txt = fmt_dt_brasilia(doc_item.get("enviado_em"))
+                cat_rot = ROTULOS_CATEGORIAS_DOCS.get(doc_item.get("categoria"), doc_item.get("categoria", "OUTROS"))
                 titulo_doc_exp = f"{bdg}{val_badge} — **{doc_item['tipo_documento']}** ({doc_item['nome_arquivo']} • {tam_kb} KB)"
 
                 with st.expander(titulo_doc_exp, expanded=(st_d in ("ALERTA", "REPROVADO") or val_cod == "VENCIDO")):
                     st.caption(
-                        f"Categoria: **{doc_item.get('categoria', 'OUTROS')}** | Enviado em: **{dt_env_txt}** por `{doc_item.get('enviado_por', '')}` | "
+                        f"Categoria: **{cat_rot}** | Enviado em: **{dt_env_txt}** por `{doc_item.get('enviado_por', '')}` | "
                         f"Validade: {val_msg}"
                     )
 
@@ -5073,34 +5337,46 @@ if aba_ativa == "📋 1. Nova Proposta & Cliente":
                             st.warning("**Pendências apontadas na análise:**\n" + "\n".join(f"- {p}" for p in ia_info["pendencias"]))
 
                     db1, db2, db3, db4 = st.columns([1.2, 1.3, 1.2, 0.9])
-                    doc_full_dl = obter_documento_completo_db(did)
-                    if doc_full_dl:
+                    if doc_dl_ativo.get("id") == did:
                         db1.download_button(
-                            "📥 Baixar Arquivo",
-                            data=doc_full_dl["conteudo_bytes"],
+                            "⬇️ Salvar no PC",
+                            data=doc_dl_ativo["bytes"],
                             file_name=doc_item["nome_arquivo"],
                             mime=doc_item.get("mime_type") or "application/octet-stream",
-                            key=f"dl_doc_anexo_{did}",
+                            key=f"dl_doc_pronto_{did}",
                             use_container_width=True,
                         )
+                    else:
+                        if db1.button("📥 Preparar Download", key=f"prep_dl_doc_{did}", use_container_width=True):
+                            df_one = obter_documento_completo_db(did)
+                            if df_one:
+                                st.session_state["_doc_individual_dl_ativo"] = {
+                                    "id": did,
+                                    "bytes": df_one["conteudo_bytes"],
+                                }
+                                st.rerun()
 
                     if tem_permissao("criar_editar_proposta"):
                         if db2.button("🤖 Analisar com IA", key=f"btn_ia_doc_{did}", use_container_width=True):
                             if not api_key_gem:
                                 st.error("🔑 Configure `GEMINI_API_KEY` nos Secrets do Streamlit ou na Aba 7 (Admin Master).")
-                            elif doc_full_dl:
-                                with st.spinner(f"Analisando '{doc_item['nome_arquivo']}' com Gemini..."):
-                                    ok_i, res_i, err_i = analisar_documento_gemini(doc_full_dl, d_prop_analise, api_key_gem)
-                                if ok_i and res_i:
-                                    atualizar_analise_documento_db(did, res_i["status"], analise_ia_dict=res_i)
-                                    st.session_state["_msg_doc_acao"] = ("ok", f"🤖 '{doc_item['nome_arquivo']}' analisado -> Status: {res_i['status']}.")
-                                    st.rerun()
-                                else:
-                                    st.error(f"❌ {err_i}")
+                            else:
+                                df_ia = obter_documento_completo_db(did)
+                                if df_ia:
+                                    with st.spinner(f"Analisando '{doc_item['nome_arquivo']}' com Gemini..."):
+                                        ok_i, res_i, err_i = analisar_documento_gemini(df_ia, d_prop_analise, api_key_gem)
+                                    if ok_i and res_i:
+                                        atualizar_analise_documento_db(did, res_i["status"], analise_ia_dict=res_i)
+                                        st.session_state["_msg_doc_acao"] = ("ok", f"🤖 '{doc_item['nome_arquivo']}' analisado -> Status: {res_i['status']}.")
+                                        st.rerun()
+                                    else:
+                                        st.error(f"❌ {err_i}")
 
-                        if doc_full_dl and str(doc_item.get("mime_type") or "").startswith("image/"):
+                        if str(doc_item.get("mime_type") or "").startswith("image/"):
                             if db3.checkbox("👁️ Visualizar Foto", key=f"chk_prev_img_{did}"):
-                                st.image(doc_full_dl["conteudo_bytes"], caption=doc_item["nome_arquivo"], use_container_width=True)
+                                df_img = obter_documento_completo_db(did)
+                                if df_img:
+                                    st.image(df_img["conteudo_bytes"], caption=doc_item["nome_arquivo"], use_container_width=True)
 
                         if db4.button("🗑️ Excluir", key=f"btn_del_doc_{did}", use_container_width=True):
                             excluir_documento_proposta_db(did)
@@ -5108,16 +5384,23 @@ if aba_ativa == "📋 1. Nova Proposta & Cliente":
                             st.rerun()
 
                         with st.form(f"form_rev_doc_{did}"):
-                            rv1, rv2, rv3 = st.columns([1.0, 2.2, 0.9])
+                            rv1, rv2, rv3, rv4 = st.columns([1.4, 1.0, 1.8, 0.8])
+                            idx_tp_m = todos_tipos_ord.index(doc_item["tipo_documento"]) if doc_item["tipo_documento"] in todos_tipos_ord else 0
+                            novo_tp_m = rv1.selectbox("Tipo de documento", todos_tipos_ord, index=idx_tp_m, key=f"sel_tp_doc_{did}")
                             op_st_m = ["PENDENTE", "APROVADO", "ALERTA", "REPROVADO"]
                             idx_st_m = op_st_m.index(st_d) if st_d in op_st_m else 0
-                            novo_st_m = rv1.selectbox("Status manual", op_st_m, index=idx_st_m, key=f"sel_st_doc_{did}")
-                            nova_obs_m = rv2.text_input("Observação interna do documento", value=doc_item.get("observacao") or "", key=f"txt_obs_doc_{did}")
-                            rv3.write("")
-                            rv3.write("")
-                            if rv3.form_submit_button("💾 Salvar", use_container_width=True):
-                                atualizar_analise_documento_db(did, novo_st_m, observacao=nova_obs_m)
-                                st.session_state["_msg_doc_acao"] = ("ok", f"✅ Status de '{doc_item['nome_arquivo']}' atualizado para {novo_st_m}.")
+                            novo_st_m = rv2.selectbox("Status", op_st_m, index=idx_st_m, key=f"sel_st_doc_{did}")
+                            nova_obs_m = rv3.text_input("Observação", value=doc_item.get("observacao") or "", key=f"txt_obs_doc_{did}")
+                            rv4.write("")
+                            rv4.write("")
+                            if rv4.form_submit_button("💾 Salvar", use_container_width=True):
+                                atualizar_analise_documento_db(
+                                    did,
+                                    novo_st_m,
+                                    observacao=nova_obs_m,
+                                    novo_tipo_documento=novo_tp_m,
+                                )
+                                st.session_state["_msg_doc_acao"] = ("ok", f"✅ Documento '{doc_item['nome_arquivo']}' atualizado!")
                                 st.rerun()
 
     executar_salvamento_automatico(origem="edicao")
@@ -5543,14 +5826,20 @@ elif aba_ativa == "🖨️ 4. Imprimir / PDFs (P&B)":
                 use_container_width=True,
             )
             if docs_a4 and d_pdf.get("proposta_id"):
-                zip_a4_bytes = gerar_zip_documentos_proposta(d_pdf["proposta_id"], d_pdf.get("cliente_nome") or "PROPOSTA")
-                c_p4_zip.download_button(
-                    label=f"📦 Baixar Todos os Documentos Anexados (.ZIP) [{len(docs_a4)}]",
-                    data=zip_a4_bytes,
-                    file_name=f"DOSSIE_DOCS_PROP_{d_pdf['proposta_id']}_{nome_arquivo_base}.zip",
-                    mime="application/zip",
-                    use_container_width=True,
-                )
+                if st.session_state.get("_aba4_zip_pronto_pid") == d_pdf["proposta_id"] and st.session_state.get("_aba4_zip_pronto_bytes"):
+                    c_p4_zip.download_button(
+                        label=f"⬇️ Baixar Dossiê ZIP Pronto [{len(docs_a4)}]",
+                        data=st.session_state["_aba4_zip_pronto_bytes"],
+                        file_name=f"DOSSIE_DOCS_PROP_{d_pdf['proposta_id']}_{nome_arquivo_base}.zip",
+                        mime="application/zip",
+                        use_container_width=True,
+                    )
+                else:
+                    if c_p4_zip.button(f"📦 Preparar Dossiê (.ZIP) [{len(docs_a4)}]", use_container_width=True, key="btn_prep_zip_a4"):
+                        with st.spinner("Empacotando anexos..."):
+                            st.session_state["_aba4_zip_pronto_pid"] = d_pdf["proposta_id"]
+                            st.session_state["_aba4_zip_pronto_bytes"] = gerar_zip_documentos_proposta(d_pdf["proposta_id"], d_pdf.get("cliente_nome") or "PROPOSTA")
+                            st.rerun()
 
         # Anexo Georreferenciado (NÃO entra no pacote padrão — impresso exclusivamente quando solicitado!)
         if d_pdf.get("glebas_kml"):
