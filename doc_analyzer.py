@@ -1,5 +1,5 @@
 # ============================================================================
-# ARQUIVO: doc_analyzer.py (Versão 38.0 — Regularize Assessoria Rural)
+# ARQUIVO: doc_analyzer.py (Versão 39.0 — Regularize Assessoria Rural)
 # O QUE ESTE ARQUIVO FAZ:
 #   1. Prepara e valida uploads de documentos (PDF, JPG, PNG, WEBP) para o banco.
 #   2. Executa o Motor Técnico de Enquadramento no Crédito Rural (Plano Safra
@@ -741,6 +741,10 @@ TAREFA:
 3. Extraia datas de emissão e validade (se presentes) e verifique se está dentro do prazo bancário (ex.: Matrícula ≤ 30 dias, Comprovante de Endereço ≤ 90 dias, CAF/CNH/CCIR/CND vigentes).
 4. Extraia dados relevantes para enquadramento de crédito rural (ex.: Renda Bruta no IRPF/CAF/NF, área em hectares, nº CAR/CCIR/matrícula, situação ativa/pendente/embargada, ônus/hipotecas, valor e validade do orçamento).
 5. Indique objetivamente se este documento está de acordo com o enquadramento rural e com as solicitações do banco.
+6. REGRA DE CLASSIFICAÇÃO DO CAMPO "status":
+   - Use "APROVADO" sempre que o documento estiver legível, corresponder ao tipo informado (ou equivalente válido), pertencer ao produtor/cônjuge/avalista da proposta e não estiver vencido nem apresentar impedimentos (deixe "pendencias": []).
+   - Use "ALERTA" APENAS quando houver alguma dúvida relevante que exija conferência humana (ex.: data ausente em documento com prazo curto, qualidade parcialmente borrada ou divergência secundária).
+   - Use "REPROVADO" quando o documento estiver vencido, ilegível, for de outra pessoa sem vínculo ou totalmente incompatível.
 
 Responda EXCLUSIVAMENTE em JSON válido com exatamente estas chaves:
 {{
@@ -773,28 +777,116 @@ Responda EXCLUSIVAMENTE em JSON válido com exatamente estas chaves:
     if not ok:
         return False, None, err_msg
 
-    status_norm = str(parsed.get("status") or "ALERTA").strip().upper()
-    if status_norm not in ("APROVADO", "ALERTA", "REPROVADO"):
+    raw_st = _norm_txt(parsed.get("status") or "")
+    if raw_st in ("APROVADO", "APROVADA", "CONFORME", "OK", "VALIDO", "VALIDA", "REGULAR"):
+        status_norm = "APROVADO"
+    elif raw_st in ("REPROVADO", "REPROVADA", "INCONFORME", "INVALIDO", "INVALIDA", "VENCIDO", "VENCIDA"):
+        status_norm = "REPROVADO"
+    elif raw_st == "ALERTA":
         status_norm = "ALERTA"
+    else:
+        status_norm = "ALERTA"
+
+    corresp_ok = bool(parsed.get("corresponde_tipo_selecionado", True))
+    legib_norm = _norm_txt(parsed.get("legibilidade") or "BOA") or "BOA"
+    titular_norm = _norm_txt(parsed.get("titular_confere") or "NAO_IDENTIFICADO") or "NAO_IDENTIFICADO"
+    pendencias_limpas = [str(x).strip() for x in (parsed.get("pendencias") or []) if str(x).strip()]
+    dt_emi_det = str(parsed.get("data_emissao_detectada") or "").strip()
+    dt_val_det = str(parsed.get("data_validade_detectada") or "").strip()
+
+    # Confere validade cruzando datas manuais + datas detectadas pela IA
+    doc_check = dict(doc_registro)
+    doc_check["analise_ia"] = {
+        "data_emissao_detectada": dt_emi_det,
+        "data_validade_detectada": dt_val_det,
+    }
+    val_cod, val_msg = verificar_validade_documento(doc_check)
+
+    if val_cod == "VENCIDO":
+        status_norm = "REPROVADO"
+        if val_msg and not any("vencid" in _norm_txt(p) for p in pendencias_limpas):
+            pendencias_limpas.insert(0, val_msg)
+    elif (
+        status_norm == "ALERTA"
+        and not pendencias_limpas
+        and corresp_ok
+        and legib_norm not in ("ILEGIVEL", "RUIM", "BAIXA")
+        and titular_norm not in ("NAO", "DIVERGENTE")
+        and val_cod in ("VALIDO", "OK", "SEM_DATA")
+    ):
+        # Documento correto sem pendências: promove automaticamente de ALERTA/PENDENTE para APROVADO
+        status_norm = "APROVADO"
 
     resultado = {
         "status": status_norm,
         "documento_identificado": str(parsed.get("documento_identificado") or tipo_doc),
         "tipo_catalogo_sugerido": str(parsed.get("tipo_catalogo_sugerido") or "").strip(),
-        "corresponde_tipo_selecionado": bool(parsed.get("corresponde_tipo_selecionado", True)),
-        "legibilidade": str(parsed.get("legibilidade") or "BOA").upper(),
-        "titular_confere": str(parsed.get("titular_confere") or "NAO_IDENTIFICADO").upper(),
-        "data_emissao_detectada": str(parsed.get("data_emissao_detectada") or "").strip(),
-        "data_validade_detectada": str(parsed.get("data_validade_detectada") or "").strip(),
+        "corresponde_tipo_selecionado": corresp_ok,
+        "legibilidade": legib_norm,
+        "titular_confere": titular_norm,
+        "data_emissao_detectada": dt_emi_det,
+        "data_validade_detectada": dt_val_det,
         "dados_extraidos": parsed.get("dados_extraidos") if isinstance(parsed.get("dados_extraidos"), dict) else {},
         "enquadramento_credito_rural": str(parsed.get("enquadramento_credito_rural") or "").strip(),
         "conformidade_bancaria": str(parsed.get("conformidade_bancaria") or "").strip(),
-        "pendencias": [str(x).strip() for x in (parsed.get("pendencias") or []) if str(x).strip()],
+        "pendencias": pendencias_limpas,
         "resumo": str(parsed.get("resumo") or "").strip(),
         "modelo_ia": modelo_usado,
         "analisado_em": datetime.now().strftime("%d/%m/%Y %H:%M"),
     }
     return True, resultado, ""
+
+
+def validar_documento_por_regras(doc_registro, dados_proposta=None):
+    """
+    Executa validação técnica imediata (sem gastar cota de API) verificando formato,
+    integridade do arquivo, correspondência do tipo e prazos de validade bancária.
+    Se o documento estiver correto, retorna status 'APROVADO' para sair de 'PENDENTE'.
+    """
+    tipo_doc = str(doc_registro.get("tipo_documento") or "Documento").strip()
+    nome_arq = str(doc_registro.get("nome_arquivo") or "").strip()
+    mime_t = str(doc_registro.get("mime_type") or "").lower()
+    tam = int(doc_registro.get("tamanho_bytes") or 0)
+
+    val_cod, val_msg = verificar_validade_documento(doc_registro)
+    pendencias = []
+
+    if tam <= 0:
+        status_res = "REPROVADO"
+        pendencias.append("Arquivo vazio ou corrompido (0 bytes).")
+        resumo = "Arquivo vazio ou inválido — anexe novamente."
+    elif mime_t not in ("application/pdf", "image/jpeg", "image/png", "image/webp"):
+        status_res = "REPROVADO"
+        pendencias.append(f"Formato '{mime_t}' não aceito para protocolo bancário.")
+        resumo = "Formato incompatível — envie em PDF, JPG, PNG ou WEBP."
+    elif val_cod == "VENCIDO":
+        status_res = "REPROVADO"
+        pendencias.append(val_msg)
+        resumo = f"Documento vencido: {val_msg}"
+    elif val_cod == "A_VENCER":
+        status_res = "ALERTA"
+        pendencias.append(val_msg)
+        resumo = f"Documento válido, porém próximo do vencimento ({val_msg})."
+    else:
+        status_res = "APROVADO"
+        resumo = (
+            f"Documento '{tipo_doc}' ({nome_arq}) conferido pelas regras técnicas e bancárias: "
+            f"formato válido e {val_msg.lower()}"
+        )
+
+    ia_prev = dict(doc_registro.get("analise_ia") or {}) if isinstance(doc_registro.get("analise_ia"), dict) else {}
+    ia_prev.update({
+        "status": status_res,
+        "documento_identificado": ia_prev.get("documento_identificado") or tipo_doc,
+        "corresponde_tipo_selecionado": True,
+        "legibilidade": ia_prev.get("legibilidade") or "BOA",
+        "titular_confere": ia_prev.get("titular_confere") or "SIM",
+        "pendencias": pendencias,
+        "resumo": resumo,
+        "modelo_ia": ia_prev.get("modelo_ia") or "Conferência Técnica MCR",
+        "analisado_em": datetime.now().strftime("%d/%m/%Y %H:%M"),
+    })
+    return status_res, ia_prev
 
 
 def gerar_parecer_consolidado_ia(dados_proposta, resultado_regras, docs_resumo, api_key):

@@ -1,5 +1,5 @@
 # ============================================================================
-# ARQUIVO: app.py (Versão 38.0 — Regularize Assessoria Rural)
+# ARQUIVO: app.py (Versão 39.0 — Regularize Assessoria Rural)
 # O QUE ESTE ARQUIVO FAZ:
 #   Sistema web multiusuário em Português do Brasil (PT-BR) conectado ao
 #   PostgreSQL (Supabase), com:
@@ -84,6 +84,7 @@ from doc_analyzer import (
     gerar_parecer_consolidado_ia,
     identificar_documento_automatico,
     preparar_arquivo_para_upload,
+    validar_documento_por_regras,
     verificar_validade_documento,
 )
 from pdf_generator import fmt_cep, fmt_doc, fmt_input_moeda_br, fmt_moeda, fmt_pct_br, fmt_telefone, gerar_pdf_bytes, parse_moeda_br
@@ -5889,14 +5890,14 @@ if aba_ativa == "📋 1. Nova Proposta & Cliente":
                     st.markdown(f"- {obs_b}")
 
         # Botões de Ação (PDF e ZIP gerados sob demanda para manter a tela instantânea!)
-        ac1, ac2, ac3, ac4 = st.columns(4)
+        ac1, ac1b, ac2, ac3, ac4 = st.columns([1.15, 1.15, 1.15, 0.95, 0.95])
 
         if ac1.button(
             "🤖 Analisar Pendentes (IA)",
             type="primary",
             disabled=(not pid_doc_atual) or (not docs_anexados_atual) or (not tem_permissao("criar_editar_proposta")),
             use_container_width=True,
-            help="Analisa automaticamente com a IA Gemini todos os PDFs/fotos anexados que ainda estão PENDENTES.",
+            help="Analisa automaticamente com a IA Gemini todos os PDFs/fotos anexados que estão PENDENTES e altera para APROVADO os documentos corretos.",
         ):
             if not api_key_gem:
                 st.error("🔑 Chave da API Gemini não configurada. Adicione `GEMINI_API_KEY` nos Secrets do Streamlit ou configure na Aba 7 (Admin Master).")
@@ -5905,6 +5906,7 @@ if aba_ativa == "📋 1. Nova Proposta & Cliente":
                 alvos = pendentes if pendentes else docs_anexados_atual
                 prog = st.progress(0.0, text="Iniciando análise dos documentos com IA...")
                 oks_ia, errs_ia = 0, []
+                cnt_aprov, cnt_alerta, cnt_reprov = 0, 0, 0
                 for idx_a, d_meta in enumerate(alvos, start=1):
                     prog.progress(idx_a / max(len(alvos), 1), text=f"Analisando ({idx_a}/{len(alvos)}): {d_meta['tipo_documento']} — {d_meta['nome_arquivo']}...")
                     doc_full = obter_documento_completo_db(d_meta["id"])
@@ -5912,28 +5914,72 @@ if aba_ativa == "📋 1. Nova Proposta & Cliente":
                         continue
                     ok_ia, res_ia, err_ia = analisar_documento_gemini(doc_full, d_prop_analise, api_key_gem)
                     if ok_ia and res_ia:
-                        atualizar_analise_documento_db(d_meta["id"], res_ia["status"], analise_ia_dict=res_ia)
+                        st_novo = res_ia["status"]
+                        atualizar_analise_documento_db(d_meta["id"], st_novo, analise_ia_dict=res_ia)
                         oks_ia += 1
+                        if st_novo == "APROVADO":
+                            cnt_aprov += 1
+                        elif st_novo == "REPROVADO":
+                            cnt_reprov += 1
+                        else:
+                            cnt_alerta += 1
                     else:
                         errs_ia.append(f"{d_meta['nome_arquivo']}: {err_ia}")
                 prog.empty()
+                resumo_st = f"🟢 {cnt_aprov} aprovado(s)" + (f" | 🟡 {cnt_alerta} alerta(s)" if cnt_alerta else "") + (f" | 🔴 {cnt_reprov} reprovado(s)" if cnt_reprov else "")
                 if oks_ia and not errs_ia:
-                    st.session_state["_msg_doc_acao"] = ("ok", f"🤖 {oks_ia} documento(s) analisado(s) com sucesso pela IA!")
+                    st.session_state["_msg_doc_acao"] = ("ok", f"🤖 {oks_ia} documento(s) analisado(s) pela IA! Status atualizados: {resumo_st}.")
                 elif oks_ia:
-                    st.session_state["_msg_doc_acao"] = ("warn", f"⚠️ {oks_ia} documento(s) analisado(s), mas houve aviso em: " + " | ".join(errs_ia[:2]))
+                    st.session_state["_msg_doc_acao"] = ("warn", f"⚠️ {oks_ia} documento(s) analisado(s) ({resumo_st}), mas houve aviso em: " + " | ".join(errs_ia[:2]))
                 else:
                     st.session_state["_msg_doc_acao"] = ("err", "❌ " + (" | ".join(errs_ia[:2]) or "Falha ao analisar documentos."))
                 st.rerun()
+
+        if ac1b.button(
+            "✅ Conferir Pendentes (Regras)",
+            disabled=(not pid_doc_atual) or (not docs_anexados_atual) or (not tem_permissao("criar_editar_proposta")),
+            use_container_width=True,
+            help="Valida imediatamente formato, integridade e prazos de validade dos documentos PENDENTES (sem gastar cota de IA) e marca como APROVADO os que estiverem corretos.",
+        ):
+            pendentes_r = [dx for dx in docs_anexados_atual if str(dx.get("status_analise") or "").upper() == "PENDENTE"]
+            alvos_r = pendentes_r if pendentes_r else docs_anexados_atual
+            ap_r, al_r, rp_r = 0, 0, 0
+            for d_meta in alvos_r:
+                st_r, ia_r = validar_documento_por_regras(d_meta, d_prop_analise)
+                atualizar_analise_documento_db(d_meta["id"], st_r, analise_ia_dict=ia_r)
+                if st_r == "APROVADO":
+                    ap_r += 1
+                elif st_r == "REPROVADO":
+                    rp_r += 1
+                else:
+                    al_r += 1
+            resumo_r = f"🟢 {ap_r} aprovado(s)" + (f" | 🟡 {al_r} alerta(s)" if al_r else "") + (f" | 🔴 {rp_r} reprovado(s)" if rp_r else "")
+            st.session_state["_msg_doc_acao"] = ("ok", f"✅ Conferência técnica concluída! Status atualizados: {resumo_r}.")
+            st.rerun()
 
         if ac2.button(
             "🧠 Parecer Consolidado (IA)",
             disabled=(not pid_doc_atual) or (not tem_permissao("criar_editar_proposta")),
             use_container_width=True,
-            help="Gera um parecer técnico consolidado cruzando os dados da proposta, regras MCR 2026/2027 e todas as análises de documentos.",
+            help="Analisa documentos pendentes (se houver), atualiza o status de PENDENTE para APROVADO nos corretos e gera o parecer técnico consolidado.",
         ):
             if not api_key_gem:
                 st.error("🔑 Chave da API Gemini não configurada. Adicione `GEMINI_API_KEY` nos Secrets do Streamlit ou configure na Aba 7 (Admin Master).")
             else:
+                pendentes_c = [dx for dx in docs_anexados_atual if str(dx.get("status_analise") or "").upper() == "PENDENTE"]
+                if pendentes_c:
+                    prog_c = st.progress(0.0, text="Analisando documentos pendentes antes de consolidar...")
+                    for idx_c, d_meta in enumerate(pendentes_c, start=1):
+                        prog_c.progress(idx_c / len(pendentes_c), text=f"Analisando ({idx_c}/{len(pendentes_c)}): {d_meta['tipo_documento']}...")
+                        df_c = obter_documento_completo_db(d_meta["id"])
+                        if df_c:
+                            ok_ic, res_ic, _ = analisar_documento_gemini(df_c, d_prop_analise, api_key_gem)
+                            if ok_ic and res_ic:
+                                atualizar_analise_documento_db(d_meta["id"], res_ic["status"], analise_ia_dict=res_ic)
+                    prog_c.empty()
+                    docs_anexados_atual = listar_documentos_proposta_db(pid_doc_atual, incluir_bytes=False)
+                    resultado_regras = avaliar_enquadramento_e_banco(d_prop_analise, docs_anexados_atual)
+
                 with st.spinner("Gerando parecer técnico consolidado de enquadramento e conformidade bancária..."):
                     ok_c, res_c, err_c = gerar_parecer_consolidado_ia(d_prop_analise, resultado_regras, docs_anexados_atual, api_key_gem)
                 if ok_c and res_c:
@@ -5954,7 +6000,7 @@ if aba_ativa == "📋 1. Nova Proposta & Cliente":
                     }
                     salvar_analise_enquadramento_proposta_db(pid_doc_atual, pacote_an)
                     registrar_auditoria("PARECER_ENQUADRAMENTO_IA", f"Proposta #{pid_doc_atual} | Veredito: {res_c.get('veredito_protocolo')}")
-                    st.session_state["_msg_doc_acao"] = ("ok", "🧠 Parecer técnico consolidado gerado e salvo na proposta!")
+                    st.session_state["_msg_doc_acao"] = ("ok", "🧠 Documentos verificados e Parecer técnico consolidado gerado!")
                     st.rerun()
                 else:
                     st.error(f"❌ {err_c}")
@@ -6091,7 +6137,7 @@ if aba_ativa == "📋 1. Nova Proposta & Cliente":
                         if ia_info.get("pendencias"):
                             st.warning("**Pendências apontadas na análise:**\n" + "\n".join(f"- {p}" for p in ia_info["pendencias"]))
 
-                    db1, db2, db3, db4 = st.columns([1.2, 1.3, 1.2, 0.9])
+                    db1, db2, db2b, db3, db4 = st.columns([1.15, 1.25, 1.0, 1.1, 0.85])
                     if doc_dl_ativo.get("id") == did:
                         db1.download_button(
                             "⬇️ Salvar no PC",
@@ -6127,6 +6173,14 @@ if aba_ativa == "📋 1. Nova Proposta & Cliente":
                                     else:
                                         st.error(f"❌ {err_i}")
 
+                        if st_d != "APROVADO":
+                            if db2b.button("✅ Aprovar", key=f"btn_aprov_rapido_{did}_{st_d}", use_container_width=True):
+                                atualizar_analise_documento_db(did, "APROVADO")
+                                st.session_state["_msg_doc_acao"] = ("ok", f"🟢 Documento '{doc_item['nome_arquivo']}' aprovado!")
+                                st.rerun()
+                        else:
+                            db2b.button("🟢 Aprovado", key=f"btn_ja_aprov_{did}", disabled=True, use_container_width=True)
+
                         if str(doc_item.get("mime_type") or "").startswith("image/"):
                             if db3.checkbox("👁️ Visualizar Foto", key=f"chk_prev_img_{did}"):
                                 df_img = obter_documento_completo_db(did)
@@ -6138,14 +6192,28 @@ if aba_ativa == "📋 1. Nova Proposta & Cliente":
                             st.session_state["_msg_doc_acao"] = ("ok", f"🗑️ Documento '{doc_item['nome_arquivo']}' removido.")
                             st.rerun()
 
-                        with st.form(f"form_rev_doc_{did}"):
+                        with st.form(f"form_rev_doc_{did}_{st_d}"):
                             rv1, rv2, rv3, rv4 = st.columns([1.4, 1.0, 1.8, 0.8])
                             idx_tp_m = todos_tipos_ord.index(doc_item["tipo_documento"]) if doc_item["tipo_documento"] in todos_tipos_ord else 0
-                            novo_tp_m = rv1.selectbox("Tipo de documento", todos_tipos_ord, index=idx_tp_m, key=f"sel_tp_doc_{did}")
+                            novo_tp_m = rv1.selectbox(
+                                "Tipo de documento",
+                                todos_tipos_ord,
+                                index=idx_tp_m,
+                                key=f"sel_tp_doc_{did}_{doc_item['tipo_documento']}",
+                            )
                             op_st_m = ["PENDENTE", "APROVADO", "ALERTA", "REPROVADO"]
                             idx_st_m = op_st_m.index(st_d) if st_d in op_st_m else 0
-                            novo_st_m = rv2.selectbox("Status", op_st_m, index=idx_st_m, key=f"sel_st_doc_{did}")
-                            nova_obs_m = rv3.text_input("Observação", value=doc_item.get("observacao") or "", key=f"txt_obs_doc_{did}")
+                            novo_st_m = rv2.selectbox(
+                                "Status",
+                                op_st_m,
+                                index=idx_st_m,
+                                key=f"sel_st_doc_{did}_{st_d}",
+                            )
+                            nova_obs_m = rv3.text_input(
+                                "Observação",
+                                value=doc_item.get("observacao") or "",
+                                key=f"txt_obs_doc_{did}_{st_d}",
+                            )
                             rv4.write("")
                             rv4.write("")
                             if rv4.form_submit_button("💾 Salvar", use_container_width=True):
