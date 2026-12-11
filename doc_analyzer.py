@@ -1,5 +1,5 @@
 # ============================================================================
-# ARQUIVO: doc_analyzer.py (Versão 39.0 — Regularize Assessoria Rural)
+# ARQUIVO: doc_analyzer.py (Versão 40.0 — Regularize Assessoria Rural)
 # O QUE ESTE ARQUIVO FAZ:
 #   1. Prepara e valida uploads de documentos (PDF, JPG, PNG, WEBP) para o banco.
 #   2. Executa o Motor Técnico de Enquadramento no Crédito Rural (Plano Safra
@@ -653,7 +653,17 @@ def _chamar_gemini_rest(parts, api_key, timeout_seg=75):
     body = json.dumps(payload_dict, ensure_ascii=False).encode("utf-8")
 
     erros = []
-    for modelo in GEMINI_MODELOS_FALLBACK:
+    # Tenta cada modelo e, se houver limite de taxa (429/503), faz nova rodada com espera progressiva
+    tentativas_modelos = [
+        (GEMINI_MODELOS_FALLBACK[0], 0.0),
+        (GEMINI_MODELOS_FALLBACK[1], 0.5),
+        (GEMINI_MODELOS_FALLBACK[2], 0.5),
+        (GEMINI_MODELOS_FALLBACK[0], 4.0),
+        (GEMINI_MODELOS_FALLBACK[1], 6.0),
+    ]
+    for modelo, pausa_previa in tentativas_modelos:
+        if pausa_previa > 0:
+            time.sleep(pausa_previa)
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{modelo}:generateContent"
         req = urllib.request.Request(
             url,
@@ -688,7 +698,6 @@ def _chamar_gemini_rest(parts, api_key, timeout_seg=75):
             if code in (400, 401, 403):
                 return False, None, f"Erro de autenticação/requisição na API Gemini (HTTP {code}). Confira a chave GEMINI_API_KEY. Detalhe: {err_body}", modelo
             if code in (404, 429, 503):
-                time.sleep(1.0 if code in (429, 503) else 0.2)
                 continue
             return False, None, f"Erro HTTP {code} ao consultar API Gemini ({modelo}).", modelo
         except Exception as exc:
@@ -741,10 +750,11 @@ TAREFA:
 3. Extraia datas de emissão e validade (se presentes) e verifique se está dentro do prazo bancário (ex.: Matrícula ≤ 30 dias, Comprovante de Endereço ≤ 90 dias, CAF/CNH/CCIR/CND vigentes).
 4. Extraia dados relevantes para enquadramento de crédito rural (ex.: Renda Bruta no IRPF/CAF/NF, área em hectares, nº CAR/CCIR/matrícula, situação ativa/pendente/embargada, ônus/hipotecas, valor e validade do orçamento).
 5. Indique objetivamente se este documento está de acordo com o enquadramento rural e com as solicitações do banco.
-6. REGRA DE CLASSIFICAÇÃO DO CAMPO "status":
-   - Use "APROVADO" sempre que o documento estiver legível, corresponder ao tipo informado (ou equivalente válido), pertencer ao produtor/cônjuge/avalista da proposta e não estiver vencido nem apresentar impedimentos (deixe "pendencias": []).
-   - Use "ALERTA" APENAS quando houver alguma dúvida relevante que exija conferência humana (ex.: data ausente em documento com prazo curto, qualidade parcialmente borrada ou divergência secundária).
-   - Use "REPROVADO" quando o documento estiver vencido, ilegível, for de outra pessoa sem vínculo ou totalmente incompatível.
+6. REGRA DE CLASSIFICAÇÃO DO CAMPO "status" (MUITO IMPORTANTE):
+   - Use "APROVADO" sempre que o arquivo for um documento válido e legível correspondente ao tipo anexado (ou documento complementar válido para o processo), sem erro grave (não está vencido, não é ilegível e não pertence a terceiro sem relação). Quando estiver "APROVADO", retorne "pendencias": [].
+   - NÃO marque "ALERTA" apenas por ausência de data de validade impressa em documentos permanentes (como RG/CNH dentro da validade, CAR ativo, CCIR, ITR, Cartão do Produtor, Certidão de Casamento) nem por observações genéricas.
+   - Use "ALERTA" SOMENTE se houver uma ressalva real que precise ser conferida pela equipe (ex.: Certidão de Inteiro Teor com mais de 30 dias, Comprovante de Endereço com mais de 90 dias, ou arquivo cortado).
+   - Use "REPROVADO" SOMENTE quando o documento estiver claramente vencido, totalmente ilegível ou pertencente a outra pessoa sem vínculo com a proposta.
 
 Responda EXCLUSIVAMENTE em JSON válido com exatamente estas chaves:
 {{
@@ -806,16 +816,27 @@ Responda EXCLUSIVAMENTE em JSON válido com exatamente estas chaves:
         status_norm = "REPROVADO"
         if val_msg and not any("vencid" in _norm_txt(p) for p in pendencias_limpas):
             pendencias_limpas.insert(0, val_msg)
-    elif (
-        status_norm == "ALERTA"
-        and not pendencias_limpas
-        and corresp_ok
-        and legib_norm not in ("ILEGIVEL", "RUIM", "BAIXA")
-        and titular_norm not in ("NAO", "DIVERGENTE")
-        and val_cod in ("VALIDO", "OK", "SEM_DATA")
-    ):
-        # Documento correto sem pendências: promove automaticamente de ALERTA/PENDENTE para APROVADO
-        status_norm = "APROVADO"
+    else:
+        # Se a IA não marcou REPROVADO e não há bloqueio grave (vencido, ilegível, titular errado ou tipo trocado),
+        # promove para APROVADO para que o status saia de PENDENTE -> APROVADO após a análise da IA!
+        bloqueios_graves_ia = (
+            "VENCID", "ILEGIV", "BORRAD", "CORTAD", "OUTRO TITULAR", "DIVERGENTE",
+            "EMBARG", "CANCELAD", "SUSPENS", "INCOMPATIV", "FALSO", "INVALID",
+        )
+        tem_pend_grave = any(
+            any(bg in _norm_txt(p) for bg in bloqueios_graves_ia)
+            for p in pendencias_limpas
+        )
+        if (
+            status_norm != "REPROVADO"
+            and corresp_ok
+            and legib_norm not in ("ILEGIVEL", "RUIM", "BAIXA")
+            and titular_norm not in ("NAO", "DIVERGENTE")
+            and val_cod != "VENCIDO"
+            and not tem_pend_grave
+        ):
+            status_norm = "APROVADO"
+            pendencias_limpas = []
 
     resultado = {
         "status": status_norm,
