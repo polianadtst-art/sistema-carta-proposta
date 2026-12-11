@@ -1,5 +1,5 @@
 # ============================================================================
-# ARQUIVO: doc_analyzer.py (Versão 40.0 — Regularize Assessoria Rural)
+# ARQUIVO: doc_analyzer.py (Versão 41.0 — Regularize Assessoria Rural)
 # O QUE ESTE ARQUIVO FAZ:
 #   1. Prepara e valida uploads de documentos (PDF, JPG, PNG, WEBP) para o banco.
 #   2. Executa o Motor Técnico de Enquadramento no Crédito Rural (Plano Safra

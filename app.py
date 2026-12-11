@@ -1,5 +1,5 @@
 # ============================================================================
-# ARQUIVO: app.py (Versão 40.0 — Regularize Assessoria Rural)
+# ARQUIVO: app.py (Versão 41.0 — Regularize Assessoria Rural)
 # O QUE ESTE ARQUIVO FAZ:
 #   Sistema web multiusuário em Português do Brasil (PT-BR) conectado ao
 #   PostgreSQL (Supabase), com:
@@ -2309,6 +2309,7 @@ def inicializar_estado_proposta():
         "_ultimo_hash_salvo": None,
         "_ultimo_autosave_txt": "",
         "_toast_autosave": "",
+        "_autosave_pendente": False,
         "sede_regularize": unidade_usuario_logado(),
         "local_emissao": (SEDES_REGULARIZE.get(unidade_usuario_logado()) or {}).get("cidade_padrao") or EMPRESA_ATUAL["cidade_padrao"],
         "data_proposta": date.today(),
@@ -3261,26 +3262,9 @@ def salvar_tudo_no_banco(silencioso=False):
             st.error(f"⛔ Esta proposta pertence a '{dono_prop}'. Você não tem autorização para editar propostas de outros atendentes.")
         return None
 
-    if not pode_dar_desconto_os():
-        if pid_edit_check:
-            try:
-                with engine.connect() as conn_desc:
-                    row_desc = conn_desc.execute(
-                        text("SELECT faixa_honorario_idx, desconto_extra FROM propostas WHERE id = :pid"),
-                        {"pid": int(pid_edit_check)},
-                    ).mappings().first()
-                if row_desc:
-                    definir_campo("faixa_honorario_idx", int(row_desc["faixa_honorario_idx"] or 2), atualizar_widget=False)
-                    definir_campo("desconto_extra", num_float_ou_none(row_desc["desconto_extra"]), atualizar_widget=False)
-                else:
-                    definir_campo("faixa_honorario_idx", 2, atualizar_widget=False)
-                    definir_campo("desconto_extra", None, atualizar_widget=False)
-            except Exception:
-                definir_campo("faixa_honorario_idx", 2, atualizar_widget=False)
-                definir_campo("desconto_extra", None, atualizar_widget=False)
-        else:
-            definir_campo("faixa_honorario_idx", 2, atualizar_widget=False)
-            definir_campo("desconto_extra", None, atualizar_widget=False)
+    if not pode_dar_desconto_os() and not pid_edit_check:
+        definir_campo("faixa_honorario_idx", 2, atualizar_widget=False)
+        definir_campo("desconto_extra", None, atualizar_widget=False)
 
     d = montar_dicionario_proposta()
     ok_cpf, msg_cpf, _ = validar_cpf_cnpj(d["cliente_cpf"], permitir_vazio=False)
@@ -3392,6 +3376,21 @@ def salvar_tudo_no_banco(silencioso=False):
             ).first()
             if idx == 0 and res_p:
                 prop_benef_id = res_p[0]
+
+        if not pode_dar_desconto_os() and pid_edit_check:
+            row_desc = conn.execute(
+                text("SELECT faixa_honorario_idx, desconto_extra FROM propostas WHERE id = :pid"),
+                {"pid": int(pid_edit_check)},
+            ).mappings().first()
+            if row_desc:
+                f_idx_db = int(row_desc["faixa_honorario_idx"] or 2)
+                d_ext_db = num_float_ou_none(row_desc["desconto_extra"])
+            else:
+                f_idx_db = 2
+                d_ext_db = None
+            definir_campo("faixa_honorario_idx", f_idx_db, atualizar_widget=False)
+            definir_campo("desconto_extra", d_ext_db, atualizar_widget=False)
+            d = montar_dicionario_proposta()
 
         params_prop = {
             "data_proposta": d["data_proposta"] or date.today(),
@@ -3582,6 +3581,7 @@ def salvar_tudo_no_banco(silencioso=False):
             st.session_state["proposta_criado_por"] = usuario_atual
 
     st.session_state["_ultimo_hash_salvo"] = _calcular_hash_proposta(d)
+    st.session_state["_autosave_pendente"] = False
     agora_br = datetime.now(FUSO_BRASILIA)
     hora_agora = agora_br.strftime("%H:%M:%S")
     st.session_state["proposta_atualizado_em"] = agora_br.strftime("%d/%m/%Y %H:%M")
@@ -4362,41 +4362,56 @@ def gerar_zip_documentos_proposta(proposta_id, nome_cliente="PROPOSTA"):
     return buf.getvalue()
 
 
-def executar_salvamento_automatico(origem="edicao"):
+INTERVALO_AUTOSAVE_SEG = 30
+
+
+def executar_salvamento_automatico(origem="edicao", forcar_agora=False):
     """
-    MECANISMO DE SALVAMENTO E SUBSTITUIÇÃO AUTOMÁTICA:
-    Disparado sempre que houver atualização na proposta do cliente (ao editar campos
-    ou ao trocar de aba). Valida Nome, CPF (11)/CNPJ (14), Telefone (DDD+9=11) e
-    coobrigados; havendo alteração real, atualiza e substitui automaticamente no banco!
+    MECANISMO DE SALVAMENTO AUTOMÁTICO PERIÓDICO (A CADA 30 SEGUNDOS):
+    - Durante a digitação (origem='edicao' com forcar_agora=False): NÃO acessa o banco
+      de dados (zero travamento ao digitar!). Apenas sinaliza alteração pendente em memória.
+    - A cada 30 segundos (origem='timer_30s') ou ao trocar de aba principal (origem='troca_aba'):
+      se houver alteração real desde o último salvamento, grava no banco em 1 única transação.
     """
     sincronizar_widgets_para_estado()
 
     if not st.session_state.get("auto_save_ativo", True):
+        st.session_state["_autosave_pendente"] = False
         return None
     if not tem_permissao("criar_editar_proposta"):
         return None
 
     d_atual = montar_dicionario_proposta()
     if not d_atual["cliente_nome"]:
+        st.session_state["_autosave_pendente"] = False
         return None
     ok_cpf, _, _ = validar_cpf_cnpj(d_atual["cliente_cpf"], permitir_vazio=False)
     ok_tel, _, _ = validar_telefone_br(d_atual["cliente_telefone"], permitir_vazio=True)
     ok_av, _, _ = validar_cpf_cnpj(d_atual["avalista_cpf"], permitir_vazio=True)
     ok_cj, _, _ = validar_cpf_cnpj(d_atual["conjuge_avalista_cpf"], permitir_vazio=True, somente_cpf=True)
     if not (ok_cpf and ok_tel and ok_av and ok_cj):
+        st.session_state["_autosave_pendente"] = False
         return None
 
     hash_atual = _calcular_hash_proposta(d_atual)
     if hash_atual == st.session_state.get("_ultimo_hash_salvo"):
+        st.session_state["_autosave_pendente"] = False
+        return None
+
+    # Durante digitação comum, apenas marca pendência na memória (0 ms) e aguarda o ciclo de 30s
+    if not forcar_agora and origem == "edicao":
+        st.session_state["_autosave_pendente"] = True
         return None
 
     try:
         pid = salvar_tudo_no_banco(silencioso=True)
         if pid:
             hora_agora = datetime.now(FUSO_BRASILIA).strftime("%H:%M:%S")
-            msg = f"💾 Proposta #{pid} atualizada automaticamente às {hora_agora}"
+            msg = f"💾 Proposta #{pid} salva automaticamente às {hora_agora}"
             st.session_state["_toast_autosave"] = msg
-            st.session_state["_ultimo_autosave_txt"] = f"Atualizado automaticamente às {hora_agora} (Proposta #{pid})"
+            st.session_state["_ultimo_autosave_txt"] = f"Salvo automaticamente às {hora_agora} (Proposta #{pid})"
+            st.session_state["_autosave_pendente"] = False
+            st.session_state["_ultimo_autosave_ts"] = time.time()
             return pid
     except Exception as exc:
         st.session_state["_toast_autosave"] = f"⚠️ Aviso no salvamento automático: {exc}"
@@ -4404,8 +4419,8 @@ def executar_salvamento_automatico(origem="edicao"):
 
 
 def cb_trocar_aba():
-    """Salva e substitui automaticamente qualquer alteração pendente ao trocar de aba."""
-    executar_salvamento_automatico(origem="troca_aba")
+    """Salva imediatamente qualquer alteração pendente ao trocar de página principal."""
+    executar_salvamento_automatico(origem="troca_aba", forcar_agora=True)
 
 
 def _solicitar_rolagem_topo():
@@ -4495,14 +4510,40 @@ with st.sidebar:
                 st.success(f"✅ Proposta #{pid} salva com sucesso!")
 
         st.toggle(
-            "🔄 Salvamento automático (atualiza e substitui)",
+            "🔄 Salvamento automático (a cada 30s)",
             key="auto_save_ativo",
-            help="Quando ativado, qualquer atualização na proposta do cliente atualiza e substitui automaticamente no banco de dados (ao editar ou trocar de aba).",
+            help="Salva automaticamente no banco de dados a cada 30 segundos se houver alterações (sem travar enquanto você digita) e também ao trocar de aba.",
         )
-        if st.session_state.get("_ultimo_autosave_txt"):
-            st.caption(f"🕒 {st.session_state['_ultimo_autosave_txt']}")
-        elif st.session_state.get("auto_save_ativo"):
-            st.caption("🕒 Salvamento automático ativo (preencha Nome + CPF/CNPJ).")
+
+        _deco_frag_30s = (
+            st.fragment(run_every=INTERVALO_AUTOSAVE_SEG)
+            if hasattr(st, "fragment")
+            else (lambda fn: fn)
+        )
+
+        @_deco_frag_30s
+        def _monitor_autosave_30s():
+            if not st.session_state.get("auto_save_ativo", True):
+                st.caption("⏸️ Salvamento automático pausado.")
+                return
+
+            agora_ts = time.time()
+            ult_ts = float(st.session_state.get("_ultimo_autosave_ts") or 0.0)
+            # Quando rodado via fragment(run_every=30) ou após >= 30s no fallback, executa o salvamento
+            if hasattr(st, "fragment") or (agora_ts - ult_ts >= INTERVALO_AUTOSAVE_SEG):
+                pid_auto = executar_salvamento_automatico(origem="timer_30s", forcar_agora=True)
+                if pid_auto and st.session_state.get("_toast_autosave"):
+                    st.toast(st.session_state["_toast_autosave"])
+                    st.session_state["_toast_autosave"] = ""
+
+            if st.session_state.get("_autosave_pendente"):
+                st.caption("⏳ Alterações pendentes (salva em até 30s)...")
+            elif st.session_state.get("_ultimo_autosave_txt"):
+                st.caption(f"🕒 {st.session_state['_ultimo_autosave_txt']}")
+            else:
+                st.caption("🕒 Salvamento automático a cada 30s (preencha Nome + CPF/CNPJ).")
+
+        _monitor_autosave_30s()
     else:
         st.warning("🔒 Modo Somente Consulta")
 
