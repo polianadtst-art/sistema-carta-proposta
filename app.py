@@ -1,5 +1,5 @@
 # ============================================================================
-# ARQUIVO: app.py (Versão 43.0 — Regularize Assessoria Rural)
+# ARQUIVO: app.py (Versão 44.0 — Regularize Assessoria Rural)
 # O QUE ESTE ARQUIVO FAZ:
 #   Sistema web multiusuário em Português do Brasil (PT-BR) conectado ao
 #   PostgreSQL (Supabase), com:
@@ -70,6 +70,7 @@ from config import (
     PERMISSOES_DESCRICAO,
     REGRAS_ENQUADRAMENTO_MCR_2026_2027,
     SEDES_REGULARIZE,
+    STATUS_ENVIO_BANCO_OPCOES,
     TAXA_HONORARIO_CHEIA,
     TIPOS_CLIENTE_PADRAO,
     TIPOS_CREDITO_PESSOAL_PADRAO,
@@ -82,6 +83,7 @@ from doc_analyzer import (
     _extrair_texto_rapido_pdf,
     analisar_documento_gemini,
     avaliar_enquadramento_e_banco,
+    avaliar_enquadramento_multibanco,
     gerar_parecer_consolidado_ia,
     identificar_documento_automatico,
     preparar_arquivo_para_upload,
@@ -261,6 +263,7 @@ def conectar_banco():
             conn.execute(text("ALTER TABLE propostas ADD COLUMN IF NOT EXISTS glebas_kml JSONB DEFAULT '[]'::jsonb"))
             conn.execute(text("ALTER TABLE propostas ADD COLUMN IF NOT EXISTS geo_anexo JSONB DEFAULT '{}'::jsonb"))
             conn.execute(text("ALTER TABLE propostas ADD COLUMN IF NOT EXISTS numero_car VARCHAR(80) DEFAULT ''"))
+            conn.execute(text("ALTER TABLE propostas ADD COLUMN IF NOT EXISTS bancos_adicionais JSONB DEFAULT '[]'::jsonb"))
             conn.execute(text("ALTER TABLE propostas ADD COLUMN IF NOT EXISTS analise_enquadramento JSONB DEFAULT '{}'::jsonb"))
             conn.execute(text("""
                 CREATE TABLE IF NOT EXISTS proposta_documentos (
@@ -2952,6 +2955,7 @@ def inicializar_estado_proposta():
         "banco_destino_custom": "",
         "banco_municipio": "",
         "banco_municipio_custom": "",
+        "bancos_adicionais": [],
         "cliente_cpf": "",
         "cliente_nome": "",
         "cliente_telefone": "",
@@ -3752,6 +3756,8 @@ def cb_carregar_proposta(proposta_id):
     st.session_state["banco_destino_custom"] = ""
     st.session_state["banco_municipio"] = row.get("banco_municipio") or ""
     st.session_state["banco_municipio_custom"] = ""
+    ba_raw = row.get("bancos_adicionais")
+    st.session_state["bancos_adicionais"] = [dict(x) for x in ba_raw if isinstance(x, dict)] if isinstance(ba_raw, list) else []
     st.session_state["imovel_beneficiado_texto"] = row["imovel_beneficiado_texto"] or ""
     srv_salvo_row = row["tipo_servico"] or ""
     st.session_state["tipo_servico"] = srv_salvo_row
@@ -3911,6 +3917,16 @@ def montar_dicionario_proposta():
         "parceiro": st.session_state["parceiro"],
         "banco_destino": banco_destino_final,
         "banco_municipio": banco_municipio_final,
+        "bancos_adicionais": [
+            {
+                "banco": str(b.get("banco") or "").strip(),
+                "municipio": str(b.get("municipio") or "").strip(),
+                "status": str(b.get("status") or "AGUARDANDO ENVIO").strip(),
+                "parecer": str(b.get("parecer") or "").strip(),
+            }
+            for b in (st.session_state.get("bancos_adicionais") or [])
+            if isinstance(b, dict) and str(b.get("banco") or "").strip()
+        ],
         "cliente_cpf": apenas_digitos(st.session_state["cliente_cpf"]),
         "cliente_nome": st.session_state["cliente_nome"].strip().upper(),
         "cliente_telefone": st.session_state["cliente_telefone"],
@@ -4139,6 +4155,7 @@ def salvar_tudo_no_banco(silencioso=False):
             "parceiro": d["parceiro"],
             "banco_destino": d["banco_destino"],
             "banco_municipio": d["banco_municipio"],
+            "bancos_adicionais": json.dumps(d.get("bancos_adicionais") or [], ensure_ascii=False),
             "cliente_cpf_cnpj": d["cliente_cpf"],
             "propriedade_beneficiada_id": prop_benef_id,
             "imovel_beneficiado_texto": d["imovel_beneficiado_texto"],
@@ -4232,6 +4249,7 @@ def salvar_tudo_no_banco(silencioso=False):
                         data_proposta = :data_proposta, local_emissao = :local_emissao,
                         parceiro = :parceiro, banco_destino = :banco_destino,
                         banco_municipio = :banco_municipio,
+                        bancos_adicionais = CAST(:bancos_adicionais AS jsonb),
                         cliente_cpf_cnpj = :cliente_cpf_cnpj,
                         propriedade_beneficiada_id = :propriedade_beneficiada_id,
                         imovel_beneficiado_texto = :imovel_beneficiado_texto,
@@ -4279,7 +4297,7 @@ def salvar_tudo_no_banco(silencioso=False):
             pid_final = conn.execute(
                 text("""
                     INSERT INTO propostas (
-                        sede_regularize, data_proposta, local_emissao, parceiro, banco_destino, banco_municipio,
+                        sede_regularize, data_proposta, local_emissao, parceiro, banco_destino, banco_municipio, bancos_adicionais,
                         cliente_cpf_cnpj, propriedade_beneficiada_id, imovel_beneficiado_texto,
                         tipo_servico, descricao_servico, item_financiado, cultura, carencia,
                         valor_proposto, tipo_envio_docs, data_envio_docs,
@@ -4296,7 +4314,7 @@ def salvar_tudo_no_banco(silencioso=False):
                         checklist_docs, dados_producao, renda_bruta_anual, criado_por,
                         atualizado_em, atualizado_por
                     ) VALUES (
-                        :sede_regularize, :data_proposta, :local_emissao, :parceiro, :banco_destino, :banco_municipio,
+                        :sede_regularize, :data_proposta, :local_emissao, :parceiro, :banco_destino, :banco_municipio, CAST(:bancos_adicionais AS jsonb),
                         :cliente_cpf_cnpj, :propriedade_beneficiada_id, :imovel_beneficiado_texto,
                         :tipo_servico, :descricao_servico, :item_financiado, :cultura, :carencia,
                         :valor_proposto, :tipo_envio_docs, :data_envio_docs,
@@ -5102,6 +5120,121 @@ def gerar_zip_documentos_proposta(proposta_id, nome_cliente="PROPOSTA"):
     return buf.getvalue()
 
 
+def obter_todos_bancos_proposta(d_proposta):
+    """
+    Retorna lista unificada de todos os bancos de envio da proposta:
+    1º) Banco Principal (`banco_destino` + `banco_municipio`);
+    2º) Bancos Adicionais (`bancos_adicionais`), evitando duplicatas exatas.
+    """
+    d = d_proposta or {}
+    lista = []
+    vistos = set()
+
+    b_prin = str(d.get("banco_destino") or "").strip()
+    m_prin = str(d.get("banco_municipio") or "").strip()
+    if b_prin:
+        chave_p = (b_prin.upper(), m_prin.upper())
+        vistos.add(chave_p)
+        lista.append({
+            "banco": b_prin,
+            "municipio": m_prin,
+            "principal": True,
+            "status": "PRINCIPAL",
+            "parecer": str(d.get("parecer_agencia") or "").strip(),
+        })
+
+    for b_add in (d.get("bancos_adicionais") or []):
+        if not isinstance(b_add, dict):
+            continue
+        nm_b = str(b_add.get("banco") or "").strip()
+        mn_b = str(b_add.get("municipio") or "").strip()
+        if not nm_b:
+            continue
+        chave_a = (nm_b.upper(), mn_b.upper())
+        if chave_a in vistos:
+            continue
+        vistos.add(chave_a)
+        lista.append({
+            "banco": nm_b,
+            "municipio": mn_b,
+            "principal": False,
+            "status": str(b_add.get("status") or "AGUARDANDO ENVIO").strip(),
+            "parecer": str(b_add.get("parecer") or "").strip(),
+        })
+    return lista
+
+
+def resolver_pacote_para_banco(nome_banco):
+    """Mapeia o nome do banco/cooperativa para a chave correspondente em PACOTES_BANCOS."""
+    b_up = str(nome_banco or "").strip().upper()
+    if not b_up:
+        return "PACOTE CLIENTE (SEM BANCO)"
+    for pk in PACOTES_BANCOS.keys():
+        if pk != "PACOTE CLIENTE (SEM BANCO)" and (b_up == pk or b_up.startswith(pk)):
+            return pk
+    if "BRASIL" in b_up or b_up == "BB":
+        return "BANCO DO BRASIL"
+    if "SICOOB" in b_up:
+        return "SICOOB"
+    if "CRESOL" in b_up:
+        return "CRESOL"
+    if "CAIXA" in b_up or "CEF" in b_up:
+        return "CAIXA"
+    if "BRADESCO" in b_up:
+        return "BRADESCO"
+    return "PACOTE CLIENTE (SEM BANCO)"
+
+
+def montar_docs_do_pacote_banco(d_banco, pacote_nome, incluir_abas_cliente, incluir_aval=True, incluir_geo_no_pacote=False):
+    """Monta a lista exata de folhas A4 do pacote de uma instituição financeira."""
+    docs_do_pacote = list(incluir_abas_cliente or []) + list(PACOTES_BANCOS.get(pacote_nome, []))
+    if pacote_nome == "BANCO DO BRASIL" and incluir_aval:
+        if d_banco.get("avalista_nome"):
+            docs_do_pacote.extend(["BB AVAL", "SICOR AVAL"])
+        if d_banco.get("conjuge_avalista_nome"):
+            docs_do_pacote.extend(["BB CONJUGE AVAL", "SICOR CONJUGE AVAL"])
+    if incluir_geo_no_pacote and d_banco.get("glebas_kml"):
+        docs_do_pacote.append("CROQUI GEORREFERENCIADO")
+    return docs_do_pacote
+
+
+def gerar_zip_pacotes_multibanco(d_pdf, todos_bancos, incluir_abas_cliente, incluir_aval=True, incluir_geo_no_pacote=False):
+    """
+    Gera 1 arquivo .ZIP contendo 1 pacote PDF completo e individualizado para cada banco
+    da proposta (com Carta-Proposta endereçada apenas àquele banco + formulários exclusivos dele).
+    """
+    nome_base = re.sub(r"[^A-Za-z0-9_-]+", "_", d_pdf.get("cliente_nome") or "PROPOSTA").strip("_") or "PROPOSTA"
+    buf = io.BytesIO()
+    nomes_usados = set()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        for idx_b, b_info in enumerate(todos_bancos, start=1):
+            nm_b = str(b_info.get("banco") or "").strip()
+            mn_b = str(b_info.get("municipio") or "").strip()
+            if not nm_b:
+                continue
+            d_b = dict(d_pdf)
+            d_b["banco_destino"] = nm_b
+            d_b["banco_municipio"] = mn_b or d_pdf.get("banco_municipio", "")
+            pacote_b = resolver_pacote_para_banco(nm_b)
+            docs_b = montar_docs_do_pacote_banco(
+                d_b,
+                pacote_b,
+                incluir_abas_cliente,
+                incluir_aval=incluir_aval,
+                incluir_geo_no_pacote=incluir_geo_no_pacote,
+            )
+            if not docs_b:
+                continue
+            pdf_b = gerar_pdf_bytes(d_b, docs_b, empresa_cfg=EMPRESA_ATUAL, taxa_cheia_cfg=TAXA_CHEIA_ATUAL)
+            slug_b = re.sub(r"[^A-Za-z0-9_-]+", "_", nm_b).strip("_")[:40] or f"BANCO_{idx_b}"
+            arq_nome = f"{idx_b:02d}_PACOTE_{slug_b}_{nome_base}.pdf"
+            while arq_nome in nomes_usados:
+                arq_nome = f"{idx_b:02d}_{len(nomes_usados)}_PACOTE_{slug_b}_{nome_base}.pdf"
+            nomes_usados.add(arq_nome)
+            zf.writestr(arq_nome, pdf_b)
+    return buf.getvalue()
+
+
 INTERVALO_AUTOSAVE_SEG = 30
 
 
@@ -5628,6 +5761,164 @@ if aba_ativa == "📋 1. Nova Proposta & Cliente":
                 )
             if mun_sel_atual in mapa_insts_sede:
                 st.caption(f"🏦 **Instituições presentes em {mun_sel_atual}:** " + " • ".join(mapa_insts_sede[mun_sel_atual]))
+
+        # ====================================================================
+        # ENVIO MULTIBANCO (1 PROPOSTA -> VÁRIOS BANCOS SEM DUPLICAR CADASTRO)
+        # ====================================================================
+        bancos_extras = list(st.session_state.get("bancos_adicionais") or [])
+        rot_exp_mb = (
+            f"🏦 Enviar esta Proposta para Mais Bancos (Multibanco) — +{len(bancos_extras)} banco(s) adicional(is)"
+            if bancos_extras
+            else "🏦 Enviar esta Proposta para Mais Bancos (Multibanco) — Opcional"
+        )
+        with st.expander(rot_exp_mb, expanded=bool(bancos_extras)):
+            st.caption(
+                "Mantenha **1 única proposta** (mesmo cliente, mesma produção, mesmos documentos e 1 única Ordem de Serviço) "
+                "e adicione abaixo outros bancos/cooperativas onde ela também será protocolada. Na **Aba 4 (PDFs)** você "
+                "imprime o pacote individual de cada banco (ou todos juntos em `.ZIP`) sem misturar nomes entre agências."
+            )
+
+            # Formulário para adicionar novo banco adicional (respeitando municípios/bancos da Sede ativa)
+            if eh_sede_matriz:
+                mb_b1, mb_b2, mb_b3 = st.columns([1.5, 1.8, 1.2])
+                op_mb_bancos = [""] + ordenar_alfabetico_ptbr(list(insts_sede_cidade)) + ["OUTRA INSTITUIÇÃO (DIGITAR MANUALMENTE)"]
+                mb_banco_sel = mb_b1.selectbox("Banco / Cooperativa Adicional", op_mb_bancos, key="sel_mb_add_banco_mat")
+                op_mb_muns = [""] + ordenar_alfabetico_ptbr(list(muns_sede_base)) + ["OUTRO MUNICÍPIO (DIGITAR MANUALMENTE)"]
+                mun_padrao_mb = st.session_state.get("banco_municipio") or ""
+                idx_mun_mb = op_mb_muns.index(mun_padrao_mb) if mun_padrao_mb in op_mb_muns else 0
+                mb_mun_sel = mb_b2.selectbox("Município da Agência", op_mb_muns, index=idx_mun_mb, key="sel_mb_add_mun_mat")
+                mb_st_sel = mb_b3.selectbox("Status Inicial", STATUS_ENVIO_BANCO_OPCOES, index=0, key="sel_mb_add_st_mat")
+            else:
+                mb_b1, mb_b2, mb_b3 = st.columns([1.6, 1.7, 1.2])
+                op_mb_muns = [""] + ordenar_alfabetico_ptbr(list(muns_sede_base)) + ["OUTRO MUNICÍPIO (DIGITAR MANUALMENTE)"]
+                mun_padrao_mb = st.session_state.get("banco_municipio") or ""
+                idx_mun_mb = op_mb_muns.index(mun_padrao_mb) if mun_padrao_mb in op_mb_muns else 0
+                mb_mun_sel = mb_b1.selectbox("1º Município da Agência", op_mb_muns, index=idx_mun_mb, key="sel_mb_add_mun_reg")
+                insts_mb_mun = (
+                    ordenar_alfabetico_ptbr(list(mapa_insts_sede[mb_mun_sel]))
+                    if mb_mun_sel in mapa_insts_sede
+                    else ordenar_alfabetico_ptbr(list(insts_sede_cidade))
+                )
+                op_mb_bancos = [""] + insts_mb_mun + ["OUTRA INSTITUIÇÃO (DIGITAR MANUALMENTE)"]
+                mb_banco_sel = mb_b2.selectbox("2º Banco / Cooperativa Adicional", op_mb_bancos, key=f"sel_mb_add_banco_reg_{mb_mun_sel}")
+                mb_st_sel = mb_b3.selectbox("Status Inicial", STATUS_ENVIO_BANCO_OPCOES, index=0, key="sel_mb_add_st_reg")
+
+            mb_c_b_cust, mb_c_m_cust = st.columns(2)
+            mb_banco_custom = ""
+            mb_mun_custom = ""
+            if mb_banco_sel == "OUTRA INSTITUIÇÃO (DIGITAR MANUALMENTE)":
+                mb_banco_custom = mb_c_b_cust.text_input("Nome da Instituição Adicional:", key="txt_mb_banco_custom", placeholder="Ex.: SICREDI / BDMG")
+            if mb_mun_sel == "OUTRO MUNICÍPIO (DIGITAR MANUALMENTE)":
+                mb_mun_custom = mb_c_m_cust.text_input("Município / UF da Agência Adicional:", key="txt_mb_mun_custom", placeholder="Ex.: Poços de Caldas - MG")
+
+            mb_obs_in, mb_btn_col = st.columns([3.0, 1.2])
+            mb_parecer_novo = mb_obs_in.text_input(
+                "Observação / Parecer inicial desta agência (opcional)",
+                key="txt_mb_parecer_novo",
+                placeholder="Ex.: Protocolado com gerente João; aguardando liberação de recurso Pronamp",
+            )
+            mb_btn_col.write("")
+            mb_btn_col.write("")
+            if mb_btn_col.button("➕ Adicionar Banco", type="primary", use_container_width=True, key="btn_add_banco_multibanco"):
+                banco_final_mb = (
+                    corrigir_ortografia_e_capitalizar(mb_banco_custom, permitir_fuzzy=False, capitalizar_frases=False).upper()
+                    if mb_banco_sel == "OUTRA INSTITUIÇÃO (DIGITAR MANUALMENTE)"
+                    else str(mb_banco_sel or "").strip()
+                )
+                mun_final_mb = (
+                    corrigir_ortografia_e_capitalizar(mb_mun_custom, permitir_fuzzy=True, capitalizar_frases=False)
+                    if mb_mun_sel == "OUTRO MUNICÍPIO (DIGITAR MANUALMENTE)"
+                    else str(mb_mun_sel or "").strip()
+                )
+                if not banco_final_mb:
+                    st.error("❌ Selecione ou digite o nome do Banco / Cooperativa adicional.")
+                else:
+                    banco_prin_cur = str(st.session_state.get("banco_destino") or "").strip().upper()
+                    mun_prin_cur = str(st.session_state.get("banco_municipio") or "").strip().upper()
+                    ja_existe_mb = (banco_final_mb.upper() == banco_prin_cur and mun_final_mb.upper() == mun_prin_cur) or any(
+                        str(x.get("banco") or "").strip().upper() == banco_final_mb.upper()
+                        and str(x.get("municipio") or "").strip().upper() == mun_final_mb.upper()
+                        for x in bancos_extras
+                    )
+                    if ja_existe_mb:
+                        st.warning(f"⚠️ '{banco_final_mb}' ({mun_final_mb or 'mesmo município'}) já está incluído nesta proposta.")
+                    else:
+                        bancos_extras.append({
+                            "banco": banco_final_mb,
+                            "municipio": mun_final_mb,
+                            "status": mb_st_sel,
+                            "parecer": corrigir_ortografia_e_capitalizar(mb_parecer_novo, permitir_fuzzy=True, capitalizar_frases=True),
+                        })
+                        st.session_state["bancos_adicionais"] = bancos_extras
+                        executar_salvamento_automatico(origem="edicao")
+                        st.toast(f"🏦 '{banco_final_mb}' adicionado ao envio multibanco!")
+                        st.rerun()
+
+            if bancos_extras:
+                st.markdown("**📋 Bancos Adicionais Vinculados a esta Proposta:**")
+                for i_mb, b_ex in enumerate(bancos_extras):
+                    with st.container(border=True):
+                        mc1, mc2, mc3, mc4 = st.columns([1.8, 1.3, 1.2, 0.7])
+                        mun_ex_txt = f" — {b_ex.get('municipio')}" if b_ex.get("municipio") else ""
+                        mc1.markdown(f"**{i_mb + 2}º Banco:** {b_ex.get('banco', '')}{mun_ex_txt}")
+
+                        st_ex_cur = str(b_ex.get("status") or "AGUARDANDO ENVIO")
+                        idx_st_ex = STATUS_ENVIO_BANCO_OPCOES.index(st_ex_cur) if st_ex_cur in STATUS_ENVIO_BANCO_OPCOES else 0
+                        novo_st_ex = mc2.selectbox(
+                            "Status",
+                            STATUS_ENVIO_BANCO_OPCOES,
+                            index=idx_st_ex,
+                            key=f"sel_mb_status_{i_mb}_{b_ex.get('banco')}_{st_ex_cur}",
+                            label_visibility="collapsed",
+                        )
+                        if novo_st_ex != st_ex_cur:
+                            b_ex["status"] = novo_st_ex
+                            st.session_state["bancos_adicionais"] = bancos_extras
+                            executar_salvamento_automatico(origem="edicao")
+
+                        if mc3.button(
+                            "🏆 Tornar Principal",
+                            key=f"btn_mb_promover_{i_mb}_{b_ex.get('banco')}",
+                            help="Use quando este banco aprovar o crédito: ele passa a ser o Banco Principal da proposta e o anterior fica salvo na lista adicional.",
+                            use_container_width=True,
+                        ):
+                            antigo_b = str(st.session_state.get("banco_destino") or "").strip()
+                            antigo_m = str(st.session_state.get("banco_municipio") or "").strip()
+                            antigo_p = str(st.session_state.get("parecer_agencia") or "").strip()
+                            escolhido = bancos_extras.pop(i_mb)
+                            if antigo_b and antigo_b != "OUTRA INSTITUIÇÃO (DIGITAR MANUALMENTE)":
+                                bancos_extras.insert(0, {
+                                    "banco": antigo_b,
+                                    "municipio": antigo_m,
+                                    "status": "ENVIADA / EM ANÁLISE",
+                                    "parecer": antigo_p,
+                                })
+                            st.session_state["bancos_adicionais"] = bancos_extras
+                            _agendar_campo_widget_seguro("banco_destino", escolhido.get("banco") or "")
+                            _agendar_campo_widget_seguro("banco_municipio", escolhido.get("municipio") or "")
+                            if escolhido.get("parecer"):
+                                _agendar_campo_widget_seguro("parecer_agencia", escolhido.get("parecer"))
+                            executar_salvamento_automatico(origem="edicao")
+                            st.toast(f"🏆 '{escolhido.get('banco')}' definido como Banco Principal da proposta!")
+                            st.rerun()
+
+                        if mc4.button("🗑️", key=f"btn_mb_rem_{i_mb}_{b_ex.get('banco')}", help="Remover este banco adicional", use_container_width=True):
+                            bancos_extras.pop(i_mb)
+                            st.session_state["bancos_adicionais"] = bancos_extras
+                            executar_salvamento_automatico(origem="edicao")
+                            st.rerun()
+
+                        par_ex_cur = str(b_ex.get("parecer") or "")
+                        novo_par_ex = st.text_input(
+                            f"Parecer / Retorno de {b_ex.get('banco', '')}",
+                            value=par_ex_cur,
+                            key=f"txt_mb_par_{i_mb}_{b_ex.get('banco')}",
+                            placeholder="Anotações de retorno desta agência...",
+                        )
+                        if novo_par_ex != par_ex_cur:
+                            b_ex["parecer"] = corrigir_ortografia_e_capitalizar(novo_par_ex, permitir_fuzzy=True, capitalizar_frases=True)
+                            st.session_state["bancos_adicionais"] = bancos_extras
+                            executar_salvamento_automatico(origem="edicao")
 
         p1, p2, p3, p4 = st.columns([2.2, 1.4, 1.2, 1.2])
         p1.text_input("Nome Completo do Produtor *", key=preparar_widget("cliente_nome"), on_change=cb_sync_campo, args=("cliente_nome",))
@@ -6703,7 +6994,29 @@ if aba_ativa == "📋 1. Nova Proposta & Cliente":
         # --------------------------------------------------------------------
         # B. MOTOR DE ENQUADRAMENTO (MCR 2026/2027) & CONFORMIDADE BANCÁRIA
         # --------------------------------------------------------------------
-        resultado_regras = avaliar_enquadramento_e_banco(d_prop_analise, docs_anexados_atual)
+        todos_bancos_docs = obter_todos_bancos_proposta(d_prop_analise)
+        if len(todos_bancos_docs) > 1:
+            op_conf_bancos = ["TODOS OS BANCOS (EXIGÊNCIAS UNIFICADAS)"] + [
+                f"{idx_tb}º — {tb['banco']}" + (f" ({tb['municipio']})" if tb.get("municipio") else "")
+                for idx_tb, tb in enumerate(todos_bancos_docs, start=1)
+            ]
+            esc_conf_banco = st.selectbox(
+                f"🏦 Proposta Multibanco ({len(todos_bancos_docs)} instituições) — Conferir exigências documentais para:",
+                options=op_conf_bancos,
+                index=0,
+                key="sel_conferencia_multibanco_docs",
+            )
+            if esc_conf_banco == op_conf_bancos[0]:
+                resultado_regras = avaliar_enquadramento_multibanco(d_prop_analise, docs_anexados_atual, todos_bancos_docs)
+            else:
+                idx_esc_b = op_conf_bancos.index(esc_conf_banco) - 1
+                b_sel_conf = todos_bancos_docs[idx_esc_b]
+                d_prop_b_conf = dict(d_prop_analise)
+                d_prop_b_conf["banco_destino"] = b_sel_conf["banco"]
+                d_prop_b_conf["banco_municipio"] = b_sel_conf.get("municipio") or d_prop_analise.get("banco_municipio", "")
+                resultado_regras = avaliar_enquadramento_e_banco(d_prop_b_conf, docs_anexados_atual)
+        else:
+            resultado_regras = avaliar_enquadramento_e_banco(d_prop_analise, docs_anexados_atual)
         analise_salva_prop = d_prop_analise.get("analise_enquadramento") if isinstance(d_prop_analise.get("analise_enquadramento"), dict) else {}
         parecer_ia_salvo = analise_salva_prop.get("parecer_ia") if isinstance(analise_salva_prop.get("parecer_ia"), dict) else {}
 
@@ -7599,6 +7912,60 @@ elif aba_ativa == "🖨️ 4. Imprimir / PDFs (P&B)":
                     use_container_width=True,
                 )
 
+            # Painel Multibanco: aparece automaticamente quando a proposta tem 2 ou mais bancos!
+            todos_bancos_a4 = obter_todos_bancos_proposta(d_pdf)
+            if len(todos_bancos_a4) > 1:
+                st.divider()
+                with st.container(border=True):
+                    st.markdown(f"#### 🏦 Pacotes Individuais Multibanco ({len(todos_bancos_a4)} Bancos)")
+                    st.caption(
+                        "Cada PDF abaixo sai endereçado **exclusivamente** àquela instituição (sem mencionar os outros bancos) "
+                        "e já inclui os formulários oficiais daquele banco."
+                    )
+                    for idx_mb4, b4 in enumerate(todos_bancos_a4, start=1):
+                        nm_b4 = b4["banco"]
+                        mn_b4 = b4.get("municipio") or d_pdf.get("banco_municipio", "")
+                        pac_b4 = resolver_pacote_para_banco(nm_b4)
+                        d_b4 = dict(d_pdf)
+                        d_b4["banco_destino"] = nm_b4
+                        d_b4["banco_municipio"] = mn_b4
+                        docs_b4 = montar_docs_do_pacote_banco(
+                            d_b4,
+                            pac_b4,
+                            incluir_abas_cliente,
+                            incluir_aval=incluir_aval,
+                            incluir_geo_no_pacote=incluir_geo_no_pacote,
+                        )
+                        if docs_b4:
+                            pdf_b4 = gerar_pdf_bytes(d_b4, docs_b4, empresa_cfg=EMPRESA_ATUAL, taxa_cheia_cfg=TAXA_CHEIA_ATUAL)
+                            slug_b4 = re.sub(r"[^A-Za-z0-9_-]+", "_", nm_b4).strip("_")[:35]
+                            rot_tag = "⭐ Principal" if b4.get("principal") else b4.get("status", "Adicional")
+                            st.download_button(
+                                label=f"📥 {idx_mb4}º Pacote — {nm_b4} ({rot_tag} • {len(docs_b4)} folhas)",
+                                data=pdf_b4,
+                                file_name=f"{idx_mb4:02d}_PACOTE_{slug_b4}_{nome_arquivo_base}.pdf",
+                                mime="application/pdf",
+                                key=f"dl_pdf_multibanco_{idx_mb4}_{slug_b4}",
+                                use_container_width=True,
+                            )
+
+                    zip_mb_bytes = gerar_zip_pacotes_multibanco(
+                        d_pdf,
+                        todos_bancos_a4,
+                        incluir_abas_cliente,
+                        incluir_aval=incluir_aval,
+                        incluir_geo_no_pacote=incluir_geo_no_pacote,
+                    )
+                    st.download_button(
+                        label=f"📦 Baixar TODOS os {len(todos_bancos_a4)} Pacotes Bancários Juntos (.ZIP)",
+                        data=zip_mb_bytes,
+                        file_name=f"PACOTES_MULTIBANCO_{nome_arquivo_base}.zip",
+                        mime="application/zip",
+                        type="primary",
+                        key="dl_zip_todos_pacotes_multibanco",
+                        use_container_width=True,
+                    )
+
         with col_ind:
             st.markdown("### 📄 Documento Individual (1 Folha A4)")
             doc_avulso = st.selectbox(f"Escolha qualquer um dos {len(TODOS_OS_DOCUMENTOS)} documentos:", ordenar_alfabetico_ptbr(TODOS_OS_DOCUMENTOS))
@@ -7761,7 +8128,8 @@ elif aba_ativa == "🗂️ 5. Histórico & Cadastros":
     sql_hist = text("""
         SELECT p.id, p.data_proposta, c.nome AS cliente, p.cliente_cpf_cnpj AS cpf_cnpj,
                COALESCE(NULLIF(p.sede_regularize, ''), 'MATRIZ — DIVINO (MG)') AS sede_regularize,
-               p.banco_destino AS banco, COALESCE(p.banco_municipio, '') AS banco_municipio, p.tipo_servico AS servico,
+               p.banco_destino AS banco, COALESCE(p.banco_municipio, '') AS banco_municipio,
+               COALESCE(p.bancos_adicionais, '[]'::jsonb) AS bancos_adicionais, p.tipo_servico AS servico,
                p.item_financiado AS item, p.valor_proposto, p.valor_total_os,
                COALESCE(NULLIF(p.status_proposta, ''), 'EM ANDAMENTO') AS status_proposta,
                p.data_baixa,
@@ -7784,7 +8152,15 @@ elif aba_ativa == "🗂️ 5. Histórico & Cadastros":
         WHERE (:busca = '' OR UPPER(c.nome) LIKE :termo OR p.cliente_cpf_cnpj LIKE :termo_num)
           AND (:ver_todas_sedes = TRUE OR COALESCE(NULLIF(p.sede_regularize, ''), 'MATRIZ — DIVINO (MG)') = :sede_usuario)
           AND (:sede = 'TODAS' OR COALESCE(NULLIF(p.sede_regularize, ''), 'MATRIZ — DIVINO (MG)') = :sede)
-          AND (:banco = 'TODOS' OR p.banco_destino = :banco)
+          AND (
+              :banco = 'TODOS'
+              OR p.banco_destino = :banco
+              OR EXISTS (
+                  SELECT 1
+                  FROM jsonb_array_elements(COALESCE(p.bancos_adicionais, '[]'::jsonb)) elem_b
+                  WHERE elem_b->>'banco' = :banco
+              )
+          )
           AND (:status = 'TODAS' OR COALESCE(NULLIF(p.status_proposta, ''), 'EM ANDAMENTO') = :status)
           AND (:ver_todos = TRUE OR LOWER(p.criado_por) = :usuario_atual OR LOWER(COALESCE(p.atualizado_por, '')) = :usuario_atual)
         ORDER BY COALESCE(p.atualizado_em, p.criado_em) DESC, p.id DESC
@@ -7846,6 +8222,21 @@ elif aba_ativa == "🗂️ 5. Histórico & Cadastros":
         df_exibir["docs_fmt"] = df_exibir["qtd_docs"].apply(
             lambda q: f"📎 {int(q)} doc(s)" if (pd.notna(q) and int(q) > 0) else ""
         )
+        def _fmt_banco_multibanco(b_prin, b_adds):
+            bp = str(b_prin or "").strip()
+            extras_nomes = [
+                str(x.get("banco") or "").strip()
+                for x in (b_adds if isinstance(b_adds, list) else [])
+                if isinstance(x, dict) and str(x.get("banco") or "").strip()
+            ]
+            if extras_nomes:
+                return f"{bp} (+{len(extras_nomes)}: {', '.join(extras_nomes)})" if bp else ", ".join(extras_nomes)
+            return bp
+
+        df_exibir["banco"] = [
+            _fmt_banco_multibanco(bp, ba)
+            for bp, ba in zip(df_exibir["banco"], df_exibir["bancos_adicionais"])
+        ]
 
         pode_ver_faturamento = eh_admin_ou_supervisor()
         if pode_ver_faturamento:

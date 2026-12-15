@@ -1,5 +1,5 @@
 # ============================================================================
-# ARQUIVO: doc_analyzer.py (Versão 43.0 — Regularize Assessoria Rural)
+# ARQUIVO: doc_analyzer.py (Versão 44.0 — Regularize Assessoria Rural)
 # O QUE ESTE ARQUIVO FAZ:
 #   1. Prepara e valida uploads de documentos (PDF, JPG, PNG, WEBP) para o banco.
 #   2. Executa o Motor Técnico de Enquadramento no Crédito Rural (Plano Safra
@@ -960,3 +960,141 @@ Responda EXCLUSIVAMENTE em JSON válido com estas chaves:
     parsed["modelo_ia"] = modelo_usado
     parsed["gerado_em"] = datetime.now().strftime("%d/%m/%Y %H:%M")
     return True, parsed, ""
+
+
+def avaliar_enquadramento_multibanco(dados_proposta, docs_anexados, lista_bancos):
+    """
+    Avalia o enquadramento MCR 2026/2027 e unifica todas as exigências documentais
+    quando a mesma proposta será enviada para 2 ou mais bancos simultaneamente.
+    Retorna estrutura 100% compatível com avaliar_enquadramento_e_banco().
+    """
+    bancos_limpos = [b for b in (lista_bancos or []) if str(b.get("banco") or "").strip()]
+    if len(bancos_limpos) <= 1:
+        d_one = dict(dados_proposta or {})
+        if bancos_limpos:
+            d_one["banco_destino"] = bancos_limpos[0].get("banco") or ""
+            d_one["banco_municipio"] = bancos_limpos[0].get("municipio") or ""
+        return avaliar_enquadramento_e_banco(d_one, docs_anexados)
+
+    resultados_por_banco = []
+    for b in bancos_limpos:
+        d_b = dict(dados_proposta or {})
+        d_b["banco_destino"] = b.get("banco") or ""
+        d_b["banco_municipio"] = b.get("municipio") or ""
+        res_b = avaliar_enquadramento_e_banco(d_b, docs_anexados)
+        resultados_por_banco.append((b, res_b))
+
+    base = dict(resultados_por_banco[0][1])
+    nomes_bancos = [str(b.get("banco") or "").strip() for b, _ in resultados_por_banco]
+
+    # Unifica matriz de documentos exigidos preservando o pior status e indicando quais bancos pedem cada item
+    itens_unif_map = {}
+    ordem_docs = []
+    obs_unificadas = []
+    pendencias_unif = []
+    bloqueantes_unif = []
+
+    for b_info, res_b in resultados_por_banco:
+        nm_b = str(b_info.get("banco") or res_b.get("banco_exibicao") or "").strip()
+        for it in res_b.get("itens_conformidade") or []:
+            doc_k = it["documento"]
+            if doc_k not in itens_unif_map:
+                ordem_docs.append(doc_k)
+                itens_unif_map[doc_k] = {
+                    "documento": doc_k,
+                    "categoria": it["categoria"],
+                    "arquivos": it["arquivos"],
+                    "situacao": it["situacao"],
+                    "detalhe": it["detalhe"],
+                    "bancos_exig": [nm_b],
+                }
+            else:
+                if nm_b not in itens_unif_map[doc_k]["bancos_exig"]:
+                    itens_unif_map[doc_k]["bancos_exig"].append(nm_b)
+
+        for ob in res_b.get("observacoes_banco") or []:
+            rot_ob = f"[{nm_b}] {ob}"
+            if rot_ob not in obs_unificadas:
+                obs_unificadas.append(rot_ob)
+
+        for pb in res_b.get("pendencias_banco") or []:
+            if pb not in pendencias_unif:
+                pendencias_unif.append(pb)
+
+        for bl in res_b.get("bloqueantes") or []:
+            if bl not in bloqueantes_unif:
+                bloqueantes_unif.append(bl)
+
+    itens_finais = []
+    pontos = 0.0
+    tot_anex_exig = 0
+    for doc_k in ordem_docs:
+        it_u = itens_unif_map[doc_k]
+        bancos_str = ", ".join(it_u["bancos_exig"])
+        sit = it_u["situacao"]
+        if sit.startswith("✅"):
+            pontos += 1.0
+            tot_anex_exig += 1
+        elif sit.startswith("📎"):
+            pontos += 0.90
+            tot_anex_exig += 1
+        elif sit.startswith("🟡"):
+            pontos += 0.80
+            tot_anex_exig += 1
+        elif sit.startswith("🔴"):
+            pontos += 0.35
+            tot_anex_exig += 1
+        elif sit.startswith("📋"):
+            pontos += 0.35
+
+        det_final = it_u["detalhe"]
+        if len(it_u["bancos_exig"]) < len(nomes_bancos):
+            det_final = f"[Exigido por: {bancos_str}] {det_final}"
+        itens_finais.append({
+            "documento": it_u["documento"],
+            "categoria": it_u["categoria"],
+            "arquivos": it_u["arquivos"],
+            "situacao": sit,
+            "detalhe": det_final,
+        })
+
+    score_unif = int(round((pontos / len(itens_finais)) * 100.0)) if itens_finais else 0
+    if base["compatibilidade_linha"].startswith("INCOMPATÍVEL") or bloqueantes_unif:
+        st_unif = "🔴 INCONFORMIDADE / BLOQUEANTE"
+    elif score_unif >= 85 and not pendencias_unif and not base.get("alertas_enquadramento"):
+        st_unif = "🟢 PRONTO PARA PROTOCOLO"
+    else:
+        st_unif = "🟡 PENDÊNCIAS / AJUSTES"
+
+    nome_cli = str((dados_proposta or {}).get("cliente_nome") or "Produtor(a)").strip()
+    tipo_serv = str((dados_proposta or {}).get("tipo_servico") or base.get("faixa_mcr_recomendada") or "").strip()
+    bancos_txt = " + ".join(nomes_bancos)
+    linhas_wpp = [
+        f"Olá, {nome_cli}! Tudo bem? Aqui é da equipe *Regularize Assessoria Rural*.",
+        f"Conferimos a documentação da sua proposta de crédito rural (*{tipo_serv}*) para envio simultâneo em *{bancos_txt}*.",
+    ]
+    if pendencias_unif:
+        linhas_wpp.append("")
+        linhas_wpp.append("Para protocolarmos em todas essas instituições sem pendências, precisamos dos itens abaixo:")
+        for idx_p, pend in enumerate(pendencias_unif, start=1):
+            linhas_wpp.append(f"{idx_p}. {pend}")
+    else:
+        linhas_wpp.append("")
+        linhas_wpp.append("Sua documentação obrigatória está completa para encaminhamento a todos os bancos selecionados!")
+    linhas_wpp.append("")
+    linhas_wpp.append("Pode nos enviar por aqui mesmo (em PDF ou foto nítida, pegando a folha inteira). Qualquer dúvida, estamos à disposição!")
+
+    base.update({
+        "status_geral": st_unif,
+        "score_prontidao": score_unif,
+        "banco_exibicao": f"Todos os Bancos ({bancos_txt})",
+        "total_exigidos_banco": len(itens_finais),
+        "total_anexados_exigidos": tot_anex_exig,
+        "itens_conformidade": itens_finais,
+        "bloqueantes": bloqueantes_unif,
+        "pendencias_banco": pendencias_unif,
+        "observacoes_banco": obs_unificadas,
+        "mensagem_whatsapp": "\n".join(linhas_wpp),
+    })
+    return base
+
