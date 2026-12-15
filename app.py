@@ -1,5 +1,5 @@
 # ============================================================================
-# ARQUIVO: app.py (Versão 45.0 — Regularize Assessoria Rural)
+# ARQUIVO: app.py (Versão 46.0 — Regularize Assessoria Rural)
 # O QUE ESTE ARQUIVO FAZ:
 #   Sistema web multiusuário em Português do Brasil (PT-BR) conectado ao
 #   PostgreSQL (Supabase), com:
@@ -32,6 +32,7 @@ import re
 import secrets
 import ssl
 import struct
+import subprocess
 import time
 import unicodedata
 import urllib.parse
@@ -1375,7 +1376,7 @@ def normalizar_numero_car(valor):
 
 
 def extrair_numero_car_de_texto_ou_pdf(texto_ou_bytes, nome_arquivo=""):
-    """Localiza o número oficial do CAR (UF-IBGE7-HASH32) no nome do arquivo, em texto ou dentro de um PDF."""
+    """Localiza o número oficial do CAR (com ou sem pontos, ex.: UF-IBGE7-XXXX.XXXX...) no nome, texto ou PDF."""
     fontes = []
     if nome_arquivo:
         fontes.append(str(nome_arquivo))
@@ -1387,6 +1388,12 @@ def extrair_numero_car_de_texto_ou_pdf(texto_ou_bytes, nome_arquivo=""):
     for txt in fontes:
         if not txt:
             continue
+        # Formato oficial com pontos (ex.: MG-3102605-6702.88C7.6F99.4103.8103.7360.DBA8.99D5) ou sem pontos
+        m_dot = re.search(r"([A-Za-z]{2})\s*-\s*(\d{7})\s*-\s*((?:[0-9A-Fa-f]{4}[.\s-]?){7}[0-9A-Fa-f]{4})", txt)
+        if m_dot:
+            ok_c, cod_c, _, _ = normalizar_numero_car(f"{m_dot.group(1)}{m_dot.group(2)}{m_dot.group(3)}")
+            if ok_c:
+                return cod_c
         m = re.search(r"([A-Za-z]{2})\s*-\s*(\d{7})\s*-\s*([0-9A-Fa-f]{32})", txt)
         if m:
             ok_c, cod_c, _, _ = normalizar_numero_car(f"{m.group(1)}{m.group(2)}{m.group(3)}")
@@ -1625,10 +1632,90 @@ def extrair_glebas_de_geojson_sicar(geojson_dict, cod_car_padrao=""):
     return glebas, meta_principal
 
 
+def _criar_contextos_ssl_sicar():
+    """
+    Constrói perfis SSLContext compatíveis com o servidor geoserver.car.gov.br.
+    Em OpenSSL 3.0 (Python 3.12+ / Streamlit Cloud), o padrão DEFAULT@SECLEVEL=2 e TLS 1.3
+    causa `[SSL: SSLV3_ALERT_HANDSHAKE_FAILURE]` porque o servidor do SICAR usa cifras RSA legadas.
+    """
+    perfis = [
+        ("TLS1.2 + ALL@SECLEVEL=0", True, "ALL:@SECLEVEL=0"),
+        ("TLS1.2 + DEFAULT@SECLEVEL=0", True, "DEFAULT@SECLEVEL=0"),
+        ("AutoTLS + ALL@SECLEVEL=0", False, "ALL:@SECLEVEL=0"),
+        ("AutoTLS + DEFAULT@SECLEVEL=1", False, "DEFAULT@SECLEVEL=1"),
+    ]
+    contextos = []
+    for nome_p, forcar_tls12, ciphers_str in perfis:
+        try:
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+            ctx.options |= getattr(ssl, "OP_LEGACY_SERVER_CONNECT", 0x4)
+            if forcar_tls12 and hasattr(ssl, "TLSVersion"):
+                ctx.maximum_version = ssl.TLSVersion.TLSv1_2
+            ctx.set_ciphers(ciphers_str)
+            contextos.append((nome_p, ctx))
+        except Exception:
+            continue
+    if not contextos:
+        contextos.append(("Fallback Unverified", ssl._create_unverified_context()))
+    return contextos
+
+
+def _baixar_url_sicar_tolerante(url, timeout_seg=25):
+    """
+    Efetua requisição GET ao GeoServer do SICAR testando perfis SSL compatíveis com cifras
+    legadas (corrigindo SSLV3_ALERT_HANDSHAKE_FAILURE) e, se necessário, fallback via curl.
+    """
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+        "Accept": "application/json, text/plain, */*",
+    }
+    erros = []
+    for nome_ctx, ctx_ssl in _criar_contextos_ssl_sicar():
+        req = urllib.request.Request(url, headers=headers, method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout_seg, context=ctx_ssl) as resp:
+                return True, resp.read().decode("utf-8", errors="replace"), ""
+        except Exception as exc:
+            msg_e = str(exc)
+            erros.append(f"{nome_ctx}: {msg_e}")
+            # Se não foi erro de SSL/handshake (ex.: timeout ou HTTP 5xx), não precisa testar outros perfis SSL na mesma URL
+            if "SSL" not in msg_e.upper() and "HANDSHAKE" not in msg_e.upper():
+                break
+
+    # Fallback seguro via curl (sem shell) — útil em servidores Linux com OpenSSL restritivo
+    try:
+        proc = subprocess.run(
+            [
+                "curl",
+                "-sSkL",
+                "--tls-max", "1.2",
+                "--ciphers", "DEFAULT@SECLEVEL=0",
+                "--max-time", str(int(timeout_seg)),
+                "-H", "Accept: application/json",
+                url,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=int(timeout_seg) + 5,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            return True, proc.stdout, ""
+        if proc.stderr.strip():
+            erros.append(f"curl: {proc.stderr.strip()[:160]}")
+    except Exception:
+        pass
+
+    return False, "", "; ".join(erros[:2])
+
+
 def consultar_poligono_car_online(numero_car_raw, timeout_seg=25):
     """
     Consulta o perímetro georreferenciado e os dados cadastrais do imóvel diretamente
     no GeoServer WFS público do SICAR (geoserver.car.gov.br) pelo número do recibo CAR.
+    Compatível com cifras SSL legadas do servidor federal (evita SSLV3_ALERT_HANDSHAKE_FAILURE).
     Retorna (sucesso, glebas_lista, meta_car, mensagem).
     """
     ok_fmt, cod_car, uf, msg_err = normalizar_numero_car(numero_car_raw)
@@ -1638,65 +1725,99 @@ def consultar_poligono_car_online(numero_car_raw, timeout_seg=25):
     uf_layer = "DF" if uf == "DF" else uf.lower()
     type_name = f"sicar:sicar_imoveis_{uf_layer}"
 
-    params = {
-        "service": "WFS",
-        "version": "1.0.0",
-        "request": "GetFeature",
-        "typeName": type_name,
-        "outputFormat": "application/json",
-        "srsName": "EPSG:4326",
-        "CQL_FILTER": f"cod_imovel='{cod_car}'",
-    }
-    qs = urllib.parse.urlencode(params)
-    endpoints = [
-        f"https://geoserver.car.gov.br/geoserver/sicar/ows?{qs}",
-        f"https://geoserver.car.gov.br/geoserver/sicar/wfs?{qs}",
+    # Prepara também formato com pontos caso algum estado/camada armazene pontuado
+    partes_c = cod_car.split("-")
+    cod_car_pontos = (
+        f"{partes_c[0]}-{partes_c[1]}-" + ".".join(partes_c[2][i:i + 4] for i in range(0, 32, 4))
+        if len(partes_c) == 3 and len(partes_c[2]) == 32
+        else cod_car
+    )
+
+    consultas = [
+        ("https://geoserver.car.gov.br/geoserver/sicar/wfs", {
+            "service": "WFS",
+            "version": "2.0.0",
+            "request": "GetFeature",
+            "typeNames": type_name,
+            "outputFormat": "application/json",
+            "srsName": "EPSG:4326",
+            "CQL_FILTER": f"cod_imovel='{cod_car}'",
+        }),
+        ("https://geoserver.car.gov.br/geoserver/sicar/ows", {
+            "service": "WFS",
+            "version": "1.0.0",
+            "request": "GetFeature",
+            "typeName": type_name,
+            "outputFormat": "application/json",
+            "srsName": "EPSG:4326",
+            "CQL_FILTER": f"cod_imovel='{cod_car}'",
+        }),
     ]
 
-    # Contexto SSL tolerante a cadeia intermediária ICP-Brasil do servidor federal
-    ctx_ssl = ssl._create_unverified_context()
-    headers = {
-        "User-Agent": "Mozilla/5.0 (compatible; RegularizeAssessoriaRural/35.0)",
-        "Accept": "application/json, text/plain, */*",
-    }
-
     erros_net = []
-    for url in endpoints:
-        req = urllib.request.Request(url, headers=headers, method="GET")
-        try:
-            with urllib.request.urlopen(req, timeout=timeout_seg, context=ctx_ssl) as resp:
-                raw_txt = resp.read().decode("utf-8", errors="replace")
-            if not raw_txt.strip().startswith("{"):
-                erros_net.append("Servidor SICAR retornou resposta XML/HTML (possível indisponibilidade temporária).")
-                continue
-            data_json = json.loads(raw_txt)
-            glebas, meta = extrair_glebas_de_geojson_sicar(data_json, cod_car_padrao=cod_car)
-            if glebas:
-                return (
-                    True,
-                    glebas,
-                    meta,
-                    f"Imóvel localizado no SICAR ({cod_car}) — Status: {meta.get('status_car', 'ATIVO')} | Área CAR: {meta.get('area_car_ha', 0.0):.4f} ha.",
-                )
-            return (
-                False,
-                [],
-                {},
-                f"Nenhum polígono encontrado na base pública do SICAR para o código '{cod_car}'. Confira se o número do recibo está correto ou importe o Shapefile (.zip) / KML.",
-            )
-        except Exception as exc:
-            erros_net.append(str(exc))
+    respondeu_vazio = False
+    for base_url, params in consultas:
+        url = f"{base_url}?{urllib.parse.urlencode(params)}"
+        ok_req, raw_txt, err_req = _baixar_url_sicar_tolerante(url, timeout_seg=timeout_seg)
+        if not ok_req:
+            erros_net.append(err_req)
             continue
+
+        txt_s = raw_txt.strip()
+        if not txt_s.startswith("{"):
+            erros_net.append("Servidor SICAR retornou resposta XML/HTML (possível instabilidade temporária).")
+            continue
+        try:
+            data_json = json.loads(txt_s)
+        except Exception as exc_j:
+            erros_net.append(f"JSON inválido do SICAR: {exc_j}")
+            continue
+
+        glebas, meta = extrair_glebas_de_geojson_sicar(data_json, cod_car_padrao=cod_car)
+        if glebas:
+            return (
+                True,
+                glebas,
+                meta,
+                f"Imóvel localizado no SICAR ({cod_car}) — Status: {meta.get('status_car', 'ATIVO')} | Área CAR: {meta.get('area_car_ha', 0.0):.4f} ha.",
+            )
+
+        # Se retornou JSON válido mas 0 feições, tenta 1 vez com o código pontuado
+        if cod_car_pontos != cod_car:
+            p_dot = dict(params)
+            p_dot["CQL_FILTER"] = f"cod_imovel='{cod_car_pontos}'"
+            ok_dot, raw_dot, _ = _baixar_url_sicar_tolerante(f"{base_url}?{urllib.parse.urlencode(p_dot)}", timeout_seg=timeout_seg)
+            if ok_dot and raw_dot.strip().startswith("{"):
+                try:
+                    gl_d, mt_d = extrair_glebas_de_geojson_sicar(json.loads(raw_dot), cod_car_padrao=cod_car)
+                    if gl_d:
+                        return (
+                            True,
+                            gl_d,
+                            mt_d,
+                            f"Imóvel localizado no SICAR ({cod_car}) — Status: {mt_d.get('status_car', 'ATIVO')} | Área CAR: {mt_d.get('area_car_ha', 0.0):.4f} ha.",
+                        )
+                except Exception:
+                    pass
+        respondeu_vazio = True
+        break
+
+    if respondeu_vazio:
+        return (
+            False,
+            [],
+            {},
+            f"Nenhum polígono encontrado na base pública do SICAR para o código '{cod_car}'. Confira se o número do recibo está correto ou importe o Shapefile (.zip) / KML.",
+        )
 
     return (
         False,
         [],
         {},
         "O servidor público do SICAR (geoserver.car.gov.br) está instável ou bloqueou a consulta automática no momento ("
-        + "; ".join(erros_net[:1])
+        + (erros_net[0] if erros_net else "sem resposta")
         + "). Você pode baixar o Shapefile (.zip) no portal consulta.car.gov.br e importar logo ao lado!",
     )
-
 
 def importar_arquivo_kml_kmz(nome_arquivo, conteudo_bytes):
     """
