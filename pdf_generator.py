@@ -1,5 +1,5 @@
 # ============================================================================
-# ARQUIVO: pdf_generator.py (Versão 42.0 — Regularize Assessoria Rural)
+# ARQUIVO: pdf_generator.py (Versão 43.0 — Regularize Assessoria Rural)
 # O QUE ESTE ARQUIVO FAZ:
 #   Gera TODOS os 23 documentos oficiais em PDF (100% Preto e Branco):
 #   - Margens confortáveis (1,4 cm nas laterais e 1,3 cm no topo/rodapé)
@@ -252,6 +252,58 @@ def fmt_pct_br(valor_pct):
     if abs(v) < 1e-6:
         return ""
     return f"{v:.2f}%".replace(".", ",")
+
+
+
+def formatar_idade_anos(valor):
+    """Garante a unidade 'anos' (ou 'ano' para 1) nos campos de idade da lavoura."""
+    txt = " ".join(str(valor or "").split()).strip()
+    if not txt:
+        return ""
+    # Converte abreviação tipo '8a' -> '8 anos'
+    m_abrev = re.fullmatch(r"(\d+(?:[.,]\d+)?)\s*a\.?", txt, flags=re.I)
+    if m_abrev:
+        num_s = m_abrev.group(1)
+        try:
+            v_num = float(num_s.replace(",", "."))
+        except ValueError:
+            v_num = 2.0
+        return f"{num_s} {'ano' if v_num == 1.0 else 'anos'}"
+    # Se já contém 'ano', 'anos', 'mes', 'mês' ou 'meses', evita duplicar
+    if re.search(r"\b(anos?|m[eê]s(?:es)?)\b", txt, flags=re.I):
+        return re.sub(r"\bmes\b", "mês", txt, flags=re.I)
+    # Se termina com número (ex.: '8', '5 a 8', '2,5', '1')
+    m_fim = re.search(r"(\d+(?:[.,]\d+)?)\s*$", txt)
+    if m_fim:
+        num_s = m_fim.group(1)
+        try:
+            v_num = float(num_s.replace(",", "."))
+        except ValueError:
+            v_num = 2.0
+        eh_unico_um = (v_num == 1.0 and re.fullmatch(r"1(?:[.,]0+)?", txt) is not None)
+        return f"{txt} {'ano' if eh_unico_um else 'anos'}"
+    return txt
+
+
+def formatar_colheita_sacas(valor):
+    """Garante a unidade 'sacas' (ou 'saca' para 1) nos campos de quantidade da colheita / safra."""
+    txt = " ".join(str(valor or "").split()).strip()
+    if not txt:
+        return ""
+    # Converte abreviação '320 sc' / '320 scs' -> '320 sacas'
+    m_sc = re.fullmatch(r"(.+?)\s+scs?\.?", txt, flags=re.I)
+    if m_sc:
+        base = m_sc.group(1).strip()
+        eh_um = re.fullmatch(r"1(?:[.,]0+)?", base) is not None
+        return f"{base} {'saca' if eh_um else 'sacas'}"
+    # Se já contém unidade explícita (sacas, kg, toneladas, litros, arrobas, caixas, etc.), não duplica
+    if re.search(r"\b(sacas?|kg|quilos?|ton(?:eladas?)?|t|litros?|l|arrobas?|@|caixas?|cx|unidades?|un|m[³3])\b", txt, flags=re.I):
+        return txt
+    # Se termina com número (ex.: '320', '1.200', '200 a 250', '1')
+    if re.search(r"\d\s*$", txt):
+        eh_um = re.fullmatch(r"1(?:[.,]0+)?", txt) is not None
+        return f"{txt} {'saca' if eh_um else 'sacas'}"
+    return txt
 
 
 def fmt_num(valor):
@@ -848,7 +900,7 @@ def doc_producao(d, est):
             return (
                 prop_dict.get("num_pes"),
                 safe(prop_dict.get("espacamento")),
-                safe(prop_dict.get("idade")),
+                safe(formatar_idade_anos(prop_dict.get("idade"))),
                 safe(prop_dict.get("variedades")),
             )
         soma_pes = 0
@@ -868,7 +920,7 @@ def doc_producao(d, est):
                     pass
             v_s = safe(lv.get("variedades"))
             e_s = safe(lv.get("espacamento"))
-            i_s = safe(lv.get("idade"))
+            i_s = safe(formatar_idade_anos(lv.get("idade")))
             if v_s and v_s not in vars_l:
                 vars_l.append(v_s)
             if e_s and e_s not in esps_l:
@@ -878,7 +930,7 @@ def doc_producao(d, est):
 
         num_pes_out = soma_pes if tem_pes else prop_dict.get("num_pes")
         esp_out = " / ".join(esps_l) if esps_l else safe(prop_dict.get("espacamento"))
-        idade_out = " / ".join(idades_l) if idades_l else safe(prop_dict.get("idade"))
+        idade_out = " / ".join(idades_l) if idades_l else safe(formatar_idade_anos(prop_dict.get("idade")))
         var_out = " / ".join(vars_l) if vars_l else safe(prop_dict.get("variedades"))
         return num_pes_out, esp_out, idade_out, var_out
 
@@ -899,10 +951,10 @@ def doc_producao(d, est):
                 Paragraph(f"<b>Idade:</b> {idade_p}", est["compacto"]),
             ],
             [
-                Paragraph(f"<b>Prev. 2027:</b> {safe(p.get('prev_2027'))}", est["compacto"]),
-                Paragraph(f"<b>Prod. 2026:</b> {safe(p.get('prod_2026'))}", est["compacto"]),
-                Paragraph(f"<b>Prod. 2025:</b> {safe(p.get('prod_2025'))}", est["compacto"]),
-                Paragraph(f"<b>Prod. 2024:</b> {safe(p.get('prod_2024'))}", est["compacto"]),
+                Paragraph(f"<b>Prev. 2027:</b> {safe(formatar_colheita_sacas(p.get('prev_2027')))}", est["compacto"]),
+                Paragraph(f"<b>Prod. 2026:</b> {safe(formatar_colheita_sacas(p.get('prod_2026')))}", est["compacto"]),
+                Paragraph(f"<b>Prod. 2025:</b> {safe(formatar_colheita_sacas(p.get('prod_2025')))}", est["compacto"]),
+                Paragraph(f"<b>Prod. 2024:</b> {safe(formatar_colheita_sacas(p.get('prod_2024')))}", est["compacto"]),
             ],
             [
                 Paragraph(f"<b>Venda 2026:</b> {fmt_moeda(p.get('venda_2026'))}", est["compacto"]),

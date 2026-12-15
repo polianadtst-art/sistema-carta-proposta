@@ -1,5 +1,5 @@
 # ============================================================================
-# ARQUIVO: app.py (Versão 42.0 — Regularize Assessoria Rural)
+# ARQUIVO: app.py (Versão 43.0 — Regularize Assessoria Rural)
 # O QUE ESTE ARQUIVO FAZ:
 #   Sistema web multiusuário em Português do Brasil (PT-BR) conectado ao
 #   PostgreSQL (Supabase), com:
@@ -87,7 +87,18 @@ from doc_analyzer import (
     preparar_arquivo_para_upload,
     verificar_validade_documento,
 )
-from pdf_generator import fmt_cep, fmt_doc, fmt_input_moeda_br, fmt_moeda, fmt_pct_br, fmt_telefone, gerar_pdf_bytes, parse_moeda_br
+from pdf_generator import (
+    fmt_cep,
+    fmt_doc,
+    fmt_input_moeda_br,
+    fmt_moeda,
+    fmt_pct_br,
+    fmt_telefone,
+    formatar_colheita_sacas,
+    formatar_idade_anos,
+    gerar_pdf_bytes,
+    parse_moeda_br,
+)
 
 # Fuso horário de Brasília (UTC-3) para exibir horário real do salvamento automático
 FUSO_BRASILIA = timezone(timedelta(hours=-3))
@@ -2036,6 +2047,534 @@ def normalizar_espacos(texto):
     return re.sub(r"\s+", " ", str(texto or "").strip())
 
 
+# ============================================================================
+# MOTOR DE CORREÇÃO ORTOGRÁFICA (ACENTOS + LETRAS FALTANDO/TROCADAS)
+# E CAPITALIZAÇÃO AUTOMÁTICA DA PRIMEIRA PALAVRA DIGITADA
+# ============================================================================
+_SIGLAS_PRESERVAR_ORTO = {
+    "CAR", "ITR", "CCIR", "CAF", "DAP", "CNH", "RG", "CPF", "CNPJ", "CIB", "NIRF",
+    "MG", "SP", "RJ", "ES", "BA", "GO", "PR", "SC", "RS", "MT", "MS", "DF",
+    "BB", "CEF", "SICOOB", "CRESOL", "SICREDI", "BNDES", "BACEN", "CMN", "MCR",
+    "PRONAF", "PRONAMP", "PNCF", "PCA", "CPR", "INOVAGRO", "MODERFROTA", "PROIRRIGA",
+    "RENOVAGRO", "SICOR", "SICAR", "SCR", "LGPD", "CEMIG", "COPASA", "INCRA",
+    "CREA", "SEF", "SEMAD", "IGAM", "IBGE", "MDA", "APP", "PRA", "RL", "NF",
+    "NFE", "NFP", "DANFE", "CND", "GPS", "FIV", "ILPF", "OS", "PDF", "KML", "KMZ",
+    "UTM", "SIRGAS", "WGS", "VBP", "RBA", "UF", "CEP", "KM", "HA", "CV", "HP",
+    "LTDA", "ME", "EPP", "MEI", "SA", "SC", "SCS", "KG", "UN", "CX", "M2", "M3",
+}
+
+# Correções exatas de palavras sem acento ou com erros de digitação muito frequentes (PT-BR + Crédito Rural / Café)
+_MAPA_ACENTOS_E_ERROS_EXATOS = {
+    # Palavras comuns PT-BR (sem ambiguidade)
+    "nao": "não", "sao": "são", "entao": "então", "porem": "porém", "tambem": "também",
+    "alem": "além", "alguem": "alguém", "ninguem": "ninguém", "ate": "até", "apos": "após",
+    "atraves": "através", "ja": "já", "so": "só", "voce": "você", "voces": "vocês",
+    "estao": "estão", "serao": "serão", "sera": "será", "tera": "terá", "fara": "fará",
+    "podera": "poderá", "devera": "deverá", "precisara": "precisará", "ficara": "ficará",
+    "mes": "mês", "tres": "três", "sabado": "sábado", "terca": "terça",
+    "proximo": "próximo", "proxima": "próxima", "proximos": "próximos", "proximas": "próximas",
+    "ultimo": "último", "ultima": "última", "ultimos": "últimos", "ultimas": "últimas",
+    "unico": "único", "unica": "única", "unicos": "únicos", "unicas": "únicas",
+    "proprio": "próprio", "propria": "própria", "proprios": "próprios", "proprias": "próprias",
+    "medio": "médio", "medios": "médios", "medias": "médias",
+    "publico": "público", "publica": "pública", "publicos": "públicos", "publicas": "públicas",
+    "tecnico": "técnico", "tecnica": "técnica", "tecnicos": "técnicos", "tecnicas": "técnicas",
+    "pratico": "prático", "pratica": "prática", "basico": "básico", "basica": "básica",
+    "fisico": "físico", "fisica": "física", "juridico": "jurídico", "juridica": "jurídica",
+    "economico": "econômico", "economica": "econômica", "eletronico": "eletrônico", "eletronica": "eletrônica",
+    "eletrico": "elétrico", "eletrica": "elétrica", "mecanico": "mecânico", "mecanica": "mecânica",
+    "hidraulico": "hidráulico", "hidraulica": "hidráulica", "organico": "orgânico", "organica": "orgânica",
+    "automatico": "automático", "automatica": "automática", "agronomico": "agronômico", "agronomica": "agronômica",
+    "metalico": "metálico", "metalica": "metálica", "plastico": "plástico", "domestico": "doméstico",
+    "energetico": "energético", "energetica": "energética", "genetico": "genético", "genetica": "genética",
+    "analitico": "analítico", "critico": "crítico", "critica": "crítica", "historico": "histórico",
+    "especifico": "específico", "especifica": "específica", "geografico": "geográfico", "topografico": "topográfico",
+    "hidrico": "hídrico", "hidrica": "hídrica", "climatico": "climático", "biologico": "biológico",
+    "numero": "número", "numeros": "números", "codigo": "código", "codigos": "códigos",
+    "periodo": "período", "periodos": "períodos", "duvida": "dúvida", "duvidas": "dúvidas",
+    "familia": "família", "familias": "famílias", "area": "área", "areas": "áreas",
+    "agua": "água", "aguas": "águas", "arvore": "árvore", "arvores": "árvores",
+    "praca": "praça", "regiao": "região", "regioes": "regiões", "uniao": "união",
+    "cartao": "cartão", "cartoes": "cartões", "orgao": "órgão", "orgaos": "órgãos",
+    "onus": "ônus", "bonus": "bônus", "modulo": "módulo", "modulos": "módulos",
+    "calculo": "cálculo", "calculos": "cálculos", "titulo": "título", "titulos": "títulos",
+    "vinculo": "vínculo", "vinculos": "vínculos", "perimetro": "perímetro", "perimetros": "perímetros",
+    "quilometro": "quilômetro", "quilometros": "quilômetros", "nivel": "nível", "niveis": "níveis",
+    "movel": "móvel", "moveis": "móveis", "imovel": "imóvel", "imoveis": "imóveis",
+    "automovel": "automóvel", "automoveis": "automóveis", "combustivel": "combustível", "combustiveis": "combustíveis",
+    "responsavel": "responsável", "responsaveis": "responsáveis", "disponivel": "disponível", "disponiveis": "disponíveis",
+    "possivel": "possível", "impossivel": "impossível", "compativel": "compatível", "incompativel": "incompatível",
+    "legivel": "legível", "ilegivel": "ilegível", "financiavel": "financiável", "financiaveis": "financiáveis",
+    "sustentavel": "sustentável", "agricultavel": "agricultável", "renovavel": "renovável",
+    "variavel": "variável", "provavel": "provável", "viavel": "viável", "favoravel": "favorável",
+    "servico": "serviço", "servicos": "serviços", "comercio": "comércio", "consorcio": "consórcio",
+    "negocio": "negócio", "negocios": "negócios", "socio": "sócio", "socia": "sócia", "socios": "sócios",
+    "beneficio": "benefício", "beneficios": "benefícios", "exercicio": "exercício", "inicio": "início",
+    "oficio": "ofício", "domicilio": "domicílio", "auxilio": "auxílio", "convenio": "convênio",
+    "patrimonio": "patrimônio", "matrimonio": "matrimônio", "predio": "prédio", "remedio": "remédio",
+    "previo": "prévio", "previa": "prévia", "obvio": "óbvio", "terreo": "térreo", "aereo": "aéreo",
+    "oleo": "óleo", "endereco": "endereço", "enderecos": "endereços", "municipio": "município", "municipios": "municípios",
+    "escritorio": "escritório", "escritorios": "escritórios", "cartorio": "cartório", "cartorios": "cartórios",
+    "relatorio": "relatório", "relatorios": "relatórios", "laboratorio": "laboratório", "reservatorio": "reservatório",
+    "territorio": "território", "provisorio": "provisório", "acessorio": "acessório", "acessorios": "acessórios",
+    "conjuge": "cônjuge", "conjuges": "cônjuges", "licenca": "licença", "licencas": "licenças",
+    "diferenca": "diferença", "diferencas": "diferenças", "cobranca": "cobrança", "mudanca": "mudança",
+    "seguranca": "segurança", "heranca": "herança", "balanca": "balança", "balanco": "balanço",
+    "orcamento": "orçamento", "orcamentos": "orçamentos", "espacamento": "espaçamento", "espacamentos": "espaçamentos",
+    "acrescimo": "acréscimo", "acrescimos": "acréscimos", "debito": "débito", "debitos": "débitos",
+    "credito": "crédito", "creditos": "créditos", "matricula": "matrícula", "matriculas": "matrículas",
+    "certidao": "certidão", "certidoes": "certidões", "previsao": "previsão", "revisao": "revisão",
+    "divisao": "divisão", "decisao": "decisão", "comissao": "comissão", "emissao": "emissão",
+    "cessao": "cessão", "concessao": "concessão", "sucessao": "sucessão", "impressao": "impressão",
+    "supressao": "supressão", "pensao": "pensão", "extensao": "extensão", "suspensao": "suspensão",
+    "dimensao": "dimensão", "atencao": "atenção", "intencao": "intenção", "retencao": "retenção",
+    "obtencao": "obtenção", "isencao": "isenção", "convencao": "convenção", "intervencao": "intervenção",
+    "prevencao": "prevenção", "manutencao": "manutenção", "contencao": "contenção",
+    "funcao": "função", "funcoes": "funções", "opcao": "opção", "opcoes": "opções",
+    "excecao": "exceção", "recepcao": "recepção", "inspecao": "inspeção", "protecao": "proteção",
+    "correcao": "correção", "direcao": "direção", "selecao": "seleção", "secao": "seção",
+    "execucao": "execução", "solucao": "solução", "resolucao": "resolução", "devolucao": "devolução",
+    "distribuicao": "distribuição", "contribuicao": "contribuição", "substituicao": "substituição",
+    "constituicao": "constituição", "instituicao": "instituição", "instituicoes": "instituições",
+    "construcao": "construção", "reconstrucao": "reconstrução", "instrucao": "instrução",
+    "producao": "produção", "reducao": "redução", "reproducao": "reprodução", "conducao": "condução",
+    # Sufixos -ário/-ária explícitos (sem risco de alterar verbos como 'faria', 'daria', 'varia')
+    "proprietario": "proprietário", "proprietaria": "proprietária", "proprietarios": "proprietários",
+    "arrendatario": "arrendatário", "arrendataria": "arrendatária", "comodatario": "comodatário",
+    "beneficiario": "beneficiário", "beneficiaria": "beneficiária", "bancario": "bancário", "bancaria": "bancária",
+    "agrario": "agrário", "agraria": "agrária", "veterinario": "veterinário", "veterinaria": "veterinária",
+    "maquinario": "maquinário", "maquinarios": "maquinários", "inventario": "inventário",
+    "salario": "salário", "salarios": "salários", "horario": "horário", "diario": "diário", "diaria": "diária",
+    "necessario": "necessário", "necessaria": "necessária", "necessarios": "necessários", "necessarias": "necessárias",
+    "obrigatorio": "obrigatório", "obrigatoria": "obrigatória", "obrigatorios": "obrigatórios",
+    "fiduciario": "fiduciário", "fiduciaria": "fiduciária", "solidario": "solidário", "solidaria": "solidária",
+    "temporario": "temporário", "temporaria": "temporária", "secundario": "secundário", "primario": "primário",
+    "unitario": "unitário", "imobiliario": "imobiliário", "imobiliaria": "imobiliária",
+    "previdenciario": "previdenciário", "tributario": "tributário", "orcamentario": "orçamentário",
+    "agropecuario": "agropecuário", "agropecuaria": "agropecuária", "pecuario": "pecuário", "pecuaria": "pecuária",
+    "funcionario": "funcionário", "funcionaria": "funcionária", "funcionarios": "funcionários",
+    "empresario": "empresário", "calcario": "calcário", "utilitario": "utilitário", "utilitaria": "utilitária",
+    # Vocabulário Rural, Café, Propriedades e Minas Gerais
+    "cafe": "café", "cafes": "cafés", "arabica": "arábica", "catuai": "catuaí", "catucai": "catucaí",
+    "acaia": "acaiá", "topazio": "topázio", "paraiso": "paraíso", "guara": "guará", "obata": "obatã",
+    "sitio": "sítio", "sitios": "sítios", "chacara": "chácara", "chacaras": "chácaras",
+    "estancia": "estância", "colonia": "colônia", "varzea": "várzea",
+    "corrego": "córrego", "corregos": "córregos", "ribeirao": "ribeirão", "espigao": "espigão",
+    "capao": "capão", "sertao": "sertão", "poco": "poço", "pocos": "poços", "acude": "açude",
+    "pivo": "pivô", "pes": "pés", "pe": "pé", "grao": "grão", "graos": "grãos",
+    "racao": "ração", "racoes": "rações", "feijao": "feijão", "algodao": "algodão",
+    "limao": "limão", "mamao": "mamão", "melao": "melão", "maracuja": "maracujá", "pessego": "pêssego",
+    "acucar": "açúcar", "hortalica": "hortaliça", "hortalicas": "hortaliças",
+    "agricola": "agrícola", "agricolas": "agrícolas", "avicola": "avícola", "suino": "suíno", "suinos": "suínos",
+    "laticinio": "laticínio", "laticinios": "laticínios", "agroindustria": "agroindústria", "industria": "indústria",
+    "maquina": "máquina", "maquinas": "máquinas", "veiculo": "veículo", "veiculos": "veículos",
+    "caminhao": "caminhão", "caminhoes": "caminhões", "galpao": "galpão", "galpoes": "galpões",
+    "barracao": "barracão", "barracoes": "barracões", "portao": "portão", "portoes": "portões",
+    "mourao": "mourão", "mouroes": "mourões", "talhao": "talhão", "talhoes": "talhões",
+    "armazem": "armazém", "armazens": "armazéns", "rocadeira": "roçadeira", "derricadeira": "derriçadeira",
+    "fosforo": "fósforo", "potassio": "potássio", "nitrogenio": "nitrogênio", "calcio": "cálcio",
+    "magnesio": "magnésio", "aluminio": "alumínio", "manganes": "manganês", "silicio": "silício",
+    "coracao": "coração", "furacao": "furacão", "macacao": "macacão", "balcao": "balcão",
+    "vulcao": "vulcão", "falcao": "falcão", "faccao": "facção",
+    # Nomes próprios brasileiros clássicos sem acento (seguros também em campos de nome)
+    "joao": "joão", "jose": "josé", "antonio": "antônio", "sebastiao": "sebastião",
+    "conceicao": "conceição", "inacio": "inácio", "marcio": "márcio", "fabio": "fábio",
+    "flavio": "flávio", "sergio": "sérgio", "claudio": "cláudio", "cesar": "césar",
+    "andre": "andré", "vinicius": "vinícius", "caue": "cauê", "luiz": "luiz",
+    "fatima": "fátima", "lucia": "lúcia", "vitoria": "vitória", "valeria": "valéria",
+    "monica": "mônica", "sonia": "sônia", "celia": "célia", "ines": "inês", "gloria": "glória",
+    "maria": "maria", "marcos": "marcos", "julio": "júlio", "julia": "júlia",
+    "mario": "mário", "dario": "dário", "otavio": "otávio", "savio": "sávio",
+    "lucio": "lúcio", "rodrigo": "rodrigo", "beatriz": "beatriz", "helio": "hélio",
+    "celio": "célio", "nelio": "nélio", "enio": "ênio", "espirito": "espírito",
+    # Erros de digitação comuns (letras faltando / trocadas)
+    "propietario": "proprietário", "propietaria": "proprietária", "propiedade": "propriedade",
+    "prorpiedade": "propriedade", "propredade": "propriedade", "fazeda": "fazenda",
+    "faznda": "fazenda", "fazend": "fazenda", "chacra": "chácara", "chaacara": "chácara",
+    "corego": "córrego", "lavura": "lavoura", "lavroa": "lavoura", "lavour": "lavoura",
+    "catui": "catuaí", "catua": "catuaí", "arabca": "arábica", "mundonovo": "mundo novo",
+    "varidade": "variedade", "varidades": "variedades", "variedde": "variedade", "varieddes": "variedades",
+    "espcamento": "espaçamento", "espacmento": "espaçamento", "espaçamnto": "espaçamento",
+    "colheta": "colheita", "colhita": "colheita", "prodcao": "produção", "produco": "produção",
+    "prodcão": "produção", "prevsao": "previsão",
+    "trtor": "trator", "tratror": "trator", "caminhonte": "caminhonete", "caminhonet": "caminhonete",
+    "camionete": "caminhonete", "pulvrizador": "pulverizador", "pulverisador": "pulverizador",
+    "benefciamento": "beneficiamento", "beneficiamnto": "beneficiamento",
+    "adubcao": "adubação", "adubaco": "adubação", "irrigcao": "irrigação", "irrigaco": "irrigação",
+    "pulverizcao": "pulverização", "construco": "construção", "constrcao": "construção",
+    "observcao": "observação", "observaco": "observação", "obsevacao": "observação",
+    "documeto": "documento", "documetos": "documentos", "docmento": "documento", "docmentos": "documentos",
+    "documntacao": "documentação", "pendenia": "pendência", "pendecia": "pendência", "pendecias": "pendências",
+    "matrcula": "matrícula", "matricla": "matrícula", "matricul": "matrícula",
+    "orcmento": "orçamento", "orcamnto": "orçamento", "orçamnto": "orçamento",
+    "endeco": "endereço", "enderec": "endereço", "enderco": "endereço",
+    "muncipio": "município", "municpio": "município",
+    "arrendamnto": "arrendamento", "arendamento": "arrendamento", "arrendmento": "arrendamento",
+    "comodto": "comodato", "comdato": "comodato", "parceri": "parceria", "paceria": "parceria",
+    "garntia": "garantia", "garanta": "garantia", "hipteca": "hipoteca", "hipotca": "hipoteca",
+    "propost": "proposta", "proosta": "proposta", "prposta": "proposta",
+    "cooperatva": "cooperativa", "coperativa": "cooperativa", "gernte": "gerente", "grente": "gerente",
+    "agnca": "agência", "agncia": "agência", "clinte": "cliente", "cliete": "cliente",
+    "produtr": "produtor", "prdotor": "produtor", "prodto": "produto",
+    "atualizdo": "atualizado", "atualizda": "atualizada", "atualisado": "atualizado", "atualisada": "atualizada",
+    "faltndo": "faltando", "aguardndo": "aguardando", "agurdando": "aguardando",
+    "envido": "enviado", "envida": "enviada", "aprovdo": "aprovado", "reprovdo": "reprovado",
+    "recepdo": "recepado", "recepda": "recepada", "esqueletamnto": "esqueletamento", "esquelamento": "esqueletamento",
+    "calgem": "calagem", "gessgem": "gessagem", "pastgem": "pastagem", "silgem": "silagem",
+    "aposentdoria": "aposentadoria", "aposentadoira": "aposentadoria", "alugul": "aluguel",
+    "trnsporte": "transporte", "prestcao": "prestação", "servco": "serviço", "comrcio": "comércio",
+    "palvra": "palavra", "aplava": "palavra", "aplavra": "palavra", "difita": "digitada", "digitda": "digitada",
+    "errda": "errada", "informcao": "informação", "informaco": "informação",
+    "avaliaco": "avaliação", "avalicao": "avaliação", "declaraco": "declaração", "declarcao": "declaração",
+    "regularizcao": "regularização", "regularisacao": "regularização", "autorizcao": "autorização",
+    "autorisacao": "autorização", "verificcao": "verificação", "confirmcao": "confirmação",
+    "solicitcao": "solicitação", "opercao": "operação", "situaco": "situação", "situcao": "situação",
+    "condico": "condição", "relcao": "relação", "descrico": "descrição", "manutncao": "manutenção",
+    "renovcao": "renovação", "formcao": "formação", "implantcao": "implantação",
+    "comercializcao": "comercialização", "industrializcao": "industrialização",
+    "contabilidde": "contabilidade", "contabildade": "contabilidade", "escritrio": "escritório",
+    "cartrio": "cartório", "avalist": "avalista", "avalsta": "avalista", "conjuuge": "cônjuge",
+    "casamnto": "casamento", "identidde": "identidade", "comprovnte": "comprovante",
+    "residncia": "residência", "residnca": "residência",
+    "motociclet": "motocicleta", "implement": "implemento", "equipamnto": "equipamento",
+    "equipamntos": "equipamentos", "benfeitoras": "benfeitorias",
+    "fotovoltaco": "fotovoltaico", "artesian": "artesiano", "barrgem": "barragem",
+    "armazm": "armazém", "secadr": "secador", "lavadr": "lavador", "terreir": "terreiro",
+    "ordenhdeira": "ordenhadeira", "resfriadr": "resfriador", "bezer": "bezerro",
+    "novilh": "novilha", "bovin": "bovino", "vacin": "vacina", "medicamnto": "medicamento",
+}
+
+# Vocabulário curado para correção aproximada (distância Damerau-Levenshtein = 1) de palavras com letras faltando/trocadas
+_VOCAB_FUZZY_BASE = sorted({
+    "propriedade", "propriedades", "proprietário", "proprietária", "arrendamento", "arrendatário",
+    "comodato", "comodatário", "parceria", "parceiro", "posseiro", "fazenda", "sítio", "chácara",
+    "estância", "córrego", "ribeirão", "localidade", "comunidade", "município", "endereço", "bairro",
+    "lavoura", "lavouras", "cafeeiro", "cafezal", "catuaí", "catucaí", "acaiá", "topázio", "paraíso",
+    "bourbon", "arábica", "conilon", "variedade", "variedades", "espaçamento", "idade", "talhão",
+    "talhões", "colheita", "produção", "previsão", "produtividade", "hectares", "alqueires", "sacas",
+    "plantio", "replantio", "reforma", "recepado", "recepada", "esqueletamento", "decote", "poda",
+    "adubação", "calagem", "gessagem", "corretivo", "corretivos", "fertilizante", "fertilizantes",
+    "defensivo", "defensivos", "herbicida", "fungicida", "inseticida", "pulverização", "pulverizador",
+    "irrigação", "gotejamento", "aspersão", "fertirrigação", "barragem", "reservatório", "artesiano",
+    "trator", "colheitadeira", "colhedora", "derriçadeira", "roçadeira", "plantadeira", "semeadeira",
+    "carreta", "implemento", "implementos", "equipamento", "equipamentos", "máquina", "máquinas",
+    "maquinário", "veículo", "veículos", "caminhonete", "caminhão", "motocicleta", "utilitário",
+    "secador", "lavador", "terreiro", "galpão", "barracão", "armazém", "tulha", "balança", "curral",
+    "ordenhadeira", "resfriador", "tanque", "cerca", "benfeitoria", "benfeitorias", "construção",
+    "ampliação", "modernização", "manutenção", "beneficiamento", "torrefação", "armazenagem",
+    "pecuária", "leiteira", "pastagem", "pastagens", "silagem", "ração", "suplementação", "vacinas",
+    "medicamentos", "sanidade", "matrizes", "reprodutores", "bezerros", "novilhas", "rebanho",
+    "fotovoltaico", "energia", "solar", "biodigestor", "estufa", "agricultura", "agropecuária",
+    "crédito", "custeio", "investimento", "comercialização", "industrialização", "consórcio",
+    "proposta", "orçamento", "projeto", "planilha", "garantia", "hipoteca", "alienação", "fiduciária",
+    "penhor", "avalista", "coobrigado", "cônjuge", "casamento", "identidade", "comprovante",
+    "residência", "matrícula", "certidão", "inteiro", "cartório", "registro", "averbação", "escritura",
+    "contrato", "aditivo", "renovação", "regularização", "retificação", "inscrição", "cadastro",
+    "ambiental", "reserva", "licença", "dispensa", "outorga", "contabilidade", "escritório",
+    "cooperativa", "agência", "gerente", "banco", "instituição", "financeira", "documento",
+    "documentos", "documentação", "pendência", "pendências", "observação", "observações",
+    "informação", "informações", "declaração", "autorização", "avaliação", "aprovação",
+    "protocolo", "protocolar", "liberação", "pagamento", "parcela", "parcelas", "carência",
+    "desconto", "acréscimo", "honorários", "recibo", "faturamento", "patrimônio", "patrimonial",
+    "balanço", "inventário", "aposentadoria", "pensão", "salário", "aluguel", "comércio",
+    "transporte", "prestação", "serviço", "serviços", "atualizado", "atualizada", "aguardando",
+    "faltando", "enviado", "enviada", "enviar", "assinar", "assinado", "assinada", "assinatura",
+    "conferir", "conferido", "verificado", "aprovado", "aprovada", "reprovado", "pendente",
+    "correto", "correta", "vigente", "vencido", "vencida", "próximo", "próxima", "semana",
+    "produtor", "produtora", "cliente", "solicitado", "solicitou", "confirmar", "precisa",
+    "necessário", "obrigatório", "disponível", "responsável", "compatível", "legível",
+})
+
+# Palavras válidas comuns em português que NUNCA devem ser alteradas por busca aproximada
+_PALAVRAS_VALIDAS_EXTRA = {
+    "acesso", "acima", "agora", "ainda", "ajuda", "algum", "alguma", "alguns", "além", "amarelo",
+    "amarela", "ambos", "amigo", "amplo", "anexo", "anexos", "anual", "antes", "apenas", "apoio",
+    "após", "arara", "arroz", "assim", "ativo", "ativa", "atual", "autor", "baixo", "baixa",
+    "barra", "basta", "batata", "beira", "belo", "bela", "bens", "bicho", "bloco", "borda",
+    "branco", "branca", "breve", "bruto", "bruta", "busca", "cabra", "cacho", "caixa", "calda",
+    "campo", "cana", "canal", "canto", "capaz", "capim", "carga", "carne", "carro", "carta",
+    "casal", "casca", "causa", "cedro", "centro", "cerca", "certo", "certa", "cesta",
+    "chave", "chefe", "chega", "cheio", "cheia", "chuva", "ciclo", "cidade", "cinco", "cinza",
+    "claro", "clara", "clima", "cobra", "cobre", "coisa", "colhe", "colher", "combo", "comer",
+    "comum", "conta", "copia", "corda", "corpo", "corte", "costa", "couro", "coxa", "crise",
+    "culto", "cultura", "custo", "custos", "dados", "danos", "datas", "deixa", "delta", "dente",
+    "depois", "desde", "desse", "dessa", "deste", "desta", "devem", "dever", "diante", "dicas",
+    "dieta", "digita", "digno", "direto", "disco", "disso", "disto", "dizer", "dobra", "dobro",
+    "doce", "donos", "doses", "dupla", "duplo", "durar", "entre", "envio", "equipe", "erros",
+    "escala", "estar", "estas", "estes", "estou", "etapa", "etapas", "exame", "exato", "exige",
+    "exigir", "extra", "extras", "faixa", "falta", "faria", "farto", "fases", "fator", "fatos",
+    "favor", "fazer", "feira", "feito", "feita", "feno", "ferro", "festa", "fibra", "ficar",
+    "ficou", "filha", "filho", "final", "firma", "firme", "fixar", "fixos", "flora", "fluxo",
+    "foco", "folha", "fonte", "foram", "força", "forma", "forno", "forte", "fotos", "fraco",
+    "frase", "freio", "frete", "frente", "frio", "frota", "fruta", "fruto", "fundo", "fungo",
+    "furos", "futuro", "gado", "galho", "ganha", "ganho", "garra", "gasto", "gastos", "geral",
+    "gerar", "gesso", "girar", "gleba", "glebas", "gordo", "gosto", "grade", "grama", "grande",
+    "grandes", "granja", "graus", "grave", "grupo", "guarda", "guias", "haver", "havia", "horas",
+    "horta", "icatu", "ideia", "igual", "ilhas", "impor", "indica", "inicia", "insumo", "insumos",
+    "irmão", "isento", "itens", "jardim", "jeito", "jovem", "junto", "junta", "juros", "justo",
+    "justa", "lados", "lagoa", "lança", "largo", "larga", "lata", "laudo", "lavar", "lazer",
+    "legal", "leite", "leito", "lento", "leste", "letra", "levar", "leves", "lidar", "ligar",
+    "limpa", "limpo", "linda", "lindo", "linha", "linhas", "lista", "litro", "litros", "livre",
+    "livro", "local", "locar", "logar", "lojas", "lombo", "longe", "longo", "longa", "lotes",
+    "lucro", "lugar", "lutar", "macho", "macio", "macro", "maduro", "maior", "malha", "manga",
+    "manhã", "manso", "manta", "manter", "mapas", "marca", "marco", "margem", "massa", "matas",
+    "mato", "meado", "medir", "meios", "melhor", "menor", "menos", "mente", "meses", "mesma",
+    "mesmo", "metas", "metro", "metros", "mexer", "micro", "milho", "minas", "minha", "misto",
+    "mista", "moeda", "moega", "moer", "molde", "molho", "monte", "morar", "morro", "morte",
+    "morto", "motor", "motos", "mover", "mudar", "mudas", "muito", "muita", "multa", "mundo",
+    "muros", "nasce", "natal", "nativo", "nativa", "negar", "negro", "negra", "neles", "nelas",
+    "nenhum", "nesse", "nessa", "neste", "nesta", "netos", "nisso", "nisto", "nobre", "noite",
+    "nomes", "norma", "normas", "norte", "nossa", "nosso", "notas", "notar", "novas", "novos",
+    "nunca", "nuvem", "obras", "obter", "oeste", "olhar", "olhos", "ontem", "optar", "ordem",
+    "orla", "ótimo", "outro", "outra", "outros", "outras", "ouvir", "ovino", "pacto", "pagar",
+    "pagos", "pagas", "paiol", "papel", "parar", "pardo", "parede", "parte", "partes", "partir",
+    "passo", "pasta", "pasto", "pastos", "pátio", "pausa", "pauta", "peças", "pedir", "pedra",
+    "pegar", "peixe", "pelas", "pelos", "pensa", "perda", "perde", "perna", "perto", "pesar",
+    "pesca", "pesos", "picos", "pilha", "pinho", "pinta", "piora", "pique", "pisar", "pisos",
+    "pista", "placa", "plana", "plano", "planta", "plantas", "pleno", "plena", "pneus", "podar",
+    "podem", "poder", "podia", "ponto", "pontos", "porca", "porco", "porta", "porte", "porto",
+    "possa", "posse", "posso", "posta", "poste", "posto", "pouco", "pouca", "poupa", "pousa",
+    "pouso", "prado", "praga", "pragas", "prata", "prato", "prazo", "prazos", "preço", "preços",
+    "prego", "presa", "preso", "preta", "preto", "prevê", "prima", "primo", "prior", "prova",
+    "prumo", "puder", "pular", "pulso", "puxar", "quais", "quase", "queda", "queijo", "queima",
+    "quero", "quilo", "quina", "quita", "quite", "raças", "raios", "raízes", "ralar", "ramal",
+    "ramos", "rampa", "rancho", "raras", "raros", "raspa", "razão", "reais", "recém", "redes",
+    "redor", "regar", "regra", "regras", "relva", "renda", "rendas", "rende", "rente", "repor",
+    "resta", "resto", "retas", "reter", "reúne", "rever", "ricas", "ricos", "rigor", "risco",
+    "ritmo", "roçar", "roças", "rocha", "rodar", "rodas", "rolar", "rolos", "rompe", "ronda",
+    "rosca", "rotas", "rotor", "roubo", "roupa", "rubi", "rubis", "rubro", "ruela", "ruído",
+    "ruína", "ruins", "rumos", "rural", "rurais", "saber", "sabia", "sabor", "sacar", "sacos",
+    "sadio", "safra", "safras", "saiba", "saída", "saindo", "salas", "saldo", "salta", "salto",
+    "salva", "salvo", "sanar", "santo", "santa", "saque", "sarar", "saúde", "seara", "secar",
+    "secas", "secos", "sedes", "segue", "seiva", "sejam", "selar", "selos", "selva", "semente",
+    "sementes", "senão", "sendo", "senha", "senso", "senta", "sente", "serem", "seres", "seria",
+    "série", "sério", "serra", "serro", "serve", "setor", "setores", "sexta", "sexto", "sido",
+    "sigla", "signo", "silos", "silva", "sinal", "sobre", "sobra", "sojas", "solar", "solda",
+    "solos", "solta", "solto", "somar", "somas", "somos", "sonda", "sorte", "soube", "sousa",
+    "souza", "suave", "subir", "sucos", "sugar", "suíno", "sulco", "sulcos", "sumir", "super",
+    "supor", "surge", "susto", "sutil", "tábua", "talão", "talha", "talho", "tampa", "tanta",
+    "tanto", "tapar", "tarde", "taxar", "taxas", "tecer", "tecla", "telas", "telha", "telhas",
+    "temas", "temer", "temos", "tempo", "tempos", "tenda", "tende", "tendo", "tenha", "tenho",
+    "tenta", "tento", "terço", "terem", "teria", "termo", "termos", "terra", "terras", "testa",
+    "teste", "texto", "textos", "tidas", "tidos", "tijolo", "tinta", "tinto", "tirar", "tiras",
+    "tiver", "tocar", "todas", "todos", "toldo", "tomar", "tomba", "tombo", "tonel", "topar",
+    "toque", "torna", "torno", "torra", "torre", "torta", "torto", "total", "touro", "traço",
+    "traga", "trago", "trama", "trará", "trata", "trato", "trava", "trave", "treco", "trema",
+    "trena", "trens", "trevo", "treze", "trigo", "trios", "troca", "troco", "tropa", "trote",
+    "tubos", "tulha", "turbo", "turma", "turno", "tutor", "ultra", "úmida", "úmido", "unida",
+    "unido", "untar", "ureia", "usada", "usado", "usava", "usina", "usual", "úteis", "vacas",
+    "vagar", "vagas", "vagem", "valas", "valem", "valer", "vales", "valia", "valor", "valores",
+    "vamos", "vapor", "varal", "varar", "varas", "varia", "varre", "vasos", "vasta", "vasto",
+    "vazar", "vazia", "vazio", "vazão", "vedar", "velar", "velha", "velho", "veloz", "vemos",
+    "vence", "venda", "vendas", "vende", "vendo", "venha", "venho", "venta", "vento", "verão",
+    "verba", "verde", "verem", "veria", "verme", "versa", "verso", "verte", "veste", "vetar",
+    "vezes", "viaja", "viagem", "viana", "vício", "vidas", "vídeo", "vidro", "viela", "viera",
+    "vigas", "vigia", "vigor", "vilas", "vimos", "vinda", "vindo", "vinha", "vinho", "vinte",
+    "viram", "virão", "virar", "virei", "virem", "viria", "visão", "visar", "visita", "vista",
+    "visto", "vital", "viúva", "viúvo", "vivam", "vivas", "vivem", "viver", "vivia", "vivos",
+    "voada", "voado", "vocal", "volta", "volte", "volto", "volts", "vossa", "vosso", "votar",
+    "votos", "vozes", "xisto", "zelar", "zerar", "zeros", "zinco", "zonas",
+    "vermelho", "vermelha", "amarelo", "amarela", "novo", "nova", "velho", "velha", "tupi",
+    "oeiras", "siriema", "sarchimor", "maragogipe", "geisha", "pacamara", "laurina", "rubi",
+    "verificar", "confirmar", "atualizar", "analisar", "solicitar", "esquecer", "entregar",
+    "encaminhar", "aguardar", "receber", "assinar", "anexar", "enviar", "corrigir", "validar",
+    "aprovar", "reprovar", "protocolar", "regularizar", "retificar", "cadastrar", "consultar",
+    "importar", "demarcar", "plantar", "colher", "adubar", "pulverizar", "irrigar", "construir",
+    "reformar", "comprar", "vender", "financiar", "contratar", "arrendar", "quitar", "renovar",
+    "substituir", "incluir", "excluir", "alterar", "salvar", "imprimir", "baixar", "conferir",
+    "informar", "declarar", "comprovar", "avaliar", "enquadrar", "calcular", "estimar", "prever",
+    "produzir", "armazenar", "beneficiar", "comercializar", "industrializar", "finalizar",
+}
+
+
+def _strip_accents_low(txt):
+    return "".join(
+        c for c in unicodedata.normalize("NFKD", str(txt or "").lower())
+        if not unicodedata.combining(c)
+    )
+
+
+# Índices pré-calculados para correção instantânea (< 0,2 ms por frase)
+_VOCAB_FUZZY_MAP = {_strip_accents_low(w): w for w in _VOCAB_FUZZY_BASE}
+_PALAVRAS_VALIDAS_ASCII = (
+    set(_VOCAB_FUZZY_MAP.keys())
+    | {_strip_accents_low(w) for w in _PALAVRAS_VALIDAS_EXTRA}
+    | {_strip_accents_low(w) for w in _MAPA_ACENTOS_E_ERROS_EXATOS.values()}
+)
+
+
+def _damerau_levenshtein_max2(a, b):
+    """Calcula distância Damerau-Levenshtein (inserção, remoção, troca ou transposição adjacente) com corte rápido > 2."""
+    la, lb = len(a), len(b)
+    if abs(la - lb) > 2:
+        return 3
+    if a == b:
+        return 0
+    d = [[0] * (lb + 1) for _ in range(la + 1)]
+    for i in range(la + 1):
+        d[i][0] = i
+    for j in range(lb + 1):
+        d[0][j] = j
+    for i in range(1, la + 1):
+        row_min = 99
+        for j in range(1, lb + 1):
+            cost = 0 if a[i - 1] == b[j - 1] else 1
+            val = min(
+                d[i - 1][j] + 1,
+                d[i][j - 1] + 1,
+                d[i - 1][j - 1] + cost,
+            )
+            if i > 1 and j > 1 and a[i - 1] == b[j - 2] and a[i - 2] == b[j - 1]:
+                val = min(val, d[i - 2][j - 2] + 1)
+            d[i][j] = val
+            if val < row_min:
+                row_min = val
+        if row_min > 2:
+            return 3
+    return d[la][lb]
+
+
+def _aplicar_caixa_original(palavra_orig, palavra_corr):
+    """Preserva CAIXA ALTA ou Inicial Maiúscula da palavra original ao aplicar a correção."""
+    if not palavra_orig or not palavra_corr:
+        return palavra_corr
+    if len(palavra_orig) >= 2 and palavra_orig.isupper():
+        return palavra_corr.upper()
+    if palavra_orig[0].isupper():
+        return palavra_corr[0].upper() + palavra_corr[1:]
+    return palavra_corr
+
+
+def _corrigir_token_ptbr(token, permitir_fuzzy=True):
+    """Corrige uma única palavra: 1) mapa exato de acentos/typos; 2) regras de sufixo; 3) fuzzy seguro."""
+    if not token or len(token) < 2:
+        return token
+    if any(ch.isdigit() for ch in token):
+        return token
+    if token.isupper() and (token in _SIGLAS_PRESERVAR_ORTO or len(token) <= 4):
+        return token
+
+    low = token.lower()
+    low_ascii = _strip_accents_low(low)
+
+    # 1. Correção exata (acentos faltando e erros comuns conhecidos)
+    if low in _MAPA_ACENTOS_E_ERROS_EXATOS:
+        return _aplicar_caixa_original(token, _MAPA_ACENTOS_E_ERROS_EXATOS[low])
+    if low_ascii != low:
+        return token
+    if low_ascii in _MAPA_ACENTOS_E_ERROS_EXATOS:
+        return _aplicar_caixa_original(token, _MAPA_ACENTOS_E_ERROS_EXATOS[low_ascii])
+
+    # 2. Regras morfológicas seguras de acentuação em PT-BR (para palavras sem acento)
+    if len(low_ascii) >= 5:
+        if re.search(r"[aeiou]cao$", low_ascii):
+            return _aplicar_caixa_original(token, low_ascii[:-3] + "ção")
+        if re.search(r"[aeiou]coes$", low_ascii):
+            return _aplicar_caixa_original(token, low_ascii[:-4] + "ções")
+    if len(low_ascii) >= 6:
+        if low_ascii.endswith("encia"):
+            return _aplicar_caixa_original(token, low_ascii[:-5] + "ência")
+        if low_ascii.endswith("encias"):
+            return _aplicar_caixa_original(token, low_ascii[:-6] + "ências")
+        if low_ascii.endswith("avel") and not low_ascii.endswith("cavel"):
+            return _aplicar_caixa_original(token, low_ascii[:-4] + "ável")
+        if low_ascii.endswith("aveis"):
+            return _aplicar_caixa_original(token, low_ascii[:-5] + "áveis")
+        if low_ascii.endswith("ivel"):
+            return _aplicar_caixa_original(token, low_ascii[:-4] + "ível")
+        if low_ascii.endswith("iveis"):
+            return _aplicar_caixa_original(token, low_ascii[:-5] + "íveis")
+
+    # 3. Correção aproximada (letras faltando / trocadas) somente se NÃO for palavra já válida
+    if not permitir_fuzzy or len(low_ascii) < 5 or low_ascii in _PALAVRAS_VALIDAS_ASCII:
+        return token
+
+    # Distância estrita = 1 (1 letra faltando, 1 sobrando, 1 errada ou 2 adjacentes trocadas)
+    # evita falsos positivos entre palavras válidas parecidas (ex.: verificar vs verificado)
+    max_dist = 1
+    melhor_cand = None
+    melhor_dist = max_dist + 1
+    empate = False
+    eh_infinitivo_valido = len(low_ascii) >= 6 and low_ascii.endswith(("ar", "er", "ir"))
+
+    for cand_ascii, cand_real in _VOCAB_FUZZY_MAP.items():
+        if abs(len(cand_ascii) - len(low_ascii)) > max_dist:
+            continue
+        if eh_infinitivo_valido and not cand_ascii.endswith(low_ascii[-2:]):
+            continue
+        if cand_ascii[0] != low_ascii[0]:
+            if not (len(cand_ascii) >= 2 and len(low_ascii) >= 2 and cand_ascii[0] == low_ascii[1] and cand_ascii[1] == low_ascii[0]):
+                continue
+        dist = _damerau_levenshtein_max2(low_ascii, cand_ascii)
+        if dist <= max_dist:
+            if dist < melhor_dist:
+                melhor_dist = dist
+                melhor_cand = cand_real
+                empate = False
+            elif dist == melhor_dist:
+                empate = True
+
+    if melhor_cand and not empate:
+        return _aplicar_caixa_original(token, melhor_cand)
+    return token
+
+
+def capitalizar_primeira_palavra(texto, capitalizar_frases=True):
+    """Garante que a primeira letra da primeira palavra digitada (e após ponto/quebra de linha) seja maiúscula."""
+    if not texto:
+        return ""
+    s_txt = str(texto)
+
+    chars = list(s_txt)
+    for i, ch in enumerate(chars):
+        if ch.isalpha():
+            chars[i] = ch.upper()
+            break
+    s_out = "".join(chars)
+
+    if capitalizar_frases:
+        s_out = re.sub(
+            r"([.!?]\s+|\n\s*)([a-zà-öø-ÿ])",
+            lambda m: m.group(1) + m.group(2).upper(),
+            s_out,
+        )
+    return s_out
+
+
+def corrigir_ortografia_e_capitalizar(texto, permitir_fuzzy=True, capitalizar_frases=True):
+    """
+    Aplica correção ortográfica (acentos faltando e letras faltando/trocadas) e coloca
+    a primeira palavra digitada com letra maiúscula, preservando quebras de linha,
+    e-mails, URLs, siglas e pontuação.
+    """
+    if texto is None:
+        return ""
+    bruto = str(texto)
+    if not bruto.strip():
+        return ""
+
+    linhas_orig = bruto.splitlines()
+    linhas_corr = []
+    for linha in linhas_orig:
+        linha_limpa = re.sub(r"[ \t]+", " ", linha).strip()
+        if not linha_limpa:
+            linhas_corr.append("")
+            continue
+
+        def _subst_palavra(match):
+            w = match.group(0)
+            ini, fim = match.start(), match.end()
+            if (ini > 0 and linha_limpa[ini - 1] in ("@", "/", ".")) or (fim < len(linha_limpa) and linha_limpa[fim] == "@"):
+                return w
+            return _corrigir_token_ptbr(w, permitir_fuzzy=permitir_fuzzy)
+
+        linha_corr = re.sub(r"[A-Za-zÀ-ÖØ-öø-ÿ]+", _subst_palavra, linha_limpa)
+        linhas_corr.append(linha_corr)
+
+    resultado = "\n".join(linhas_corr).strip()
+    return capitalizar_primeira_palavra(resultado, capitalizar_frases=capitalizar_frases)
+
+
 def chave_alfabetica_ptbr(texto):
     """Chave de ordenação alfabética em Português do Brasil (ignora acentos e maiúsculas)."""
     norm = unicodedata.normalize("NFKD", str(texto or "").strip())
@@ -2311,7 +2850,8 @@ def _consolidar_lavouras_propriedade(prop_dict):
             soma_pes += np_v
             tem_pes = True
         v_s = str(lv.get("variedades") or "").strip()
-        i_s = str(lv.get("idade") or "").strip()
+        i_s = formatar_idade_anos(lv.get("idade"))
+        lv["idade"] = i_s
         e_s = str(lv.get("espacamento") or "").strip()
         if v_s and v_s not in vars_l:
             vars_l.append(v_s)
@@ -2364,6 +2904,21 @@ CAMPOS_ESCALARES = [
 ]
 
 # Campos monetários no padrão brasileiro com R$ (ex.: R$ 10.000,00; quando vazio fica em branco)
+# Campos de texto livre que recebem correção ortográfica completa + 1ª palavra maiúscula
+CAMPOS_TEXTO_LIVRE_CORRECAO = {
+    "local_emissao", "parceiro", "banco_destino_custom", "banco_municipio_custom",
+    "rua", "localidade", "bairro", "cidade", "imovel_beneficiado_texto",
+    "descricao_servico", "item_financiado_custom", "garantia_real_imovel",
+    "descricao_acrescimos", "parecer_agencia", "observacoes_internas",
+    "geo_finalidade", "geo_municipio", "geo_observacao_tecnica",
+    "renda_extra_1_desc", "renda_extra_2_desc", "bens", "observacoes_internas_producao",
+}
+
+# Campos de nomes de pessoas: corrigem acentos clássicos e 1ª letra maiúscula (sem alterar sobrenomes raros)
+CAMPOS_NOME_PESSOA_CORRECAO = {
+    "cliente_nome", "avalista_nome", "conjuge_avalista_nome", "geo_responsavel_tecnico",
+}
+
 CAMPOS_MONETARIOS_ESCALARES = {
     "valor_proposto",
     "credito_valor",
@@ -2630,11 +3185,76 @@ def cb_sync_campo(chave, formatar_doc=False, formatar_moeda=False, formatar_tel=
             num = parse_moeda_br(val)
             st.session_state[chave] = num
             st.session_state[wk] = fmt_input_moeda_br(num)
+        elif isinstance(val, str) and chave in CAMPOS_TEXTO_LIVRE_CORRECAO:
+            val_corr = corrigir_ortografia_e_capitalizar(val, permitir_fuzzy=True, capitalizar_frases=True)
+            st.session_state[wk] = val_corr
+            st.session_state[chave] = val_corr
+        elif isinstance(val, str) and chave in CAMPOS_NOME_PESSOA_CORRECAO:
+            val_corr = corrigir_ortografia_e_capitalizar(val, permitir_fuzzy=False, capitalizar_frases=False)
+            st.session_state[wk] = val_corr
+            st.session_state[chave] = val_corr
         else:
             st.session_state[chave] = val
 
     if not carregou_existente:
         executar_salvamento_automatico(origem="edicao")
+
+
+def cb_sync_prop_texto(idx, pref, campo_p, modo="texto"):
+    """
+    Corrige ortografia/acentos, capitaliza a 1ª palavra e aplica unidade automática:
+    - modo='sacas': acrescenta 'sacas' nos campos de colheita / previsão de safra.
+    - modo='texto': correção ortográfica + 1ª palavra maiúscula (ex.: Nome da Propriedade).
+    - modo='cru': apenas sincroniza sem alterar (ex.: Matrícula).
+    """
+    wk = f"_w_p_{pref}_{idx}"
+    if wk in st.session_state:
+        val_raw = str(st.session_state[wk] or "")
+        if modo == "sacas":
+            val_fmt = formatar_colheita_sacas(
+                corrigir_ortografia_e_capitalizar(val_raw, permitir_fuzzy=True, capitalizar_frases=False)
+            )
+        elif modo == "texto":
+            val_fmt = corrigir_ortografia_e_capitalizar(val_raw, permitir_fuzzy=True, capitalizar_frases=False)
+        else:
+            val_fmt = val_raw.strip()
+        st.session_state[wk] = val_fmt
+        props = st.session_state.get("propriedades_lista", [])
+        if 0 <= idx < len(props):
+            props[idx][campo_p] = val_fmt
+    executar_salvamento_automatico(origem="edicao")
+
+
+def cb_sync_lavoura_texto(idx, l_idx, pref_l, campo_l, modo="texto"):
+    """
+    Formata campos de cada lote de lavoura de café na Aba 2:
+    - modo='idade': acrescenta automaticamente 'anos' (ex.: '8' -> '8 anos').
+    - modo='texto': correção ortográfica + 1ª palavra maiúscula (ex.: 'catuai vermelho' -> 'Catuaí vermelho').
+    - modo='cru': sincroniza espaçamento/números sem alterar texto.
+    """
+    wk = f"_w_p_lav_{pref_l}_{idx}_{l_idx}"
+    if wk in st.session_state:
+        val_raw = st.session_state[wk]
+        if modo == "idade":
+            val_fmt = formatar_idade_anos(
+                corrigir_ortografia_e_capitalizar(str(val_raw or ""), permitir_fuzzy=True, capitalizar_frases=False)
+            )
+            st.session_state[wk] = val_fmt
+        elif modo == "texto":
+            val_fmt = corrigir_ortografia_e_capitalizar(str(val_raw or ""), permitir_fuzzy=True, capitalizar_frases=False)
+            st.session_state[wk] = val_fmt
+        elif modo == "int":
+            val_fmt = num_int_ou_none(val_raw)
+        else:
+            val_fmt = str(val_raw or "").strip()
+            st.session_state[wk] = val_fmt
+        props = st.session_state.get("propriedades_lista", [])
+        if 0 <= idx < len(props):
+            lavs = _normalizar_lavouras_propriedade(props[idx], min_linhas=1)
+            if 0 <= l_idx < len(lavs):
+                lavs[l_idx][campo_l] = val_fmt
+                _consolidar_lavouras_propriedade(props[idx])
+    executar_salvamento_automatico(origem="edicao")
 
 
 def cb_sync_prop_moeda(idx, pref, campo_p):
@@ -2707,6 +3327,12 @@ def sincronizar_widgets_para_estado():
             if wk in st.session_state:
                 if pref in ("v26", "v25", "v24"):
                     p[campo_p] = parse_moeda_br(st.session_state[wk])
+                elif pref in ("pr27", "p26", "p25", "p24"):
+                    p[campo_p] = formatar_colheita_sacas(
+                        corrigir_ortografia_e_capitalizar(str(st.session_state[wk] or ""), permitir_fuzzy=True, capitalizar_frases=False)
+                    )
+                elif pref == "nome":
+                    p[campo_p] = corrigir_ortografia_e_capitalizar(str(st.session_state[wk] or ""), permitir_fuzzy=True, capitalizar_frases=False)
                 else:
                     p[campo_p] = st.session_state[wk]
 
@@ -2717,6 +3343,12 @@ def sincronizar_widgets_para_estado():
                 if wk_l in st.session_state:
                     if pref_l == "pes":
                         lv[campo_l] = num_int_ou_none(st.session_state[wk_l])
+                    elif pref_l == "id":
+                        lv[campo_l] = formatar_idade_anos(
+                            corrigir_ortografia_e_capitalizar(str(st.session_state[wk_l] or ""), permitir_fuzzy=True, capitalizar_frases=False)
+                        )
+                    elif pref_l == "var":
+                        lv[campo_l] = corrigir_ortografia_e_capitalizar(str(st.session_state[wk_l] or ""), permitir_fuzzy=True, capitalizar_frases=False)
                     else:
                         lv[campo_l] = st.session_state[wk_l]
         _consolidar_lavouras_propriedade(p)
@@ -6494,10 +7126,22 @@ elif aba_ativa == "🌱 2. Análise Produtiva":
 
             # Nome da Propriedade e Matrícula
             c_np1, c_np2 = st.columns([2.6, 1.4])
-            p["nome"] = c_np1.text_input("Nome da Propriedade", key=_pw("nome", "nome", ""))
-            p["matricula"] = c_np2.text_input("Matrícula", key=_pw("mat", "matricula", ""))
+            c_np1.text_input(
+                "Nome da Propriedade",
+                key=_pw("nome", "nome", ""),
+                on_change=cb_sync_prop_texto,
+                args=(idx, "nome", "nome", "texto"),
+            )
+            c_np2.text_input(
+                "Matrícula",
+                key=_pw("mat", "matricula", ""),
+                on_change=cb_sync_prop_texto,
+                args=(idx, "mat", "matricula", "cru"),
+            )
+            p["nome"] = st.session_state.get(f"_w_p_nome_{idx}", "")
+            p["matricula"] = st.session_state.get(f"_w_p_mat_{idx}", "")
 
-            # Bloco de Múltiplas Variedades, Idade, Espaçamento e Nº de Pés de Café
+            # Bloco de Múltiplas Variedades, Idade (anos), Espaçamento e Nº de Pés de Café
             st.markdown("**☕ Lavouras / Variedades de Café desta Propriedade:**")
             for l_idx, lv in enumerate(lavs_p):
                 wk_var = f"_w_p_lav_var_{idx}_{l_idx}"
@@ -6508,35 +7152,47 @@ elif aba_ativa == "🌱 2. Análise Produtiva":
                 if wk_var not in st.session_state:
                     st.session_state[wk_var] = lv.get("variedades", "")
                 if wk_id not in st.session_state:
-                    st.session_state[wk_id] = lv.get("idade", "")
+                    st.session_state[wk_id] = formatar_idade_anos(lv.get("idade", ""))
                 if wk_esp not in st.session_state:
                     st.session_state[wk_esp] = lv.get("espacamento", "")
                 if wk_pes not in st.session_state:
                     st.session_state[wk_pes] = num_int_ou_none(lv.get("num_pes"))
 
                 lc1, lc2, lc3, lc4 = st.columns([1.6, 1.0, 1.1, 1.1])
-                lv["variedades"] = lc1.text_input(
+                lc1.text_input(
                     f"Variedades ({l_idx + 1}º lote)",
                     key=wk_var,
+                    on_change=cb_sync_lavoura_texto,
+                    args=(idx, l_idx, "var", "variedades", "texto"),
                     placeholder="Ex.: Catuaí Vermelho",
                 )
-                lv["idade"] = lc2.text_input(
-                    f"Idade ({l_idx + 1}º lote)",
+                lc2.text_input(
+                    f"Idade ({l_idx + 1}º lote — anos)",
                     key=wk_id,
-                    placeholder="Ex.: 8 anos",
+                    on_change=cb_sync_lavoura_texto,
+                    args=(idx, l_idx, "id", "idade", "idade"),
+                    placeholder="Ex.: 8 (vira 8 anos)",
                 )
-                lv["espacamento"] = lc3.text_input(
+                lc3.text_input(
                     f"Espaçamento ({l_idx + 1}º lote)",
                     key=wk_esp,
+                    on_change=cb_sync_lavoura_texto,
+                    args=(idx, l_idx, "esp", "espacamento", "cru"),
                     placeholder="Ex.: 3,0 x 0,7 m",
                 )
-                lv["num_pes"] = lc4.number_input(
+                lc4.number_input(
                     f"Nº Pés de Café ({l_idx + 1}º lote)",
                     min_value=0,
                     step=100,
                     key=wk_pes,
+                    on_change=cb_sync_lavoura_texto,
+                    args=(idx, l_idx, "pes", "num_pes", "int"),
                     placeholder="",
                 )
+                lv["variedades"] = st.session_state.get(wk_var, "")
+                lv["idade"] = st.session_state.get(wk_id, "")
+                lv["espacamento"] = st.session_state.get(wk_esp, "")
+                lv["num_pes"] = num_int_ou_none(st.session_state.get(wk_pes))
 
             _consolidar_lavouras_propriedade(p)
             tot_pes_p = p.get("num_pes_total") or 0
@@ -6559,12 +7215,44 @@ elif aba_ativa == "🌱 2. Análise Produtiva":
 
             st.markdown("<hr style='margin: 8px 0; border: none; border-top: 1px solid #E2E8F0;'>", unsafe_allow_html=True)
 
-            # Produção e Previsão por Safra
+            # Produção e Previsão por Safra (acrescenta automaticamente 'sacas')
             r3c1, r3c2, r3c3, r3c4 = st.columns(4)
-            p["prev_2027"] = r3c1.text_input("Previsão Safra 2027", key=_pw("pr27", "prev_2027", ""))
-            p["prod_2026"] = r3c2.text_input("Produção 2026", key=_pw("p26", "prod_2026", ""))
-            p["prod_2025"] = r3c3.text_input("Produção 2025", key=_pw("p25", "prod_2025", ""))
-            p["prod_2024"] = r3c4.text_input("Produção 2024", key=_pw("p24", "prod_2024", ""))
+            for _pref_pr, _campo_pr in [("pr27", "prev_2027"), ("p26", "prod_2026"), ("p25", "prod_2025"), ("p24", "prod_2024")]:
+                _wk_pr = f"_w_p_{_pref_pr}_{idx}"
+                if _wk_pr not in st.session_state:
+                    st.session_state[_wk_pr] = formatar_colheita_sacas(p.get(_campo_pr, ""))
+            r3c1.text_input(
+                "Previsão Safra 2027 (sacas)",
+                key=f"_w_p_pr27_{idx}",
+                on_change=cb_sync_prop_texto,
+                args=(idx, "pr27", "prev_2027", "sacas"),
+                placeholder="Ex.: 320 (vira 320 sacas)",
+            )
+            r3c2.text_input(
+                "Produção 2026 (sacas)",
+                key=f"_w_p_p26_{idx}",
+                on_change=cb_sync_prop_texto,
+                args=(idx, "p26", "prod_2026", "sacas"),
+                placeholder="Ex.: 280 (vira 280 sacas)",
+            )
+            r3c3.text_input(
+                "Produção 2025 (sacas)",
+                key=f"_w_p_p25_{idx}",
+                on_change=cb_sync_prop_texto,
+                args=(idx, "p25", "prod_2025", "sacas"),
+                placeholder="Ex.: 250 (vira 250 sacas)",
+            )
+            r3c4.text_input(
+                "Produção 2024 (sacas)",
+                key=f"_w_p_p24_{idx}",
+                on_change=cb_sync_prop_texto,
+                args=(idx, "p24", "prod_2024", "sacas"),
+                placeholder="Ex.: 240 (vira 240 sacas)",
+            )
+            p["prev_2027"] = st.session_state.get(f"_w_p_pr27_{idx}", "")
+            p["prod_2026"] = st.session_state.get(f"_w_p_p26_{idx}", "")
+            p["prod_2025"] = st.session_state.get(f"_w_p_p25_{idx}", "")
+            p["prod_2024"] = st.session_state.get(f"_w_p_p24_{idx}", "")
 
             # Valores de Venda por Safra
             r4c1, r4c2, r4c3 = st.columns(3)
