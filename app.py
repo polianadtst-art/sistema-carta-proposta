@@ -1,5 +1,5 @@
 # ============================================================================
-# ARQUIVO: app.py (Versão 41.0 — Regularize Assessoria Rural)
+# ARQUIVO: app.py (Versão 42.0 — Regularize Assessoria Rural)
 # O QUE ESTE ARQUIVO FAZ:
 #   Sistema web multiusuário em Português do Brasil (PT-BR) conectado ao
 #   PostgreSQL (Supabase), com:
@@ -2252,14 +2252,93 @@ def carregar_listas_auxiliares():
     return catalogo_completo, listas_finais, df_cont
 
 
+def _lavoura_cafe_vazia():
+    """Retorna uma linha/lote vazio de lavoura de café dentro da propriedade."""
+    return {
+        "variedades": "",
+        "idade": "",
+        "espacamento": "",
+        "num_pes": None,
+    }
+
+
+def _normalizar_lavouras_propriedade(prop_dict, min_linhas=2):
+    """
+    Garante que `prop_dict['lavouras_cafe']` exista como lista de dicionários
+    (retrocompatível com propostas antigas que tinham apenas os campos únicos)
+    e tenha pelo menos `min_linhas` linhas prontas para preenchimento na tela.
+    """
+    raw_lavs = prop_dict.get("lavouras_cafe")
+    lavs = []
+    if isinstance(raw_lavs, list) and len(raw_lavs) > 0:
+        for lv in raw_lavs:
+            if not isinstance(lv, dict):
+                continue
+            lavs.append({
+                "variedades": str(lv.get("variedades") or ""),
+                "idade": str(lv.get("idade") or ""),
+                "espacamento": str(lv.get("espacamento") or ""),
+                "num_pes": num_int_ou_none(lv.get("num_pes")),
+            })
+    else:
+        lavs.append({
+            "variedades": str(prop_dict.get("variedades") or ""),
+            "idade": str(prop_dict.get("idade") or ""),
+            "espacamento": str(prop_dict.get("espacamento") or ""),
+            "num_pes": num_int_ou_none(prop_dict.get("num_pes")),
+        })
+
+    while len(lavs) < min_linhas:
+        lavs.append(_lavoura_cafe_vazia())
+
+    prop_dict["lavouras_cafe"] = lavs
+    return lavs
+
+
+def _consolidar_lavouras_propriedade(prop_dict):
+    """
+    Sincroniza a lista `lavouras_cafe` com os campos resumidos/compatíveis da propriedade
+    (`num_pes_total`, `variedades`, `idade`, `espacamento`, `num_pes`).
+    """
+    lavs = _normalizar_lavouras_propriedade(prop_dict, min_linhas=1)
+    soma_pes = 0
+    tem_pes = False
+    vars_l, idades_l, esps_l = [], [], []
+    for lv in lavs:
+        np_v = num_int_ou_none(lv.get("num_pes"))
+        lv["num_pes"] = np_v
+        if np_v is not None and np_v > 0:
+            soma_pes += np_v
+            tem_pes = True
+        v_s = str(lv.get("variedades") or "").strip()
+        i_s = str(lv.get("idade") or "").strip()
+        e_s = str(lv.get("espacamento") or "").strip()
+        if v_s and v_s not in vars_l:
+            vars_l.append(v_s)
+        if i_s and i_s not in idades_l:
+            idades_l.append(i_s)
+        if e_s and e_s not in esps_l:
+            esps_l.append(e_s)
+
+    prop_dict["num_pes_total"] = soma_pes if tem_pes else None
+    prop_dict["num_pes"] = soma_pes if tem_pes else None
+    prop_dict["variedades"] = " / ".join(vars_l)
+    prop_dict["idade"] = " / ".join(idades_l)
+    prop_dict["espacamento"] = " / ".join(esps_l)
+    return prop_dict
+
+
 def _propriedade_vazia():
     """Na Análise Produtiva, todos os campos monetários iniciam vazios (None) — sem 0,00."""
-    return {
-        "nome": "", "matricula": "", "num_pes": None, "espacamento": "",
-        "variedades": "", "idade": "", "prev_2027": "",
+    p = {
+        "nome": "", "matricula": "", "num_pes": None, "num_pes_total": None,
+        "espacamento": "", "variedades": "", "idade": "",
+        "lavouras_cafe": [_lavoura_cafe_vazia(), _lavoura_cafe_vazia()],
+        "prev_2027": "",
         "prod_2026": "", "prod_2025": "", "prod_2024": "",
         "venda_2026": None, "venda_2025": None, "venda_2024": None,
     }
+    return p
 
 
 # Lista de campos escalares que têm widgets na tela (separados por prefixo _w_ para
@@ -2281,7 +2360,7 @@ CAMPOS_ESCALARES = [
     "parecer_agencia", "observacoes_internas", "senha_gov_br",
     "numero_car", "geo_finalidade", "geo_responsavel_tecnico", "geo_municipio", "geo_observacao_tecnica",
     "renda_extra_1_desc", "renda_extra_1_val",
-    "renda_extra_2_desc", "renda_extra_2_val", "bens",
+    "renda_extra_2_desc", "renda_extra_2_val", "bens", "observacoes_internas_producao",
 ]
 
 # Campos monetários no padrão brasileiro com R$ (ex.: R$ 10.000,00; quando vazio fica em branco)
@@ -2388,6 +2467,7 @@ def inicializar_estado_proposta():
         "renda_extra_2_desc": "",
         "renda_extra_2_val": None,
         "bens": "",
+        "observacoes_internas_producao": "",
     }
     for k, v in padrao.items():
         if k not in st.session_state:
@@ -2614,11 +2694,10 @@ def sincronizar_widgets_para_estado():
             chk[chave_doc] = bool(st.session_state[k])
     st.session_state["checklist_docs"] = chk
 
-    # 3. Propriedades da Análise Produtiva
+    # 3. Propriedades da Análise Produtiva (incluindo múltiplas lavouras/variedades por propriedade)
     props = st.session_state.get("propriedades_lista", [])
     mapa_prop_campos = {
-        "nome": "nome", "mat": "matricula", "pes": "num_pes", "esp": "espacamento",
-        "var": "variedades", "id": "idade", "pr27": "prev_2027",
+        "nome": "nome", "mat": "matricula", "pr27": "prev_2027",
         "p26": "prod_2026", "p25": "prod_2025", "p24": "prod_2024",
         "v26": "venda_2026", "v25": "venda_2025", "v24": "venda_2024",
     }
@@ -2630,6 +2709,17 @@ def sincronizar_widgets_para_estado():
                     p[campo_p] = parse_moeda_br(st.session_state[wk])
                 else:
                     p[campo_p] = st.session_state[wk]
+
+        lavs = _normalizar_lavouras_propriedade(p, min_linhas=1)
+        for l_idx, lv in enumerate(lavs):
+            for pref_l, campo_l in [("var", "variedades"), ("id", "idade"), ("esp", "espacamento"), ("pes", "num_pes")]:
+                wk_l = f"_w_p_lav_{pref_l}_{idx}_{l_idx}"
+                if wk_l in st.session_state:
+                    if pref_l == "pes":
+                        lv[campo_l] = num_int_ou_none(st.session_state[wk_l])
+                    else:
+                        lv[campo_l] = st.session_state[wk_l]
+        _consolidar_lavouras_propriedade(p)
 
     # 4. Semoventes da Análise Produtiva
     sem = st.session_state.get("semoventes", {})
@@ -2965,7 +3055,17 @@ def cb_carregar_cliente(cpf_cnpj, carregar_ultima_proposta=True):
                 "espacamento": p["espacamento"],
                 "variedades": p["variedades"],
                 "idade": p["idade"],
+                "lavouras_cafe": [
+                    {
+                        "variedades": p["variedades"],
+                        "idade": p["idade"],
+                        "espacamento": p["espacamento"],
+                        "num_pes": num_int_ou_none(p["num_pes"]),
+                    },
+                    _lavoura_cafe_vazia(),
+                ],
             })
+            _consolidar_lavouras_propriedade(item_p)
             lista_p.append(item_p)
         st.session_state["propriedades_lista"] = lista_p
         p0 = lista_p[0]
@@ -3083,11 +3183,15 @@ def cb_carregar_proposta(proposta_id):
         props_limpas = []
         for p in prod["propriedades"]:
             pc = _propriedade_vazia()
+            # Remove lavouras_cafe vazio padrão antes de mesclar para preservar retrocompatibilidade se p não tiver
+            pc.pop("lavouras_cafe", None)
             pc.update(p)
             pc["num_pes"] = num_int_ou_none(pc.get("num_pes"))
             pc["venda_2026"] = parse_moeda_br(pc.get("venda_2026"))
             pc["venda_2025"] = parse_moeda_br(pc.get("venda_2025"))
             pc["venda_2024"] = parse_moeda_br(pc.get("venda_2024"))
+            _normalizar_lavouras_propriedade(pc, min_linhas=2)
+            _consolidar_lavouras_propriedade(pc)
             props_limpas.append(pc)
         st.session_state["propriedades_lista"] = props_limpas
     if prod.get("semoventes"):
@@ -3105,6 +3209,7 @@ def cb_carregar_proposta(proposta_id):
     st.session_state["renda_extra_2_desc"] = prod.get("renda_extra_2_desc", "")
     st.session_state["renda_extra_2_val"] = parse_moeda_br(prod.get("renda_extra_2_val"))
     st.session_state["bens"] = prod.get("bens", "")
+    st.session_state["observacoes_internas_producao"] = prod.get("observacoes_internas_producao", "")
 
     # Marca o estado carregado como já salvo (evita gravação desnecessária antes de editar)
     st.session_state["_ultimo_hash_salvo"] = _calcular_hash_proposta(montar_dicionario_proposta())
@@ -3135,6 +3240,8 @@ def montar_dicionario_proposta():
     val_parc = round(total_os / n_parc, 2) if (n_parc and total_os > 0) else 0.0
 
     props = st.session_state.get("propriedades_lista") or []
+    for _px in props:
+        _consolidar_lavouras_propriedade(_px)
     soma_vendas = round(sum((parse_moeda_br(p.get("venda_2026")) or 0.0) for p in props), 2)
     re1_v = parse_moeda_br(st.session_state.get("renda_extra_1_val")) or 0.0
     re2_v = parse_moeda_br(st.session_state.get("renda_extra_2_val")) or 0.0
@@ -3239,6 +3346,7 @@ def montar_dicionario_proposta():
             "renda_extra_2_desc": st.session_state.get("renda_extra_2_desc", ""),
             "renda_extra_2_val": parse_moeda_br(st.session_state.get("renda_extra_2_val")),
             "bens": st.session_state.get("bens", ""),
+            "observacoes_internas_producao": st.session_state.get("observacoes_internas_producao", "").strip(),
         },
         "soma_vendas_2026": soma_vendas if soma_vendas > 0 else None,
         "soma_rendas_extras": soma_rendas_extras if soma_rendas_extras > 0 else None,
@@ -6356,7 +6464,10 @@ if aba_ativa == "📋 1. Nova Proposta & Cliente":
 # ----------------------------------------------------------------------------
 elif aba_ativa == "🌱 2. Análise Produtiva":
     st.subheader("🌱 Análise Produtiva e Propriedades do Produtor")
-    st.caption("A primeira propriedade representa o Imóvel Beneficiado. Os valores de venda e rendas extras são somados automaticamente ao final.")
+    st.caption(
+        "A primeira propriedade representa o Imóvel Beneficiado. Dentro de cada propriedade você pode informar "
+        "várias variedades, idades, espaçamentos e números de pés de café. Os valores de venda e rendas extras são somados automaticamente ao final."
+    )
 
     props = st.session_state["propriedades_lista"]
     col_add, col_rem = st.columns([1, 1])
@@ -6371,6 +6482,7 @@ elif aba_ativa == "🌱 2. Análise Produtiva":
         st.rerun()
 
     for idx, p in enumerate(props):
+        lavs_p = _normalizar_lavouras_propriedade(p, min_linhas=2)
         titulo_box = "🏡 Propriedade 1 (Beneficiada)" if idx == 0 else f"🏡 Propriedade {idx + 1}"
         nome_exib = f" — {p.get('nome')}" if p.get("nome") else ""
         with st.expander(f"{titulo_box}{nome_exib}", expanded=(idx == 0)):
@@ -6380,25 +6492,81 @@ elif aba_ativa == "🌱 2. Análise Produtiva":
                     st.session_state[wk] = p.get(campo_p, default_val)
                 return wk
 
-            # Linha inteira dedicada ao Nome da Propriedade
-            p["nome"] = st.text_input("Nome da Propriedade", key=_pw("nome", "nome", ""))
-            r1c1, r1c2, r1c3 = st.columns(3)
-            p["matricula"] = r1c1.text_input("Matrícula", key=_pw("mat", "matricula", ""))
-            if f"_w_p_pes_{idx}" not in st.session_state:
-                st.session_state[f"_w_p_pes_{idx}"] = num_int_ou_none(p.get("num_pes"))
-            p["num_pes"] = r1c2.number_input("Nº Pés de Café", min_value=0, step=100, key=f"_w_p_pes_{idx}", placeholder="")
-            p["espacamento"] = r1c3.text_input("Espaçamento", key=_pw("esp", "espacamento", ""))
+            # Nome da Propriedade e Matrícula
+            c_np1, c_np2 = st.columns([2.6, 1.4])
+            p["nome"] = c_np1.text_input("Nome da Propriedade", key=_pw("nome", "nome", ""))
+            p["matricula"] = c_np2.text_input("Matrícula", key=_pw("mat", "matricula", ""))
 
-            r2c1, r2c2, r2c3 = st.columns(3)
-            p["variedades"] = r2c1.text_input("Variedades", key=_pw("var", "variedades", ""))
-            p["idade"] = r2c2.text_input("Idade da Lavoura", key=_pw("id", "idade", ""))
-            p["prev_2027"] = r2c3.text_input("Previsão Safra 2027", key=_pw("pr27", "prev_2027", ""))
+            # Bloco de Múltiplas Variedades, Idade, Espaçamento e Nº de Pés de Café
+            st.markdown("**☕ Lavouras / Variedades de Café desta Propriedade:**")
+            for l_idx, lv in enumerate(lavs_p):
+                wk_var = f"_w_p_lav_var_{idx}_{l_idx}"
+                wk_id = f"_w_p_lav_id_{idx}_{l_idx}"
+                wk_esp = f"_w_p_lav_esp_{idx}_{l_idx}"
+                wk_pes = f"_w_p_lav_pes_{idx}_{l_idx}"
 
-            r3c1, r3c2, r3c3 = st.columns(3)
-            p["prod_2026"] = r3c1.text_input("Produção 2026", key=_pw("p26", "prod_2026", ""))
-            p["prod_2025"] = r3c2.text_input("Produção 2025", key=_pw("p25", "prod_2025", ""))
-            p["prod_2024"] = r3c3.text_input("Produção 2024", key=_pw("p24", "prod_2024", ""))
+                if wk_var not in st.session_state:
+                    st.session_state[wk_var] = lv.get("variedades", "")
+                if wk_id not in st.session_state:
+                    st.session_state[wk_id] = lv.get("idade", "")
+                if wk_esp not in st.session_state:
+                    st.session_state[wk_esp] = lv.get("espacamento", "")
+                if wk_pes not in st.session_state:
+                    st.session_state[wk_pes] = num_int_ou_none(lv.get("num_pes"))
 
+                lc1, lc2, lc3, lc4 = st.columns([1.6, 1.0, 1.1, 1.1])
+                lv["variedades"] = lc1.text_input(
+                    f"Variedades ({l_idx + 1}º lote)",
+                    key=wk_var,
+                    placeholder="Ex.: Catuaí Vermelho",
+                )
+                lv["idade"] = lc2.text_input(
+                    f"Idade ({l_idx + 1}º lote)",
+                    key=wk_id,
+                    placeholder="Ex.: 8 anos",
+                )
+                lv["espacamento"] = lc3.text_input(
+                    f"Espaçamento ({l_idx + 1}º lote)",
+                    key=wk_esp,
+                    placeholder="Ex.: 3,0 x 0,7 m",
+                )
+                lv["num_pes"] = lc4.number_input(
+                    f"Nº Pés de Café ({l_idx + 1}º lote)",
+                    min_value=0,
+                    step=100,
+                    key=wk_pes,
+                    placeholder="",
+                )
+
+            _consolidar_lavouras_propriedade(p)
+            tot_pes_p = p.get("num_pes_total") or 0
+
+            b_lv1, b_lv2, b_lv3 = st.columns([1.4, 1.4, 1.6])
+            if b_lv1.button("➕ Adicionar Mais Variedade / Talhão", key=f"btn_add_lav_{idx}", use_container_width=True):
+                sincronizar_widgets_para_estado()
+                lavs_p.append(_lavoura_cafe_vazia())
+                st.rerun()
+            if len(lavs_p) > 1:
+                if b_lv2.button("➖ Remover Última Variedade", key=f"btn_rem_lav_{idx}", use_container_width=True):
+                    sincronizar_widgets_para_estado()
+                    lavs_p.pop()
+                    _consolidar_lavouras_propriedade(p)
+                    limpar_chaves_widgets()
+                    st.rerun()
+            if tot_pes_p > 0:
+                tot_pes_fmt = f"{int(tot_pes_p):,}".replace(",", ".")
+                b_lv3.info(f"🌱 **Total nesta propriedade:** {tot_pes_fmt} pés")
+
+            st.markdown("<hr style='margin: 8px 0; border: none; border-top: 1px solid #E2E8F0;'>", unsafe_allow_html=True)
+
+            # Produção e Previsão por Safra
+            r3c1, r3c2, r3c3, r3c4 = st.columns(4)
+            p["prev_2027"] = r3c1.text_input("Previsão Safra 2027", key=_pw("pr27", "prev_2027", ""))
+            p["prod_2026"] = r3c2.text_input("Produção 2026", key=_pw("p26", "prod_2026", ""))
+            p["prod_2025"] = r3c3.text_input("Produção 2025", key=_pw("p25", "prod_2025", ""))
+            p["prod_2024"] = r3c4.text_input("Produção 2024", key=_pw("p24", "prod_2024", ""))
+
+            # Valores de Venda por Safra
             r4c1, r4c2, r4c3 = st.columns(3)
             for pref_v, campo_v in [("v26", "venda_2026"), ("v25", "venda_2025"), ("v24", "venda_2024")]:
                 wk_v = f"_w_p_{pref_v}_{idx}"
@@ -6482,10 +6650,25 @@ elif aba_ativa == "🌱 2. Análise Produtiva":
 
     st.text_area("Relação de Bens (máquinas, veículos, benfeitorias)", key=preparar_widget("bens"), on_change=cb_sync_campo, args=("bens",), height=80)
 
+    # OBSERVAÇÃO PARA CONTROLE INTERNO DA PRODUÇÃO (NÃO SAI NA IMPRESSÃO!)
+    st.divider()
+    st.markdown("#### 📝 Observações da Produção — Controle Interno (NÃO sai na impressão)")
+    st.text_area(
+        "Anotações internas sobre lavouras, talhões, produtividade, pendências de guias/notas ou conferência técnica (uso exclusivo da equipe — nunca sai em nenhum PDF):",
+        key=preparar_widget("observacoes_internas_producao"),
+        on_change=cb_sync_campo,
+        args=("observacoes_internas_producao",),
+        height=85,
+        placeholder="Ex.: Talhão 1 recepado em 2025; aguardar notas fiscais da cooperativa para fechar renda 2026...",
+    )
+
     resumo_prod = montar_dicionario_proposta()
+    total_geral_pes_cafe = sum(int(px.get("num_pes_total") or px.get("num_pes") or 0) for px in props)
     with st.container(border=True):
-        st.markdown("#### 💵 Resumo da Renda Bruta Anual (Sai somado na impressão quando preenchido)")
-        rp1, rp2, rp3 = st.columns(3)
+        st.markdown("#### 💵 Resumo Produtivo e Renda Bruta Anual (Renda sai somada na impressão quando preenchida)")
+        rp0, rp1, rp2, rp3 = st.columns(4)
+        tot_pes_geral_fmt = f"{total_geral_pes_cafe:,}".replace(",", ".") if total_geral_pes_cafe > 0 else "&nbsp;"
+        rp0.markdown(f"**Total Geral de Pés de Café:**\n\n### {tot_pes_geral_fmt}")
         rp1.markdown(f"**Soma Vendas 2026 (Propriedades):**\n\n### {fmt_moeda(resumo_prod['soma_vendas_2026']) or '&nbsp;'}")
         rp2.markdown(f"**Soma Rendas Extras:**\n\n### {fmt_moeda(resumo_prod['soma_rendas_extras']) or '&nbsp;'}")
         rp3.markdown(f"**RENDA BRUTA ANUAL TOTAL:**\n\n### {fmt_moeda(resumo_prod['renda_bruta_anual']) or '&nbsp;'}")
@@ -6497,7 +6680,6 @@ elif aba_ativa == "🌱 2. Análise Produtiva":
         aba_proxima="🧾 3. Ordem de Serviço & LGPD",
         rotulo_prox="Avançar para 3. OS & LGPD",
     )
-
 
 # ----------------------------------------------------------------------------
 # ABA 3: ORDEM DE SERVIÇO & LGPD

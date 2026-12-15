@@ -1,5 +1,5 @@
 # ============================================================================
-# ARQUIVO: pdf_generator.py (Versão 41.0 — Regularize Assessoria Rural)
+# ARQUIVO: pdf_generator.py (Versão 42.0 — Regularize Assessoria Rural)
 # O QUE ESTE ARQUIVO FAZ:
 #   Gera TODOS os 23 documentos oficiais em PDF (100% Preto e Branco):
 #   - Margens confortáveis (1,4 cm nas laterais e 1,3 cm no topo/rodapé)
@@ -842,9 +842,50 @@ def doc_producao(d, est):
     while len(props) < 4:
         props.append({})
 
+    def _resumo_lavouras_pdf(prop_dict):
+        lavs = prop_dict.get("lavouras_cafe")
+        if not isinstance(lavs, list) or not lavs:
+            return (
+                prop_dict.get("num_pes"),
+                safe(prop_dict.get("espacamento")),
+                safe(prop_dict.get("idade")),
+                safe(prop_dict.get("variedades")),
+            )
+        soma_pes = 0
+        tem_pes = False
+        vars_l, esps_l, idades_l = [], [], []
+        for lv in lavs:
+            if not isinstance(lv, dict):
+                continue
+            np_v = lv.get("num_pes")
+            if np_v not in (None, "", 0):
+                try:
+                    n_int = int(float(np_v))
+                    if n_int > 0:
+                        soma_pes += n_int
+                        tem_pes = True
+                except (TypeError, ValueError):
+                    pass
+            v_s = safe(lv.get("variedades"))
+            e_s = safe(lv.get("espacamento"))
+            i_s = safe(lv.get("idade"))
+            if v_s and v_s not in vars_l:
+                vars_l.append(v_s)
+            if e_s and e_s not in esps_l:
+                esps_l.append(e_s)
+            if i_s and i_s not in idades_l:
+                idades_l.append(i_s)
+
+        num_pes_out = soma_pes if tem_pes else prop_dict.get("num_pes")
+        esp_out = " / ".join(esps_l) if esps_l else safe(prop_dict.get("espacamento"))
+        idade_out = " / ".join(idades_l) if idades_l else safe(prop_dict.get("idade"))
+        var_out = " / ".join(vars_l) if vars_l else safe(prop_dict.get("variedades"))
+        return num_pes_out, esp_out, idade_out, var_out
+
     g_props = [faixa_secao("GARANTIAS E PRODUÇÃO POR PROPRIEDADE", est), Spacer(1, 3)]
     for idx, p in enumerate(props[:4], start=1):
         rotulo = "Propriedade Beneficiada" if idx == 1 else f"Propriedade {idx}"
+        num_pes_p, esp_p, idade_p, var_p = _resumo_lavouras_pdf(p)
         bloco_p = Table([
             # Linha inteira (18,2 cm) dedicada exclusivamente ao Nome da Propriedade
             [
@@ -853,9 +894,9 @@ def doc_producao(d, est):
             ],
             [
                 Paragraph(f"<b>Matrícula:</b> {safe(p.get('matricula'))}", est["compacto"]),
-                Paragraph(f"<b>Nº Pés:</b> {fmt_num(p.get('num_pes'))}", est["compacto"]),
-                Paragraph(f"<b>Espaçamento:</b> {safe(p.get('espacamento'))}", est["compacto"]),
-                Paragraph(f"<b>Idade:</b> {safe(p.get('idade'))}", est["compacto"]),
+                Paragraph(f"<b>Nº Pés:</b> {fmt_num(num_pes_p)}", est["compacto"]),
+                Paragraph(f"<b>Espaçamento:</b> {esp_p}", est["compacto"]),
+                Paragraph(f"<b>Idade:</b> {idade_p}", est["compacto"]),
             ],
             [
                 Paragraph(f"<b>Prev. 2027:</b> {safe(p.get('prev_2027'))}", est["compacto"]),
@@ -867,7 +908,7 @@ def doc_producao(d, est):
                 Paragraph(f"<b>Venda 2026:</b> {fmt_moeda(p.get('venda_2026'))}", est["compacto"]),
                 Paragraph(f"<b>Venda 2025:</b> {fmt_moeda(p.get('venda_2025'))}", est["compacto"]),
                 Paragraph(f"<b>Venda 2024:</b> {fmt_moeda(p.get('venda_2024'))}", est["compacto"]),
-                Paragraph(f"<b>Variedades:</b> {safe(p.get('variedades'))}", est["compacto"]),
+                Paragraph(f"<b>Variedades:</b> {var_p}", est["compacto"]),
             ],
         ], colWidths=[4.55 * cm, 4.55 * cm, 4.55 * cm, 4.55 * cm])
         bloco_p.setStyle(TableStyle([
