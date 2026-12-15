@@ -1,5 +1,5 @@
 # ============================================================================
-# ARQUIVO: pdf_generator.py (Versão 44.0 — Regularize Assessoria Rural)
+# ARQUIVO: pdf_generator.py (Versão 45.0 — Regularize Assessoria Rural)
 # O QUE ESTE ARQUIVO FAZ:
 #   Gera TODOS os 23 documentos oficiais em PDF (100% Preto e Branco):
 #   - Margens confortáveis (1,4 cm nas laterais e 1,3 cm no topo/rodapé)
@@ -37,6 +37,12 @@ from reportlab.platypus import (
     Table,
     TableStyle,
 )
+
+try:
+    from geo_tools import latlon_para_utm_sirgas2000, validar_glebas_sicor
+except Exception:
+    latlon_para_utm_sirgas2000 = None
+    validar_glebas_sicor = None
 
 from config import (
     DOCS_COOBRIGADOS,
@@ -1718,15 +1724,26 @@ def _fmt_azimute(az):
     return f"{g:03d}°{m:02d}'{s:02d}\""
 
 
-def _criar_desenho_croqui_glebas(glebas, largura_pt=18.2 * cm, altura_pt=8.4 * cm):
-    """Desenha um croqui vetorial P&B de alta precisão das glebas com Norte, escala e vértices."""
+def _criar_desenho_croqui_glebas(glebas, camadas_car=None, largura_pt=18.2 * cm, altura_pt=8.6 * cm):
+    """
+    Desenha um croqui vetorial P&B de alta precisão com:
+      - Camadas de referência do CAR (Perímetro tracejado + APP/RL em linha fina) ao fundo;
+      - Glebas financiadas/demarcadas em destaque com vértices V1..Vn;
+      - Seta Norte, barra de escala dinâmica, legenda e coordenadas da moldura (SIRGAS 2000).
+    """
     dwg = Drawing(largura_pt, altura_pt)
-    # Moldura externa limpa
     dwg.add(Rect(0, 0, largura_pt, altura_pt, strokeColor=colors.HexColor("#333333"), strokeWidth=0.8, fillColor=colors.white))
 
+    camadas_car = list(camadas_car or [])
     todos_pts = []
     for g in (glebas or []):
         for p in (g.get("coordenadas") or []):
+            try:
+                todos_pts.append((float(p[0]), float(p[1])))
+            except (TypeError, ValueError, IndexError):
+                pass
+    for c in camadas_car:
+        for p in (c.get("coordenadas") or []):
             try:
                 todos_pts.append((float(p[0]), float(p[1])))
             except (TypeError, ValueError, IndexError):
@@ -1757,7 +1774,7 @@ def _criar_desenho_croqui_glebas(glebas, largura_pt=18.2 * cm, altura_pt=8.4 * c
     span_x = max(x_max - x_min, 20.0)
     span_y = max(y_max - y_min, 20.0)
 
-    pad_l, pad_r, pad_b, pad_t = 32.0, 26.0, 26.0, 22.0
+    pad_l, pad_r, pad_b, pad_t = 32.0, 26.0, 28.0, 22.0
     plot_w = largura_pt - pad_l - pad_r
     plot_h = altura_pt - pad_b - pad_t
 
@@ -1779,11 +1796,25 @@ def _criar_desenho_croqui_glebas(glebas, largura_pt=18.2 * cm, altura_pt=8.4 * c
         gy = pad_b + plot_h * (gj / 3.0)
         dwg.add(Line(pad_l, gy, largura_pt - pad_r, gy, strokeColor=colors.HexColor("#E5E7EB"), strokeWidth=0.45, strokeDashArray=[2, 2]))
 
-    # Caixa interna de plotagem
     dwg.add(Rect(pad_l, pad_b, plot_w, plot_h, strokeColor=colors.HexColor("#9CA3AF"), strokeWidth=0.5, fillColor=None))
 
-    # Desenhar glebas
-    tons_cinza = ["#E5E7EB", "#D1D5DB", "#F3F4F6", "#CBD5E1"]
+    # 1. Camadas de Referência do CAR ao fundo (Perímetro tracejado + APP/RL pontilhado)
+    for c in camadas_car:
+        coords_c = c.get("coordenadas") or []
+        if len(coords_c) < 3:
+            continue
+        pts_c = [_proj(float(p[0]), float(p[1])) for p in coords_c]
+        flat_c = [v for xy in pts_c for v in xy]
+        c_tipo = c.get("camada_tipo") or "PERIMETRO_CAR"
+        if c_tipo == "PERIMETRO_CAR":
+            dwg.add(Polygon(flat_c, strokeColor=colors.HexColor("#4B5563"), strokeWidth=1.15, strokeDashArray=[5, 3], fillColor=None))
+        elif c_tipo in ("APP", "RESERVA_LEGAL"):
+            dwg.add(Polygon(flat_c, strokeColor=colors.HexColor("#6B7280"), strokeWidth=0.75, strokeDashArray=[2, 2], fillColor=colors.HexColor("#F3F4F6")))
+        else:
+            dwg.add(Polygon(flat_c, strokeColor=colors.HexColor("#9CA3AF"), strokeWidth=0.6, strokeDashArray=[3, 3], fillColor=None))
+
+    # 2. Desenhar glebas financiadas em destaque
+    tons_cinza = ["#D1D5DB", "#CBD5E1", "#E5E7EB", "#BFDBFE"]
     for idx_g, g in enumerate(glebas or []):
         coords = g.get("coordenadas") or []
         if not coords:
@@ -1793,22 +1824,20 @@ def _criar_desenho_croqui_glebas(glebas, largura_pt=18.2 * cm, altura_pt=8.4 * c
         flat_xy = [v for xy in pts_xy for v in xy]
 
         if tipo_g == "Polígono" and len(pts_xy) >= 3:
-            fill_hex = tons_cinza[idx_g % len(tons_cinza)]
-            dwg.add(Polygon(flat_xy, strokeColor=colors.black, strokeWidth=1.4, fillColor=colors.HexColor(fill_hex)))
+            fill_hex = tons_cinza[idx_g % 3]
+            dwg.add(Polygon(flat_xy, strokeColor=colors.black, strokeWidth=1.55, fillColor=colors.HexColor(fill_hex)))
         elif tipo_g == "Linha" and len(pts_xy) >= 2:
-            dwg.add(PolyLine(flat_xy, strokeColor=colors.black, strokeWidth=1.6))
+            dwg.add(PolyLine(flat_xy, strokeColor=colors.black, strokeWidth=1.7))
         else:
             px, py = pts_xy[0]
             dwg.add(Circle(px, py, 3.2, strokeColor=colors.black, fillColor=colors.black))
 
-        # Marcar vértices (limita rótulos se houver muitos vértices para manter legibilidade)
         mostrar_rot_v = len(pts_xy) <= 20
         for iv, (vx, vy) in enumerate(pts_xy, start=1):
             dwg.add(Circle(vx, vy, 2.0, strokeColor=colors.black, fillColor=colors.white, strokeWidth=0.8))
             if mostrar_rot_v:
                 dwg.add(String(vx + 3.5, vy + 2.5, f"V{iv}", fontName="Helvetica", fontSize=6.2, fillColor=colors.HexColor("#111111")))
 
-        # Rótulo central da gleba
         gx_c = sum(p[0] for p in pts_xy) / len(pts_xy)
         gy_c = sum(p[1] for p in pts_xy) / len(pts_xy)
         nome_curto = str(g.get("nome") or f"Gleba {idx_g + 1}")[:26]
@@ -1817,29 +1846,38 @@ def _criar_desenho_croqui_glebas(glebas, largura_pt=18.2 * cm, altura_pt=8.4 * c
         if area_g > 0:
             dwg.add(String(gx_c, gy_c - 6.5, f"{area_g:.4f} ha".replace(".", ","), textAnchor="middle", fontName="Helvetica", fontSize=6.8, fillColor=colors.HexColor("#222222")))
 
-    # Seta Norte (canto superior direito)
+    # Seta Norte
     nx = largura_pt - 15.0
     ny = altura_pt - 34.0
     dwg.add(Line(nx, ny - 10, nx, ny + 10, strokeColor=colors.black, strokeWidth=1.2))
     dwg.add(Polygon([nx, ny + 12, nx - 3.5, ny + 4, nx + 3.5, ny + 4], strokeColor=colors.black, fillColor=colors.black))
     dwg.add(String(nx, ny + 14.5, "N", textAnchor="middle", fontName="Helvetica-Bold", fontSize=7.5, fillColor=colors.black))
 
-    # Barra de escala dinâmica (canto inferior esquerdo)
+    # Barra de escala dinâmica
     alvo_m = (85.0 / scale) if scale > 0 else 100.0
     degraus = [10, 20, 25, 50, 100, 200, 250, 500, 1000, 2000, 5000, 10000]
     esc_m = min(degraus, key=lambda d_val: abs(d_val - alvo_m))
-    esc_pt = min(max(esc_m * scale, 26.0), 120.0)
-    sx0, sy0 = pad_l + 6.0, 9.0
+    esc_pt = min(max(esc_m * scale, 26.0), 115.0)
+    sx0, sy0 = pad_l + 4.0, 9.5
     dwg.add(Line(sx0, sy0, sx0 + esc_pt, sy0, strokeColor=colors.black, strokeWidth=1.5))
     dwg.add(Line(sx0, sy0 - 2.5, sx0, sy0 + 2.5, strokeColor=colors.black, strokeWidth=1.0))
     dwg.add(Line(sx0 + esc_pt, sy0 - 2.5, sx0 + esc_pt, sy0 + 2.5, strokeColor=colors.black, strokeWidth=1.0))
     rot_esc = f"{esc_m / 1000:.1f} km".replace(".0", "").replace(".", ",") if esc_m >= 1000 else f"{esc_m} m"
-    dwg.add(String(sx0 + esc_pt / 2.0, sy0 + 3.5, f"Escala aprox.: {rot_esc}", textAnchor="middle", fontName="Helvetica", fontSize=6.5, fillColor=colors.black))
+    dwg.add(String(sx0 + esc_pt / 2.0, sy0 + 3.5, f"Escala aprox.: {rot_esc}", textAnchor="middle", fontName="Helvetica", fontSize=6.3, fillColor=colors.black))
 
-    # Coordenadas da moldura (topo/rodapé)
+    # Legenda compacta no centro inferior quando houver camadas CAR sobrepostas
+    if camadas_car:
+        lx = pad_l + esc_pt + 22.0
+        dwg.add(Rect(lx, 7.5, 9, 5.5, strokeColor=colors.black, strokeWidth=1.1, fillColor=colors.HexColor("#D1D5DB")))
+        dwg.add(String(lx + 12.0, 8.2, "Gleba Financiada", fontName="Helvetica-Bold", fontSize=6.2, fillColor=colors.black))
+        lx2 = lx + 78.0
+        dwg.add(Line(lx2, 10.2, lx2 + 12.0, 10.2, strokeColor=colors.HexColor("#4B5563"), strokeWidth=1.1, strokeDashArray=[4, 2]))
+        dwg.add(String(lx2 + 15.0, 8.2, "Perímetro CAR / Referência", fontName="Helvetica", fontSize=6.2, fillColor=colors.HexColor("#374151")))
+
+    # Coordenadas da moldura
     dwg.add(String(pad_l, altura_pt - 14.5, f"Lat máx: {lat_max:.6f}°  |  Lon mín: {lon_min:.6f}°", fontName="Helvetica", fontSize=6.5, fillColor=colors.HexColor("#444444")))
-    dwg.add(String(largura_pt - pad_r, altura_pt - 14.5, "Datum: SIRGAS 2000 / WGS84", textAnchor="end", fontName="Helvetica-Bold", fontSize=6.5, fillColor=colors.HexColor("#333333")))
-    dwg.add(String(largura_pt - pad_r, 9.0, f"Lat mín: {lat_min:.6f}°  |  Lon máx: {lon_max:.6f}°", textAnchor="end", fontName="Helvetica", fontSize=6.5, fillColor=colors.HexColor("#444444")))
+    dwg.add(String(largura_pt - pad_r, altura_pt - 14.5, "Datum: SIRGAS 2000 (EPSG:4674)", textAnchor="end", fontName="Helvetica-Bold", fontSize=6.5, fillColor=colors.HexColor("#333333")))
+    dwg.add(String(largura_pt - pad_r, 9.5, f"Lat mín: {lat_min:.6f}°  |  Lon máx: {lon_max:.6f}°", textAnchor="end", fontName="Helvetica", fontSize=6.5, fillColor=colors.HexColor("#444444")))
 
     return dwg
 
@@ -1847,15 +1885,16 @@ def _criar_desenho_croqui_glebas(glebas, largura_pt=18.2 * cm, altura_pt=8.4 * c
 def doc_croqui_georreferenciado(d, est):
     """
     Gera o documento técnico oficial 'CROQUI E MEMORIAL DESCRITIVO GEORREFERENCIADO (GLEBAS)'
-    em P&B com marca d'água Regularize, croqui vetorial das glebas, resumo de áreas e
-    memorial descritivo de coordenadas (GMS, decimal, azimute e distância).
+    em P&B com marca d'água Regularize, croqui vetorial com sobreposição CAR + Glebas,
+    validação SICOR, resumo de áreas e memorial descritivo com GMS + UTM SIRGAS 2000.
     """
     W = LARGURA_UTIL
     glebas = list(d.get("glebas_kml") or [])
     geo_info = d.get("geo_anexo") if isinstance(d.get("geo_anexo"), dict) else {}
+    camadas_car = list(d.get("camadas_car") or geo_info.get("camadas_car") or [])
     pid = d.get("proposta_id") or geo_info.get("proposta_id") or ""
     cod_geo = safe(geo_info.get("codigo_anexo")) or (f"GEO-{int(pid):05d}" if str(pid).isdigit() else "GEO-ANEXO")
-    datum_txt = safe(geo_info.get("sistema_referencia")) or "SIRGAS 2000 / WGS84 (Coordenadas Geográficas)"
+    datum_txt = safe(geo_info.get("sistema_referencia")) or "SIRGAS 2000 (EPSG:4674 / UTM)"
     fin_txt = safe(geo_info.get("finalidade")) or safe(d.get("item_financiado")) or "Demarcação de Gleba Rural"
     resp_tec = safe(geo_info.get("responsavel_tecnico"))
     mun_gleba = safe(geo_info.get("municipio_gleba")) or (
@@ -1900,13 +1939,18 @@ def doc_croqui_georreferenciado(d, est):
             Paragraph(f"<b>Datum / Sistema:</b> {datum_txt}", est["compacto"]),
         ],
     ], [10.6 * cm, 7.6 * cm], est, pad_v=2.8))
-    story_geo.append(Spacer(1, 6))
+    story_geo.append(Spacer(1, 5))
 
-    # 2. Croqui Vetorial das Glebas
-    story_geo.append(faixa_secao("CROQUI GEORREFERENCIADO DAS GLEBAS (REPRESENTAÇÃO VETORIAL)", est))
+    # 2. Croqui Vetorial das Glebas (com sobreposição do CAR quando presente)
+    tit_croqui = (
+        "CROQUI GEORREFERENCIADO — PERÍMETRO CAR + GLEBAS FINANCIADAS"
+        if camadas_car
+        else "CROQUI GEORREFERENCIADO DAS GLEBAS (REPRESENTAÇÃO VETORIAL)"
+    )
+    story_geo.append(faixa_secao(tit_croqui, est))
     story_geo.append(Spacer(1, 3))
-    story_geo.append(_criar_desenho_croqui_glebas(glebas, largura_pt=W, altura_pt=8.2 * cm))
-    story_geo.append(Spacer(1, 6))
+    story_geo.append(_criar_desenho_croqui_glebas(glebas, camadas_car=camadas_car, largura_pt=W, altura_pt=8.4 * cm))
+    story_geo.append(Spacer(1, 5))
 
     # 3. Tabela Resumo das Glebas
     area_tot = round(sum(float(g.get("area_ha") or 0.0) for g in glebas), 4)
@@ -1920,14 +1964,19 @@ def doc_croqui_georreferenciado(d, est):
         Paragraph("<b>Área (ha)</b>", est["direita_bold"]),
         Paragraph("<b>Perím. (m)</b>", est["direita_bold"]),
         Paragraph("<b>Vért.</b>", est["centro_bold"]),
-        Paragraph("<b>Centroide (Lat / Lon)</b>", est["centro_bold"]),
+        Paragraph("<b>Centroide (Lat / Lon — UTM SIRGAS 2000)</b>", est["centro_bold"]),
     ]]
     for idx_g, g in enumerate(glebas, start=1):
         a_ha = float(g.get("area_ha") or 0.0)
         p_m = float(g.get("perimetro_m") or 0.0)
         clat = g.get("centro_lat")
         clon = g.get("centro_lon")
-        cent_txt = f"{float(clat):.6f}, {float(clon):.6f}" if (clat is not None and clon is not None) else ""
+        cent_txt = ""
+        if clat is not None and clon is not None:
+            cent_txt = f"{float(clat):.6f}, {float(clon):.6f}"
+            if latlon_para_utm_sirgas2000:
+                ec, nc, fc = latlon_para_utm_sirgas2000(float(clat), float(clon))
+                cent_txt += f"<br/>E {ec:.1f} / N {nc:.1f} ({fc})"
         linhas_res.append([
             Paragraph(str(idx_g), est["centro"]),
             Paragraph(safe(g.get("nome") or f"Gleba {idx_g}"), est["compacto"]),
@@ -1948,27 +1997,42 @@ def doc_croqui_georreferenciado(d, est):
     ])
 
     story_geo.append(faixa_secao("RESUMO TÉCNICO DAS ÁREAS DEMARCADAS", est))
-    t_res = Table(linhas_res, colWidths=[0.8 * cm, 4.6 * cm, 1.9 * cm, 2.3 * cm, 2.3 * cm, 1.2 * cm, 5.1 * cm], repeatRows=1)
+    t_res = Table(linhas_res, colWidths=[0.7 * cm, 4.3 * cm, 1.8 * cm, 2.2 * cm, 2.2 * cm, 1.1 * cm, 5.9 * cm], repeatRows=1)
     t_res.setStyle(TableStyle([
         ("GRID", (0, 0), (-1, -1), 0.55, est["cor_borda"]),
         ("BACKGROUND", (0, 0), (-1, 0), est["cor_faixa"]),
         ("BACKGROUND", (0, len(linhas_res) - 1), (-1, len(linhas_res) - 1), est["cor_faixa"]),
         ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-        ("LEFTPADDING", (0, 0), (-1, -1), 4),
-        ("RIGHTPADDING", (0, 0), (-1, -1), 4),
-        ("TOPPADDING", (0, 0), (-1, -1), 3.0),
-        ("BOTTOMPADDING", (0, 0), (-1, -1), 3.0),
+        ("LEFTPADDING", (0, 0), (-1, -1), 3.5),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 3.5),
+        ("TOPPADDING", (0, 0), (-1, -1), 2.8),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 2.8),
         ("TEXTCOLOR", (0, 0), (-1, -1), colors.black),
     ]))
     story_geo.append(t_res)
+
+    # Quadro de Validação Automática SICOR / Bancos (quando disponível)
+    if validar_glebas_sicor and glebas:
+        props_prod = ((d.get("dados_producao") or {}).get("propriedades")) if isinstance(d.get("dados_producao"), dict) else []
+        val_s = validar_glebas_sicor(glebas, camadas_car=camadas_car, propriedades_lista=props_prod)
+        rot_v = re.sub(r"[^\w\sÀ-ÿ/%()-]", "", str(val_s.get("status_rotulo") or "")).strip()
+        itens_v = [re.sub(r"\*\*", "", x) for x in (val_s.get("aprovacoes") or [])]
+        itens_al = [re.sub(r"\*\*", "", x) for x in ((val_s.get("erros") or []) + (val_s.get("alertas") or []))]
+        html_val = f"<b>Conferência Técnica SICOR / Bancos:</b> <b>{safe(rot_v)}</b>"
+        if itens_v:
+            html_val += "<br/>• " + "<br/>• ".join(safe(x) for x in itens_v)
+        if itens_al:
+            html_val += "<br/><b>Ressalvas / Atenção:</b><br/>• " + "<br/>• ".join(safe(x) for x in itens_al)
+        story_geo.append(Spacer(1, 4))
+        story_geo.append(tabela_pb([[Paragraph(html_val, est["compacto"])]], [W], est, pad_v=3.0))
 
     if obs_tec:
         story_geo.append(Spacer(1, 4))
         story_geo.append(tabela_pb([[Paragraph(f"<b>Observação Técnica do Georreferenciamento:</b> {obs_tec}", est["compacto"])]], [W], est, pad_v=3.2))
 
-    # 4. Memorial Descritivo de Vértices e Coordenadas (com paginação automática segura)
+    # 4. Memorial Descritivo de Vértices e Coordenadas (GMS + UTM SIRGAS 2000 + Azimute + Distância)
     story_geo.append(Spacer(1, 6))
-    story_geo.append(faixa_secao("MEMORIAL DESCRITIVO DE VÉRTICES, COORDENADAS, AZIMUTES E DISTÂNCIAS", est))
+    story_geo.append(faixa_secao("MEMORIAL DESCRITIVO DE VÉRTICES — GMS, UTM (SIRGAS 2000), AZIMUTES E DISTÂNCIAS", est))
     for idx_g, g in enumerate(glebas, start=1):
         coords = g.get("coordenadas") or []
         if not coords:
@@ -1985,20 +2049,28 @@ def doc_croqui_georreferenciado(d, est):
             Paragraph("<b>Vértice</b>", est["centro_bold"]),
             Paragraph("<b>Latitude (GMS)</b>", est["centro_bold"]),
             Paragraph("<b>Longitude (GMS)</b>", est["centro_bold"]),
-            Paragraph("<b>Lat / Lon (Decimal)</b>", est["centro_bold"]),
+            Paragraph("<b>UTM Este (E)</b>", est["direita_bold"]),
+            Paragraph("<b>UTM Norte (N)</b>", est["direita_bold"]),
+            Paragraph("<b>Fuso</b>", est["centro_bold"]),
             Paragraph("<b>Azimute</b>", est["centro_bold"]),
             Paragraph("<b>Dist. (m)</b>", est["direita_bold"]),
         ]]
         n_pts = len(coords)
         for iv, pt in enumerate(coords):
             lat_i, lon_i = float(pt[0]), float(pt[1])
+            if latlon_para_utm_sirgas2000:
+                e_i, n_i, f_i = latlon_para_utm_sirgas2000(lat_i, lon_i)
+                e_txt = f"{e_i:.2f}".replace(".", ",")
+                n_txt = f"{n_i:.2f}".replace(".", ",")
+            else:
+                e_txt, n_txt, f_i = "—", "—", "—"
             tem_prox = (iv + 1 < n_pts) or (tipo_g == "Polígono" and n_pts >= 3)
             if tem_prox:
                 prox = coords[(iv + 1) % n_pts]
                 dist_m, az_d = _geo_dist_azimute(lat_i, lon_i, float(prox[0]), float(prox[1]))
                 az_txt = _fmt_azimute(az_d)
                 dist_txt = f"{dist_m:.2f}".replace(".", ",")
-                rot_v = f"V{iv + 1} → V{((iv + 1) % n_pts) + 1}"
+                rot_v = f"V{iv + 1}→V{((iv + 1) % n_pts) + 1}"
             else:
                 az_txt = "—"
                 dist_txt = "—"
@@ -2007,20 +2079,26 @@ def doc_croqui_georreferenciado(d, est):
                 Paragraph(rot_v, est["centro"]),
                 Paragraph(_deg_para_gms(lat_i, True), est["centro"]),
                 Paragraph(_deg_para_gms(lon_i, False), est["centro"]),
-                Paragraph(f"{lat_i:.6f}, {lon_i:.6f}", est["centro"]),
+                Paragraph(e_txt, est["direita"]),
+                Paragraph(n_txt, est["direita"]),
+                Paragraph(f_i, est["centro"]),
                 Paragraph(az_txt, est["centro"]),
                 Paragraph(dist_txt, est["direita"]),
             ])
 
-        t_vert = Table(linhas_v, colWidths=[2.3 * cm, 3.3 * cm, 3.4 * cm, 4.6 * cm, 2.3 * cm, 2.3 * cm], repeatRows=1)
+        t_vert = Table(
+            linhas_v,
+            colWidths=[1.8 * cm, 2.85 * cm, 2.95 * cm, 2.45 * cm, 2.65 * cm, 1.15 * cm, 2.2 * cm, 2.15 * cm],
+            repeatRows=1,
+        )
         t_vert.setStyle(TableStyle([
             ("GRID", (0, 0), (-1, -1), 0.45, est["cor_borda"]),
             ("BACKGROUND", (0, 0), (-1, 0), est["cor_faixa"]),
             ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-            ("LEFTPADDING", (0, 0), (-1, -1), 3.5),
-            ("RIGHTPADDING", (0, 0), (-1, -1), 3.5),
-            ("TOPPADDING", (0, 0), (-1, -1), 2.2),
-            ("BOTTOMPADDING", (0, 0), (-1, -1), 2.2),
+            ("LEFTPADDING", (0, 0), (-1, -1), 2.5),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 2.5),
+            ("TOPPADDING", (0, 0), (-1, -1), 2.0),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 2.0),
             ("TEXTCOLOR", (0, 0), (-1, -1), colors.black),
         ]))
         story_geo.append(t_vert)

@@ -1,5 +1,5 @@
 # ============================================================================
-# ARQUIVO: app.py (Versão 44.0 — Regularize Assessoria Rural)
+# ARQUIVO: app.py (Versão 45.0 — Regularize Assessoria Rural)
 # O QUE ESTE ARQUIVO FAZ:
 #   Sistema web multiusuário em Português do Brasil (PT-BR) conectado ao
 #   PostgreSQL (Supabase), com:
@@ -101,6 +101,35 @@ from pdf_generator import (
     gerar_pdf_bytes,
     parse_moeda_br,
 )
+from geo_tools import (
+    ESTILO_CAMADAS_CAR,
+    buscar_coordenada_local_online,
+    extrair_geometria_desenho_folium,
+    gerar_excel_vertices_utm,
+    gerar_geojson_glebas,
+    gerar_kml_completo,
+    gerar_kmz_google_earth,
+    gerar_shapefile_zip_sirgas2000,
+    importar_todas_camadas_car_zip,
+    latlon_para_utm_sirgas2000,
+    limpar_vertices_duplicados_glebas,
+    montar_html_mapa_satelite_avancado,
+    resolver_centro_inicial_mapa,
+    validar_glebas_sicor,
+)
+
+try:
+    import folium
+    from folium.plugins import Draw as FoliumDraw, LocateControl as FoliumLocate, MeasureControl as FoliumMeasure
+    from streamlit_folium import st_folium
+    TEM_FOLIUM_INTERATIVO = True
+except Exception:
+    folium = None
+    FoliumDraw = None
+    FoliumLocate = None
+    FoliumMeasure = None
+    st_folium = None
+    TEM_FOLIUM_INTERATIVO = False
 
 # Fuso horário de Brasília (UTC-3) para exibir horário real do salvamento automático
 FUSO_BRASILIA = timezone(timedelta(hours=-3))
@@ -3007,6 +3036,7 @@ def inicializar_estado_proposta():
         "historico_pagamento": [],
         "recibo_anexado": {},
         "glebas_kml": [],
+        "camadas_car": [],
         "geo_anexo": {},
         "numero_car": "",
         "car_consulta_dados": {},
@@ -3544,10 +3574,11 @@ def cb_ao_trocar_municipio_banco():
 def sincronizar_anexo_geo():
     """
     Cria ou atualiza automaticamente o dossiê/arquivo georreferenciado anexado à proposta
-    (metadados técnicos + arquivo .KML embutido) sempre que houver glebas demarcadas.
+    (metadados técnicos + camadas de referência CAR + arquivo .KML embutido).
     """
     glebas = list(st.session_state.get("glebas_kml") or [])
-    if not glebas:
+    camadas_car = list(st.session_state.get("camadas_car") or [])
+    if not glebas and not camadas_car:
         st.session_state["geo_anexo"] = {}
         return {}
 
@@ -3565,19 +3596,21 @@ def sincronizar_anexo_geo():
         item_sel = st.session_state.get("item_financiado_custom") or ""
     finalidade = (st.session_state.get("geo_finalidade") or "").strip() or item_sel or "Demarcação de Gleba Rural"
 
-    kml_str = gerar_kml_google_earth(
+    kml_str = gerar_kml_completo(
         glebas,
+        camadas_car=camadas_car,
         titulo_doc=f"{cod_geo} — {nome_cli} ({area_tot:.4f} ha)",
-    ).decode("utf-8")
+    ).decode("utf-8", errors="replace")
 
-    anexo = {
+    anexo_dict = {
         "codigo_anexo": cod_geo,
-        "proposta_id": int(pid) if pid else None,
-        "anexado": True,
-        "sistema_referencia": "SIRGAS 2000 / WGS84 (Coordenadas Geográficas)",
+        "proposta_id": pid,
+        "nome_arquivo_kml": f"{cod_geo}_{slug_cli}.kml",
+        "sistema_referencia": "SIRGAS 2000 (EPSG:4674 / UTM)",
         "numero_car": (st.session_state.get("numero_car") or "").strip(),
         "status_car": str((st.session_state.get("car_consulta_dados") or {}).get("status_car") or "").strip(),
         "car_dados": dict(st.session_state.get("car_consulta_dados") or {}),
+        "camadas_car": camadas_car,
         "finalidade": finalidade,
         "responsavel_tecnico": (st.session_state.get("geo_responsavel_tecnico") or "").strip(),
         "municipio_gleba": mun_gleba,
@@ -3585,13 +3618,12 @@ def sincronizar_anexo_geo():
         "qtd_glebas": len(glebas),
         "area_total_ha": area_tot,
         "perimetro_total_m": perim_tot,
-        "nome_arquivo_kml": f"{cod_geo}_{slug_cli}.kml",
-        "kml_conteudo": kml_str,
+        "anexado": True,
         "atualizado_em": datetime.now(FUSO_BRASILIA).strftime("%d/%m/%Y %H:%M"),
-        "atualizado_por": usuario_atual,
+        "kml_conteudo": kml_str,
     }
-    st.session_state["geo_anexo"] = anexo
-    return anexo
+    st.session_state["geo_anexo"] = anexo_dict
+    return anexo_dict
 
 
 def cb_carregar_cliente(cpf_cnpj, carregar_ultima_proposta=True):
@@ -3806,6 +3838,7 @@ def cb_carregar_proposta(proposta_id):
     ga_raw = row.get("geo_anexo")
     ga_dict = dict(ga_raw) if isinstance(ga_raw, dict) else {}
     st.session_state["geo_anexo"] = ga_dict
+    st.session_state["camadas_car"] = list(ga_dict.get("camadas_car") or []) if isinstance(ga_dict.get("camadas_car"), list) else []
     ae_raw = row.get("analise_enquadramento")
     st.session_state["analise_enquadramento"] = dict(ae_raw) if isinstance(ae_raw, dict) else {}
     st.session_state["numero_car"] = row.get("numero_car") or ga_dict.get("numero_car") or ""
@@ -3907,7 +3940,7 @@ def montar_dicionario_proposta():
     else:
         banco_destino_final = banco_sel
 
-    geo_anexo_dict = sincronizar_anexo_geo() if st.session_state.get("glebas_kml") else {}
+    geo_anexo_dict = sincronizar_anexo_geo() if (st.session_state.get("glebas_kml") or st.session_state.get("camadas_car")) else {}
 
     return {
         "proposta_id": st.session_state.get("proposta_id_edicao"),
@@ -3983,6 +4016,7 @@ def montar_dicionario_proposta():
         "recibo_anexado": st.session_state.get("recibo_anexado") or {},
         "numero_car": st.session_state.get("numero_car", "").strip(),
         "glebas_kml": st.session_state.get("glebas_kml") or [],
+        "camadas_car": st.session_state.get("camadas_car") or [],
         "geo_anexo": geo_anexo_dict,
         "analise_enquadramento": st.session_state.get("analise_enquadramento") or {},
         "checklist_docs": st.session_state.get("checklist_docs", {}),
@@ -6159,8 +6193,7 @@ if aba_ativa == "📋 1. Nova Proposta & Cliente":
             )
 
         # ========================================================================
-        # DEMARCAÇÃO GEORREFERENCIADA DE GLEBAS (GOOGLE EARTH / KML E KMZ)
-        # Ativação automática em destaque quando o item/serviço envolve plantio ou reformas!
+        # DEMARCAÇÃO GEORREFERENCIADA COMPLETA (DESENHO NO MAPA + CAR + SICOR + EXPORTAÇÕES)
         # ========================================================================
         item_atual_gleba = (
             st.session_state.get("item_financiado_custom", "")
@@ -6173,42 +6206,51 @@ if aba_ativa == "📋 1. Nova Proposta & Cliente":
             st.session_state.get("cultura", ""),
         )
         glebas_salvas = list(st.session_state.get("glebas_kml") or [])
+        camadas_car_salvas = list(st.session_state.get("camadas_car") or [])
         area_total_ha = round(sum(float(g.get("area_ha") or 0.0) for g in glebas_salvas), 4)
+
+        partes_tit_g = []
+        if glebas_salvas:
+            partes_tit_g.append(f"{len(glebas_salvas)} gleba(s) | {area_total_ha:.4f} ha".replace(".", ","))
+        if camadas_car_salvas:
+            partes_tit_g.append(f"{len(camadas_car_salvas)} camada(s) CAR")
+
         titulo_exp_gleba = (
-            f"🛰️ Demarcação Georreferenciada de Glebas (Google Earth / KML) — "
-            f"{len(glebas_salvas)} gleba(s) | {area_total_ha:.4f} ha"
-            if glebas_salvas
+            "🛰️ Demarcação Georreferenciada (CAR, Mapa Interativo & SICOR) — " + " • ".join(partes_tit_g)
+            if partes_tit_g
             else (
-                "🛰️ Demarcação Georreferenciada de Glebas (Google Earth / KML) — Recomendada para Plantio / Reformas"
+                "🛰️ Demarcação Georreferenciada (CAR, Mapa Interativo & SICOR) — Recomendada para Plantio / Reformas"
                 if exige_gleba
-                else "🛰️ Demarcação Georreferenciada de Glebas (Google Earth / KML) — Opcional"
+                else "🛰️ Demarcação Georreferenciada (CAR, Mapa Interativo & SICOR) — Opcional"
             )
         )
 
-        tem_car_geo = bool(st.session_state.get("numero_car") or st.session_state.get("_car_resultado_pendente"))
+        tem_car_geo = bool(st.session_state.get("numero_car") or st.session_state.get("_car_resultado_pendente") or camadas_car_salvas)
         with st.expander(titulo_exp_gleba, expanded=bool(exige_gleba or glebas_salvas or tem_car_geo)):
             if exige_gleba:
                 st.info(
-                    "🌱 **Item de Plantio / Reforma identificado:** importe o arquivo `.kml` ou `.kmz` do **Google Earth** "
-                    "ou demarque os vértices diretamente no mapa de satélite abaixo para vincular a gleba georreferenciada à proposta."
+                    "🌱 **Item de Plantio / Reforma identificado:** carregue o **CAR (SICAR ou .ZIP)** como referência de fundo "
+                    "e desenhe a gleba financiada diretamente no mapa de satélite abaixo — com validação automática para **SICOR e Bancos**."
                 )
             else:
                 st.caption(
-                    "Importe arquivos `.kml` / `.kmz` gerados no Google Earth ou demarque polígonos no mapa de satélite. "
-                    "Os dados das glebas ficam salvos automaticamente junto à proposta."
+                    "Consulte o **CAR (SICAR)**, importe **Shapefile CAR (.zip)** ou **Google Earth (.kml/.kmz)**, "
+                    "ou desenhe diretamente no mapa de satélite com cálculo de área ao vivo e exportação completa (PDF, Shapefile SIRGAS 2000, Excel UTM, KML, KMZ e GeoJSON)."
                 )
 
-            tab_geo_car, tab_geo_arq, tab_geo_man = st.tabs([
-                "🌿 Consultar via CAR (SICAR)",
-                "🌍 Importar Arquivo (.KML / .KMZ / Shapefile CAR .ZIP)",
-                "📍 Demarcar Manualmente / Mapa",
+            tab_geo_car, tab_geo_arq, tab_geo_desenho = st.tabs([
+                "🌿 1. Consultar via CAR (SICAR)",
+                "🌍 2. Importar Arquivo (.ZIP CAR / .KML / .KMZ)",
+                "✏️ 3. Desenhar Direto no Mapa / Coordenadas",
             ])
 
-            # --- SUB-ABA GEO 1: CONSULTA DIRETA VIA CAR (SICAR) ---
+            # ----------------------------------------------------------------
+            # SUB-ABA GEO 1: CONSULTA DIRETA VIA CAR (SICAR)
+            # ----------------------------------------------------------------
             with tab_geo_car:
                 st.caption(
-                    "Consulte o perímetro oficial do imóvel pelo **Nº do Recibo CAR** (ex.: `MG-3122306-4D7E91B8A2C34E5F9A1B2C3D4E5F6789`) "
-                    "diretamente na base pública do SICAR ou extraia o número automaticamente do Recibo CAR anexado na proposta."
+                    "Consulte o perímetro oficial pelo **Nº do Recibo CAR** na base pública do SICAR ou puxe automaticamente "
+                    "do Recibo CAR já anexado na aba Documentos."
                 )
 
                 cc1, cc2, cc3 = st.columns([2.3, 1.0, 1.1])
@@ -6241,13 +6283,12 @@ if aba_ativa == "📋 1. Nova Proposta & Cliente":
                     achou_car_pdf = ""
                     if pid_c_pdf:
                         docs_c = listar_documentos_proposta_db(pid_c_pdf, incluir_bytes=False)
-                        # Prioriza documentos do tipo CAR, depois qualquer PDF anexado
                         ordenados_c = sorted(docs_c, key=lambda x: 0 if x.get("tipo_documento") == "CAR" else 1)
                         for dc in ordenados_c:
                             if str(dc.get("mime_type") or "") == "application/pdf":
                                 dfull_c = obter_documento_completo_db(dc["id"])
                                 if dfull_c:
-                                    achou_car_pdf = extrair_numero_car_de_texto_ou_pdf(dfull_c["conteudo_bytes"])
+                                    achou_car_pdf = extrair_numero_car_de_texto_ou_pdf(dfull_c["conteudo_bytes"], nome_arquivo=dc.get("nome_arquivo") or "")
                                     if achou_car_pdf:
                                         break
                     if achou_car_pdf:
@@ -6255,7 +6296,7 @@ if aba_ativa == "📋 1. Nova Proposta & Cliente":
                         st.success(f"✅ Número do CAR extraído do PDF anexado: **`{achou_car_pdf}`**! Agora clique em **🔍 Consultar CAR**.")
                         st.rerun()
                     else:
-                        st.warning("Nenhum número de recibo CAR encontrado nos PDFs anexados desta proposta. Cole o número acima ou envie o Recibo CAR na aba Documentos.")
+                        st.warning("Nenhum número de recibo CAR encontrado nos PDFs anexados desta proposta.")
 
                 if btn_buscar_car:
                     num_car_in = st.session_state.get("numero_car") or st.session_state.get("_w_numero_car") or ""
@@ -6275,14 +6316,12 @@ if aba_ativa == "📋 1. Nova Proposta & Cliente":
                             }
                             if meta_car.get("municipio_uf") and not st.session_state.get("geo_municipio"):
                                 definir_campo("geo_municipio", meta_car["municipio_uf"])
-                            # Marca CAR automaticamente no checklist
                             st.session_state.setdefault("checklist_docs", {})["imov_CAR"] = True
                             st.session_state.setdefault("_pendentes_chk_widgets", []).append("imov_CAR")
                             st.rerun()
                         else:
                             st.warning(f"⚠️ {msg_sicar}")
 
-                # Exibir resultado da última consulta CAR e botão para anexar o polígono às glebas
                 res_car_pend = st.session_state.get("_car_resultado_pendente")
                 if res_car_pend and res_car_pend.get("glebas"):
                     meta_c = res_car_pend.get("meta") or {}
@@ -6300,16 +6339,41 @@ if aba_ativa == "📋 1. Nova Proposta & Cliente":
                     mc3.metric("Situação CAR", meta_c.get("ind_status_raw") or "ATIVO")
                     mc4.metric("Polígonos", len(gl_c))
 
-                    b_car_add, b_car_rep = st.columns(2)
-                    if b_car_add.button(
-                        "➕ Adicionar Perímetro do CAR às Glebas",
+                    b_car_ref, b_car_add, b_car_rep = st.columns(3)
+                    if b_car_ref.button(
+                        "🗺️ Usar como Referência CAR (Fundo do Mapa)",
                         type="primary",
+                        use_container_width=True,
+                        key="btn_car_como_ref",
+                        help="Desenha o contorno oficial do CAR em azul tracejado no fundo do mapa para você demarcar os talhões financiados dentro dele.",
+                    ):
+                        novas_ref = []
+                        for gc_item in gl_c:
+                            c_ref = dict(gc_item)
+                            c_ref["camada_tipo"] = "PERIMETRO_CAR"
+                            c_ref["cor"] = ESTILO_CAMADAS_CAR["PERIMETRO_CAR"]["cor"]
+                            novas_ref.append(c_ref)
+                        st.session_state["camadas_car"] = novas_ref
+                        st.session_state.pop("_car_resultado_pendente", None)
+                        sincronizar_anexo_geo()
+                        executar_salvamento_automatico(origem="edicao")
+                        st.success("✅ Perímetro do CAR fixado como camada de referência no mapa!")
+                        st.rerun()
+
+                    if b_car_add.button(
+                        "➕ Anexar como Gleba Financiada",
                         use_container_width=True,
                         key="btn_add_car_glebas",
                     ):
                         lista_atual_g = list(st.session_state.get("glebas_kml") or [])
                         lista_atual_g.extend(gl_c)
                         st.session_state["glebas_kml"] = lista_atual_g
+                        # Também guarda como referência CAR para conferência
+                        if not st.session_state.get("camadas_car"):
+                            st.session_state["camadas_car"] = [
+                                {**dict(x), "camada_tipo": "PERIMETRO_CAR", "cor": ESTILO_CAMADAS_CAR["PERIMETRO_CAR"]["cor"]}
+                                for x in gl_c
+                            ]
                         st.session_state.pop("_car_resultado_pendente", None)
                         sincronizar_anexo_geo()
                         executar_salvamento_automatico(origem="edicao")
@@ -6318,7 +6382,7 @@ if aba_ativa == "📋 1. Nova Proposta & Cliente":
 
                     if glebas_salvas:
                         if b_car_rep.button(
-                            "🔄 Substituir Glebas Atuais pelo Perímetro do CAR",
+                            "🔄 Substituir Glebas Atuais",
                             use_container_width=True,
                             key="btn_rep_car_glebas",
                         ):
@@ -6334,105 +6398,436 @@ if aba_ativa == "📋 1. Nova Proposta & Cliente":
                     "[Consulta Pública do CAR (SICAR)](https://consulta.car.gov.br/)"
                 )
 
-            # --- SUB-ABA GEO 2: IMPORTAR ARQUIVO (.KML / .KMZ / SHAPEFILE .ZIP DO CAR) ---
+            # ----------------------------------------------------------------
+            # SUB-ABA GEO 2: IMPORTAR ARQUIVO (.ZIP CAR COM TODAS AS CAMADAS / .KML / .KMZ)
+            # ----------------------------------------------------------------
             with tab_geo_arq:
+                st.caption(
+                    "Ao enviar um `.zip` baixado do CAR (`consulta.car.gov.br`), o sistema lê automaticamente **todas as camadas** "
+                    "(**Perímetro do Imóvel**, **APP**, **Reserva Legal**, **Área Consolidada** e **Vegetação Nativa**)."
+                )
                 up_kml = st.file_uploader(
-                    "📂 Selecione arquivo do Google Earth (.kml / .kmz) ou Shapefile do CAR (.zip)",
-                    type=["kml", "kmz", "zip"],
+                    "📂 Selecione Shapefile do CAR (.zip) ou arquivo do Google Earth (.kml / .kmz)",
+                    type=["zip", "kml", "kmz"],
                     key="uploader_gleba_kml",
                 )
                 if up_kml is not None:
-                    if st.button("📥 Processar e Anexar Glebas do Arquivo", type="primary", use_container_width=True):
-                        try:
-                            novas_g = importar_arquivo_kml_kmz(up_kml.name, up_kml.getvalue())
-                            if novas_g:
+                    eh_zip_up = str(up_kml.name or "").lower().endswith(".zip")
+                    if eh_zip_up:
+                        destino_zip = st.radio(
+                            "Como deseja importar este arquivo .ZIP do CAR?",
+                            options=[
+                                "🗺️ Como Camadas de Referência CAR no fundo do mapa (Perímetro + APP + RL — ideal para desenhar talhões dentro)",
+                                "🌱 Como Gleba(s) Financiada(s) diretamente (usa o Perímetro como gleba + APP/RL como alerta)",
+                            ],
+                            index=0,
+                            key="rad_destino_zip_car",
+                        )
+                        if st.button("📥 Processar Camadas do Arquivo .ZIP do CAR", type="primary", use_container_width=True, key="btn_proc_zip_car_full"):
+                            try:
+                                raw_z = up_kml.getvalue()
+                                camadas_lidas = importar_todas_camadas_car_zip(up_kml.name, raw_z)
+                                if not camadas_lidas:
+                                    # Fallback caso seja um .zip contendo .kml
+                                    novas_g_fb = importar_arquivo_kml_kmz(up_kml.name, raw_z)
+                                    if novas_g_fb:
+                                        lista_g = list(st.session_state.get("glebas_kml") or [])
+                                        lista_g.extend(novas_g_fb)
+                                        st.session_state["glebas_kml"] = lista_g
+                                        sincronizar_anexo_geo()
+                                        executar_salvamento_automatico(origem="edicao")
+                                        st.success(f"✅ {len(novas_g_fb)} gleba(s) KML importada(s) de '{up_kml.name}'!")
+                                        st.rerun()
+                                    else:
+                                        st.warning("Nenhum polígono (.shp ou .kml) encontrado neste arquivo .ZIP.")
+                                else:
+                                    # Salva TODAS as camadas como referência CAR (para mapa e validador SICOR/APP/RL)
+                                    cams_atuais = list(st.session_state.get("camadas_car") or [])
+                                    cams_atuais.extend(camadas_lidas)
+                                    st.session_state["camadas_car"] = cams_atuais
+                                    if destino_zip.startswith("🌱"):
+                                        perims = [c for c in camadas_lidas if c["camada_tipo"] == "PERIMETRO_CAR"] or camadas_lidas[:1]
+                                        lista_g = list(st.session_state.get("glebas_kml") or [])
+                                        for pm in perims:
+                                            lista_g.append({
+                                                "nome": pm["nome"],
+                                                "tipo": "Polígono",
+                                                "area_ha": pm["area_ha"],
+                                                "perimetro_m": pm["perimetro_m"],
+                                                "centro_lat": pm["centro_lat"],
+                                                "centro_lon": pm["centro_lon"],
+                                                "vertices": pm["vertices"],
+                                                "coordenadas": pm["coordenadas"],
+                                                "observacao": f"Importado de {pm['arquivo_origem']}",
+                                                "arquivo_origem": up_kml.name,
+                                            })
+                                        st.session_state["glebas_kml"] = lista_g
+                                    st.session_state.setdefault("checklist_docs", {})["imov_CAR"] = True
+                                    st.session_state.setdefault("_pendentes_chk_widgets", []).append("imov_CAR")
+                                    sincronizar_anexo_geo()
+                                    executar_salvamento_automatico(origem="edicao")
+                                    tipos_ach = sorted({ESTILO_CAMADAS_CAR.get(c["camada_tipo"], {}).get("rotulo", c["camada_tipo"]) for c in camadas_lidas})
+                                    st.success(f"✅ {len(camadas_lidas)} camada(s) CAR carregada(s): " + ", ".join(tipos_ach))
+                                    st.rerun()
+                            except Exception as exc_zip:
+                                st.error(f"❌ Erro ao ler o arquivo .ZIP: {exc_zip}")
+                    else:
+                        if st.button("📥 Processar e Anexar Glebas do Arquivo KML/KMZ", type="primary", use_container_width=True, key="btn_proc_kml_kmz"):
+                            try:
+                                novas_g = importar_arquivo_kml_kmz(up_kml.name, up_kml.getvalue())
+                                if novas_g:
+                                    lista_atual_g = list(st.session_state.get("glebas_kml") or [])
+                                    lista_atual_g.extend(novas_g)
+                                    st.session_state["glebas_kml"] = lista_atual_g
+                                    sincronizar_anexo_geo()
+                                    executar_salvamento_automatico(origem="edicao")
+                                    st.success(f"✅ {len(novas_g)} gleba(s) importada(s) de '{up_kml.name}'!")
+                                    st.rerun()
+                                else:
+                                    st.warning("Nenhuma coordenada/polígono encontrada neste arquivo.")
+                            except Exception as exc_kml:
+                                st.error(f"❌ Erro ao ler o arquivo: {exc_kml}")
+
+            # ----------------------------------------------------------------
+            # SUB-ABA GEO 3: BUSCA NO MAPA + DESENHO DIRETO (SEM COPIAR/COLAR)
+            # ----------------------------------------------------------------
+            with tab_geo_desenho:
+                # Busca rápida por Município, Comunidade ou Coordenada para centralizar o mapa
+                bc_m1, bc_m2 = st.columns([3.0, 1.1])
+                termo_mapa_in = bc_m1.text_input(
+                    "🔎 Centralizar Mapa por Município, Comunidade ou Coordenada (Lat, Lon):",
+                    key="txt_busca_mapa_geo",
+                    placeholder="Ex.: Poços de Caldas, Divino, Andradas ou -21.7878, -46.5619",
+                )
+                bc_m2.write("")
+                bc_m2.write("")
+                if bc_m2.button("🎯 Ir para Local", use_container_width=True, key="btn_ir_local_mapa"):
+                    res_loc = buscar_coordenada_local_online(termo_mapa_in)
+                    if res_loc:
+                        st.session_state["_mapa_centro_manual"] = (res_loc[0], res_loc[1], 15)
+                        st.toast(f"🎯 Mapa centralizado em: {res_loc[2]}")
+                        st.rerun()
+                    else:
+                        st.warning("Localidade não encontrada. Tente informar o nome da cidade + MG ou a coordenada (lat, lon).")
+
+                # Determina centro inicial do mapa (busca manual > glebas > CAR > cidade do produtor > sede ativa)
+                if st.session_state.get("_mapa_centro_manual"):
+                    c_lat_m, c_lon_m, c_zoom_m = st.session_state["_mapa_centro_manual"]
+                else:
+                    c_lat_m, c_lon_m, c_zoom_m = resolver_centro_inicial_mapa(
+                        glebas_salvas,
+                        camadas_car=camadas_car_salvas,
+                        sede_ativa=st.session_state.get("sede_regularize") or "",
+                        cidade_cliente=st.session_state.get("cidade") or "",
+                    )
+
+                if TEM_FOLIUM_INTERATIVO:
+                    st.caption(
+                        "✏️ **Desenho Direto Ativado:** use o ícone de **Polígono (⬠)** no canto esquerdo do mapa para demarcar "
+                        "os cantos da gleba (ou o lápis para editar vértices arrastando) e clique em **💾 Salvar Gleba Desenhada** logo abaixo — sem copiar nem colar coordenadas!"
+                    )
+                    m_fol = folium.Map(location=[c_lat_m, c_lon_m], zoom_start=c_zoom_m, tiles=None, control_scale=True)
+                    folium.TileLayer(
+                        tiles="https://mt1.google.com/vt/lyrs=y&x={x}&y={y}&z={z}",
+                        attr="Google Híbrido",
+                        name="🛰️ Google Híbrido (Satélite + Estradas)",
+                        max_zoom=20,
+                        overlay=False,
+                        control=True,
+                    ).add_to(m_fol)
+                    folium.TileLayer(
+                        tiles="https://mt1.google.com/vt/lyrs=s&x={x}&y={y}&z={z}",
+                        attr="Google Satélite",
+                        name="🛰️ Google Satélite Puro",
+                        max_zoom=20,
+                        overlay=False,
+                        control=True,
+                    ).add_to(m_fol)
+                    folium.TileLayer(
+                        tiles="https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+                        attr="Esri World Imagery",
+                        name="🌍 Esri Satélite",
+                        max_zoom=19,
+                        overlay=False,
+                        control=True,
+                    ).add_to(m_fol)
+                    folium.TileLayer(
+                        tiles="OpenStreetMap",
+                        name="🗺️ Mapa de Ruas (OSM)",
+                        overlay=False,
+                        control=True,
+                    ).add_to(m_fol)
+
+                    # Camadas de Referência CAR (fundo colorido por tipo)
+                    todos_bounds_m = []
+                    if camadas_car_salvas:
+                        fg_car = folium.FeatureGroup(name="🌿 Camadas CAR (Referência)", show=True)
+                        for c_item in camadas_car_salvas:
+                            pts_c = c_item.get("coordenadas") or []
+                            if len(pts_c) < 3:
+                                continue
+                            todos_bounds_m.extend(pts_c)
+                            est_c = ESTILO_CAMADAS_CAR.get(c_item.get("camada_tipo"), ESTILO_CAMADAS_CAR["OUTRA_CAMADA"])
+                            folium.Polygon(
+                                locations=pts_c,
+                                color=est_c["cor"],
+                                weight=2.5,
+                                dash_array=est_c["dash"],
+                                fill=True,
+                                fill_color=est_c["fill"],
+                                fill_opacity=est_c["opac"],
+                                tooltip=f"{c_item.get('nome', 'CAR')} ({float(c_item.get('area_ha') or 0.0):.4f} ha)",
+                            ).add_to(fg_car)
+                        fg_car.add_to(m_fol)
+
+                    # Glebas Financiadas / Demarcadas (verde em destaque)
+                    if glebas_salvas:
+                        fg_gl = folium.FeatureGroup(name="🌱 Glebas Financiadas / Demarcadas", show=True)
+                        for idx_gm, gm in enumerate(glebas_salvas, start=1):
+                            pts_g = gm.get("coordenadas") or []
+                            if not pts_g:
+                                continue
+                            todos_bounds_m.extend(pts_g)
+                            tip_g = f"<b>{gm.get('nome') or f'Gleba {idx_gm}'}</b><br/>Área: {float(gm.get('area_ha') or 0.0):.4f} ha<br/>Perímetro: {float(gm.get('perimetro_m') or 0.0):.1f} m"
+                            if gm.get("tipo", "Polígono") == "Polígono" and len(pts_g) >= 3:
+                                folium.Polygon(
+                                    locations=pts_g,
+                                    color="#22C55E",
+                                    weight=3,
+                                    fill=True,
+                                    fill_color="#166534",
+                                    fill_opacity=0.35,
+                                    popup=folium.Popup(tip_g, max_width=260),
+                                    tooltip=f"{gm.get('nome') or f'Gleba {idx_gm}'} ({float(gm.get('area_ha') or 0.0):.4f} ha)",
+                                ).add_to(fg_gl)
+                            elif gm.get("tipo") == "Linha" and len(pts_g) >= 2:
+                                folium.PolyLine(locations=pts_g, color="#FACC15", weight=4, popup=tip_g).add_to(fg_gl)
+                            else:
+                                folium.Marker(location=pts_g[0], popup=tip_g).add_to(fg_gl)
+                        fg_gl.add_to(m_fol)
+
+                    # Ajusta zoom automático se não houve busca manual recente
+                    if todos_bounds_m and not st.session_state.get("_mapa_centro_manual"):
+                        lats_b = [p[0] for p in todos_bounds_m]
+                        lons_b = [p[1] for p in todos_bounds_m]
+                        m_fol.fit_bounds([[min(lats_b), min(lons_b)], [max(lats_b), max(lons_b)]], padding=[24, 24])
+
+                    # Ferramentas de Desenho Direto + GPS + Medição
+                    FoliumDraw(
+                        export=False,
+                        position="topleft",
+                        draw_options={
+                            "polyline": True,
+                            "polygon": {"allowIntersection": False, "showArea": True, "metric": True},
+                            "rectangle": {"showArea": True, "metric": True},
+                            "circle": False,
+                            "circlemarker": False,
+                            "marker": True,
+                        },
+                        edit_options={"edit": True, "remove": True},
+                    ).add_to(m_fol)
+                    try:
+                        FoliumLocate(auto_start=False, strings={"title": "Ir para minha localização (GPS)"}).add_to(m_fol)
+                        FoliumMeasure(position="topright", primary_length_unit="meters", primary_area_unit="hectares").add_to(m_fol)
+                    except Exception:
+                        pass
+                    folium.LayerControl(collapsed=True).add_to(m_fol)
+
+                    mapa_nonce = int(st.session_state.get("_mapa_draw_nonce", 0))
+                    ret_mapa = st_folium(
+                        m_fol,
+                        height=440,
+                        use_container_width=True,
+                        returned_objects=["last_active_drawing", "all_drawings"],
+                        key=f"mapa_folium_regularize_{st.session_state.get('proposta_id_edicao') or 0}_{mapa_nonce}",
+                    )
+
+                    desenho_ativo = (ret_mapa or {}).get("last_active_drawing")
+                    if not desenho_ativo and (ret_mapa or {}).get("all_drawings"):
+                        desenho_ativo = ret_mapa["all_drawings"][-1]
+
+                    if desenho_ativo:
+                        tipo_des, pts_des = extrair_geometria_desenho_folium(desenho_ativo)
+                        if tipo_des and pts_des:
+                            a_des_ha, p_des_m, clat_des, clon_des = calcular_metricas_gleba(pts_des, tipo_des)
+                            alq_des_mg = a_des_ha / 4.84 if a_des_ha > 0 else 0.0
+                            with st.container(border=True):
+                                st.success(
+                                    f"📐 **Desenho Capturado no Mapa ({tipo_des}):** **{a_des_ha:.4f} ha** "
+                                    f"({alq_des_mg:.2f} alq. MG) | Perímetro: **{p_des_m:.1f} m** | **{len(pts_des)} vértice(s)**.".replace(".", ",")
+                                )
+                                with st.form(f"form_salvar_desenho_mapa_{mapa_nonce}", clear_on_submit=True):
+                                    fd1, fd2 = st.columns([1.6, 1.8])
+                                    nome_des_g = fd1.text_input(
+                                        "Nome da Gleba / Talhão *",
+                                        value=f"Talhão {len(glebas_salvas) + 1}",
+                                        placeholder="Ex.: Talhão 01 - Café Catuaí",
+                                    )
+                                    obs_des_g = fd2.text_input(
+                                        "Observação técnica (opcional)",
+                                        placeholder="Ex.: Lavoura em produção 3,0 x 0,7 m",
+                                    )
+                                    if st.form_submit_button("💾 Salvar Gleba Desenhada Direto do Mapa", type="primary", use_container_width=True):
+                                        nome_limpo_d = corrigir_ortografia_e_capitalizar(nome_des_g, permitir_fuzzy=True, capitalizar_frases=False) or f"Gleba {len(glebas_salvas) + 1}"
+                                        obs_limpa_d = corrigir_ortografia_e_capitalizar(obs_des_g, permitir_fuzzy=True, capitalizar_frases=True)
+                                        lista_g_d = list(st.session_state.get("glebas_kml") or [])
+                                        lista_g_d.append({
+                                            "nome": nome_limpo_d,
+                                            "tipo": tipo_des,
+                                            "area_ha": a_des_ha,
+                                            "perimetro_m": p_des_m,
+                                            "centro_lat": clat_des,
+                                            "centro_lon": clon_des,
+                                            "vertices": len(pts_des),
+                                            "coordenadas": pts_des,
+                                            "observacao": obs_limpa_d,
+                                            "arquivo_origem": "Desenho Direto no Mapa",
+                                        })
+                                        st.session_state["glebas_kml"] = lista_g_d
+                                        st.session_state["_mapa_draw_nonce"] = mapa_nonce + 1
+                                        st.session_state.pop("_mapa_centro_manual", None)
+                                        sincronizar_anexo_geo()
+                                        executar_salvamento_automatico(origem="edicao")
+                                        st.success(f"✅ Gleba '{nome_limpo_d}' salva ({a_des_ha:.4f} ha)!")
+                                        st.rerun()
+                else:
+                    components.html(
+                        montar_html_mapa_satelite_avancado(
+                            glebas_salvas,
+                            camadas_car=camadas_car_salvas,
+                            centro_lat=c_lat_m,
+                            centro_lon=c_lon_m,
+                            zoom=c_zoom_m,
+                        ),
+                        height=495,
+                    )
+
+                # Formulário manual opcional (para digitar/colar coordenadas manualmente)
+                with st.expander("⌨️ Digitar / Colar Coordenadas Manualmente (Opcional)", expanded=not TEM_FOLIUM_INTERATIVO):
+                    with st.form("form_demarcacao_manual_gleba", clear_on_submit=True):
+                        gm1, gm2 = st.columns([1.8, 1.0])
+                        nome_nova_g = gm1.text_input("Nome da Gleba / Talhão *", placeholder="Ex.: Talhão 01 - Plantio Café")
+                        tipo_nova_g = gm2.selectbox("Geometria", ["Polígono", "Linha", "Ponto"])
+                        coords_nova_g = st.text_area(
+                            "Coordenadas (latitude, longitude — uma por linha ou separadas por ';')",
+                            height=68,
+                            placeholder="-20.612100, -42.152300 ; -20.612500, -42.151000 ; -20.613400, -42.151800",
+                        )
+                        obs_nova_g = st.text_input("Observação técnica da gleba (opcional)", placeholder="Ex.: Lavoura nova espaçamento 3,0 x 0,7 m")
+                        if st.form_submit_button("📍 Salvar Gleba por Coordenadas", use_container_width=True):
+                            pts_man = []
+                            for ped in re.split(r"[;\n]+", coords_nova_g or ""):
+                                ped = ped.strip()
+                                if not ped:
+                                    continue
+                                partes_c = [x.strip() for x in ped.split(",")]
+                                if len(partes_c) >= 2:
+                                    try:
+                                        lat_m = float(partes_c[0])
+                                        lon_m = float(partes_c[1])
+                                        if -90.0 <= lat_m <= 90.0 and -180.0 <= lon_m <= 180.0:
+                                            pts_man.append([round(lat_m, 7), round(lon_m, 7)])
+                                    except ValueError:
+                                        pass
+                            min_pts = 3 if tipo_nova_g == "Polígono" else (2 if tipo_nova_g == "Linha" else 1)
+                            if not nome_nova_g.strip():
+                                st.error("❌ Informe o Nome da Gleba / Talhão.")
+                            elif len(pts_man) < min_pts:
+                                st.error(f"❌ Para '{tipo_nova_g}', informe pelo menos {min_pts} coordenada(s) válida(s) no formato latitude, longitude.")
+                            else:
+                                a_ha, p_m, clat, clon = calcular_metricas_gleba(pts_man, tipo_nova_g)
                                 lista_atual_g = list(st.session_state.get("glebas_kml") or [])
-                                lista_atual_g.extend(novas_g)
+                                lista_atual_g.append({
+                                    "nome": corrigir_ortografia_e_capitalizar(nome_nova_g, permitir_fuzzy=True, capitalizar_frases=False),
+                                    "tipo": tipo_nova_g,
+                                    "area_ha": a_ha,
+                                    "perimetro_m": p_m,
+                                    "centro_lat": clat,
+                                    "centro_lon": clon,
+                                    "vertices": len(pts_man),
+                                    "coordenadas": pts_man,
+                                    "observacao": corrigir_ortografia_e_capitalizar(obs_nova_g, permitir_fuzzy=True, capitalizar_frases=True),
+                                    "arquivo_origem": "Coordenadas Manuais",
+                                })
                                 st.session_state["glebas_kml"] = lista_atual_g
                                 sincronizar_anexo_geo()
                                 executar_salvamento_automatico(origem="edicao")
-                                st.success(f"✅ {len(novas_g)} gleba(s) importada(s) de '{up_kml.name}'!")
+                                st.success(f"✅ Gleba '{nome_nova_g.strip()}' salva ({a_ha:.4f} ha)!")
                                 st.rerun()
-                            else:
-                                st.warning("Nenhuma coordenada/polígono encontrada neste arquivo.")
-                        except Exception as exc_kml:
-                            st.error(f"❌ Erro ao ler o arquivo: {exc_kml}")
 
-            # --- SUB-ABA GEO 3: DEMARCAÇÃO MANUAL / PONTOS DO MAPA ---
-            with tab_geo_man:
-                with st.form("form_demarcacao_manual_gleba", clear_on_submit=True):
-                    st.markdown("**➕ Demarcar Gleba Manualmente (ou colando pontos do mapa abaixo):**")
-                    gm1, gm2 = st.columns([1.8, 1.0])
-                    nome_nova_g = gm1.text_input("Nome da Gleba / Talhão *", placeholder="Ex.: Talhão 01 - Plantio Café")
-                    tipo_nova_g = gm2.selectbox("Geometria", ["Polígono", "Linha", "Ponto"])
-                    coords_nova_g = st.text_area(
-                        "Coordenadas (latitude, longitude — uma por linha ou separadas por ';')",
-                        height=68,
-                        placeholder="-20.612100, -42.152300 ; -20.612500, -42.151000 ; -20.613400, -42.151800",
-                    )
-                    obs_nova_g = st.text_input("Observação técnica da gleba (opcional)", placeholder="Ex.: Lavoura nova espaçamento 3,0 x 0,7m")
-                    if st.form_submit_button("📍 Salvar Gleba Demarcada", use_container_width=True):
-                        pts_man = []
-                        for ped in re.split(r"[;\n]+", coords_nova_g or ""):
-                            ped = ped.strip()
-                            if not ped:
-                                continue
-                            partes_c = [x.strip() for x in ped.split(",")]
-                            if len(partes_c) >= 2:
-                                try:
-                                    lat_m = float(partes_c[0])
-                                    lon_m = float(partes_c[1])
-                                    if -90.0 <= lat_m <= 90.0 and -180.0 <= lon_m <= 180.0:
-                                        pts_man.append([round(lat_m, 7), round(lon_m, 7)])
-                                except ValueError:
-                                    pass
-                        min_pts = 3 if tipo_nova_g == "Polígono" else (2 if tipo_nova_g == "Linha" else 1)
-                        if not nome_nova_g.strip():
-                            st.error("❌ Informe o Nome da Gleba / Talhão.")
-                        elif len(pts_man) < min_pts:
-                            st.error(f"❌ Para '{tipo_nova_g}', informe pelo menos {min_pts} coordenada(s) válida(s) no formato latitude, longitude.")
-                        else:
-                            a_ha, p_m, clat, clon = calcular_metricas_gleba(pts_man, tipo_nova_g)
-                            lista_atual_g = list(st.session_state.get("glebas_kml") or [])
-                            lista_atual_g.append({
-                                "nome": nome_nova_g.strip(),
-                                "tipo": tipo_nova_g,
-                                "area_ha": a_ha,
-                                "perimetro_m": p_m,
-                                "centro_lat": clat,
-                                "centro_lon": clon,
-                                "vertices": len(pts_man),
-                                "coordenadas": pts_man,
-                                "observacao": obs_nova_g.strip(),
-                                "arquivo_origem": "Demarcação no Sistema",
-                            })
-                            st.session_state["glebas_kml"] = lista_atual_g
+            # ----------------------------------------------------------------
+            # RESUMO DAS CAMADAS CAR DE REFERÊNCIA (QUANDO CARREGADAS)
+            # ----------------------------------------------------------------
+            if camadas_car_salvas:
+                c_car_info, c_car_limpar = st.columns([3.2, 1.0])
+                res_cams = ", ".join(
+                    f"**{c.get('nome')}** ({float(c.get('area_ha') or 0.0):.2f} ha)".replace(".", ",")
+                    for c in camadas_car_salvas[:5]
+                )
+                if len(camadas_car_salvas) > 5:
+                    res_cams += f" +{len(camadas_car_salvas) - 5} camada(s)"
+                c_car_info.info(f"🌿 **Camadas CAR de Referência no Mapa ({len(camadas_car_salvas)}):** {res_cams}")
+                if c_car_limpar.button("🧹 Limpar Ref. CAR", key="btn_limpar_camadas_car", use_container_width=True):
+                    st.session_state["camadas_car"] = []
+                    sincronizar_anexo_geo()
+                    executar_salvamento_automatico(origem="edicao")
+                    st.rerun()
+
+            # ----------------------------------------------------------------
+            # VALIDADOR AUTOMÁTICO SICOR / BANCOS + TABELA + EXPORTAÇÃO COMPLETA
+            # ----------------------------------------------------------------
+            if glebas_salvas:
+                val_sicor = validar_glebas_sicor(
+                    glebas_salvas,
+                    camadas_car=camadas_car_salvas,
+                    propriedades_lista=st.session_state.get("propriedades_lista") or [],
+                )
+                with st.container(border=True):
+                    vs1, vs2 = st.columns([3.0, 1.2])
+                    if val_sicor["status"] == "OK":
+                        vs1.success(f"🛡️ **Validador Automático SICOR & Bancos (Res. CMN 5.193/2024):** {val_sicor['status_rotulo']}")
+                    elif val_sicor["status"] == "ALERTA":
+                        vs1.warning(f"🛡️ **Validador Automático SICOR & Bancos (Res. CMN 5.193/2024):** {val_sicor['status_rotulo']}")
+                    else:
+                        vs1.error(f"🛡️ **Validador Automático SICOR & Bancos (Res. CMN 5.193/2024):** {val_sicor['status_rotulo']}")
+
+                    if val_sicor.get("tem_duplicados"):
+                        if vs2.button("🔧 Limpar Vértices Duplicados", key="btn_limpar_verts_dup", use_container_width=True):
+                            gl_limpas, qtd_rem_v = limpar_vertices_duplicados_glebas(glebas_salvas)
+                            st.session_state["glebas_kml"] = gl_limpas
                             sincronizar_anexo_geo()
                             executar_salvamento_automatico(origem="edicao")
-                            st.success(f"✅ Gleba '{nome_nova_g.strip()}' salva ({a_ha:.4f} ha)!")
+                            st.toast(f"🔧 {qtd_rem_v} vértice(s) duplicado(s) removido(s)!")
                             st.rerun()
 
-            # Mapa de Satélite interativo (mostra todas as glebas e captura vértices com clique)
-            components.html(montar_html_mapa_satelite_glebas(glebas_salvas), height=465)
+                    for err_s in val_sicor.get("erros") or []:
+                        st.error(f"❌ {err_s}")
+                    for al_s in val_sicor.get("alertas") or []:
+                        st.warning(f"⚠️ {al_s}")
+                    if val_sicor.get("aprovacoes"):
+                        st.caption("✅ " + "  •  ".join(val_sicor["aprovacoes"]))
 
-            if glebas_salvas:
                 df_gl = pd.DataFrame([
                     {
                         "#": idx_g + 1,
                         "Gleba / Talhão": g.get("nome", ""),
                         "Tipo": g.get("tipo", "Polígono"),
                         "Área (ha)": round(float(g.get("area_ha") or 0.0), 4),
+                        "Alq. MG": round(float(g.get("area_ha") or 0.0) / 4.84, 2) if float(g.get("area_ha") or 0.0) > 0 else 0.0,
                         "Perímetro (m)": round(float(g.get("perimetro_m") or 0.0), 2),
                         "Vértices": int(g.get("vertices") or len(g.get("coordenadas") or [])),
-                        "Centro (Lat, Lon)": f"{g.get('centro_lat', '')}, {g.get('centro_lon', '')}",
+                        "Centro UTM (SIRGAS 2000)": (
+                            (lambda e, n, f: f"E {e:.1f} / N {n:.1f} ({f})")(*latlon_para_utm_sirgas2000(g["centro_lat"], g["centro_lon"]))
+                            if (g.get("centro_lat") is not None and g.get("centro_lon") is not None)
+                            else ""
+                        ),
                         "Origem": g.get("arquivo_origem", ""),
-                        "Observação": g.get("observacao", ""),
                     }
                     for idx_g, g in enumerate(glebas_salvas)
                 ])
                 st.dataframe(df_gl, use_container_width=True, hide_index=True)
 
-                # Metadados técnicos do arquivo anexado (Datum SIRGAS 2000 / Finalidade / Resp. Técnico / Obs.)
+                # Metadados técnicos do anexo georreferenciado
                 st.markdown("**📄 Dados Técnicos do Anexo Georreferenciado (vinculado à proposta):**")
                 gd1, gd2, gd3 = st.columns([1.4, 1.2, 1.4])
                 gd1.text_input(
@@ -6461,7 +6856,7 @@ if aba_ativa == "📋 1. Nova Proposta & Cliente":
                     key=preparar_widget("geo_observacao_tecnica"),
                     on_change=cb_sync_campo,
                     args=("geo_observacao_tecnica",),
-                    placeholder="Ex.: Gleba levantada via GPS e conferida no Google Earth (SIRGAS 2000).",
+                    placeholder="Ex.: Gleba conferida no CAR e demarcada em SIRGAS 2000.",
                 )
 
                 anexo_geo_atual = sincronizar_anexo_geo()
@@ -6472,26 +6867,37 @@ if aba_ativa == "📋 1. Nova Proposta & Cliente":
 
                 with st.container(border=True):
                     st.success(
-                        f"📎 **Arquivo Georreferenciado Anexado à Proposta ({cod_geo_atual}):** "
+                        f"📎 **Dossiê Georreferenciado Pronto ({cod_geo_atual}):** "
                         f"**{len(glebas_salvas)} gleba(s)** | **{area_total_ha:.4f} ha** "
-                        f"({alq_mg_atual:.2f} alq. MG / {alq_sp_atual:.2f} alq. SP) | Perímetro: **{perim_total_atual:.2f} m**.\n\n"
-                        "O arquivo `.kml` e o **Croqui & Memorial em PDF** ficam vinculados à proposta — imprima abaixo somente quando precisar."
+                        f"({alq_mg_atual:.2f} alq. MG / {alq_sp_atual:.2f} alq. SP) | Perímetro: **{perim_total_atual:.2f} m**.".replace(".", ",")
                     )
                     d_geo_pdf = montar_dicionario_proposta()
                     nome_cli_kml = re.sub(r"[^A-Za-z0-9_-]+", "_", d_geo_pdf.get("cliente_nome") or "GLEBAS").strip("_") or "GLEBAS"
-                    kml_export_bytes = (anexo_geo_atual.get("kml_conteudo") or "").encode("utf-8") or gerar_kml_google_earth(
+                    kml_export_bytes = gerar_kml_completo(
                         glebas_salvas,
+                        camadas_car=camadas_car_salvas,
                         titulo_doc=f"{cod_geo_atual} — {d_geo_pdf.get('cliente_nome') or 'Regularize'}",
                     )
-
-                    ga_kml, ga_pdf = st.columns(2)
-                    ga_kml.download_button(
-                        f"🌍 Baixar Arquivo .KML Anexado ({cod_geo_atual})",
-                        data=kml_export_bytes,
-                        file_name=anexo_geo_atual.get("nome_arquivo_kml") or f"{cod_geo_atual}_{nome_cli_kml}.kml",
-                        mime="application/vnd.google-earth.kml+xml",
-                        use_container_width=True,
+                    kmz_export_bytes = gerar_kmz_google_earth(
+                        glebas_salvas,
+                        camadas_car=camadas_car_salvas,
+                        titulo_doc=f"{cod_geo_atual} — {d_geo_pdf.get('cliente_nome') or 'Regularize'}",
                     )
+                    geojson_export_bytes = gerar_geojson_glebas(
+                        glebas_salvas,
+                        camadas_car=camadas_car_salvas,
+                        numero_car=d_geo_pdf.get("numero_car") or "",
+                        cliente_nome=d_geo_pdf.get("cliente_nome") or "",
+                    )
+                    excel_utm_bytes = gerar_excel_vertices_utm(glebas_salvas, dados_proposta=d_geo_pdf)
+                    tem_poly_shp = any(g.get("tipo", "Polígono") == "Polígono" and len(g.get("coordenadas") or []) >= 3 for g in glebas_salvas)
+                    shp_zip_bytes = (
+                        gerar_shapefile_zip_sirgas2000(glebas_salvas, nome_base=f"{cod_geo_atual}_{nome_cli_kml}")
+                        if tem_poly_shp
+                        else b""
+                    )
+
+                    ex_r1 = st.columns(3)
                     if tem_permissao("gerar_pdf"):
                         pdf_croqui_bytes = gerar_pdf_bytes(
                             d_geo_pdf,
@@ -6499,8 +6905,8 @@ if aba_ativa == "📋 1. Nova Proposta & Cliente":
                             empresa_cfg=EMPRESA_ATUAL,
                             taxa_cheia_cfg=TAXA_CHEIA_ATUAL,
                         )
-                        ga_pdf.download_button(
-                            f"🖨️ Imprimir / Baixar Croqui & Memorial ({cod_geo_atual}) — PDF (P&B)",
+                        ex_r1[0].download_button(
+                            f"🖨️ Croqui & Memorial UTM ({cod_geo_atual}) — PDF",
                             data=pdf_croqui_bytes,
                             file_name=f"CROQUI_GEO_{cod_geo_atual}_{nome_cli_kml}.pdf",
                             mime="application/pdf",
@@ -6508,7 +6914,49 @@ if aba_ativa == "📋 1. Nova Proposta & Cliente":
                             use_container_width=True,
                         )
                     else:
-                        ga_pdf.caption("🔒 Impressão de PDF restrita.")
+                        ex_r1[0].caption("🔒 PDF restrito.")
+
+                    if shp_zip_bytes:
+                        ex_r1[1].download_button(
+                            "🗺️ Shapefile SICOR / QGIS (.ZIP SIRGAS 2000)",
+                            data=shp_zip_bytes,
+                            file_name=f"SHAPEFILE_SIRGAS2000_{cod_geo_atual}_{nome_cli_kml}.zip",
+                            mime="application/zip",
+                            use_container_width=True,
+                        )
+                    else:
+                        ex_r1[1].button("🗺️ Shapefile (.ZIP)", disabled=True, use_container_width=True)
+
+                    ex_r1[2].download_button(
+                        "📊 Planilha Vértices UTM (.XLSX)",
+                        data=excel_utm_bytes,
+                        file_name=f"VERTICES_UTM_{cod_geo_atual}_{nome_cli_kml}.xlsx",
+                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        use_container_width=True,
+                    )
+
+                    ex_r2 = st.columns(3)
+                    ex_r2[0].download_button(
+                        f"🌍 Google Earth (.KML)",
+                        data=kml_export_bytes,
+                        file_name=f"{cod_geo_atual}_{nome_cli_kml}.kml",
+                        mime="application/vnd.google-earth.kml+xml",
+                        use_container_width=True,
+                    )
+                    ex_r2[1].download_button(
+                        "📦 Google Earth Compacto (.KMZ)",
+                        data=kmz_export_bytes,
+                        file_name=f"{cod_geo_atual}_{nome_cli_kml}.kmz",
+                        mime="application/vnd.google-earth.kmz",
+                        use_container_width=True,
+                    )
+                    ex_r2[2].download_button(
+                        "🌐 GeoJSON (Portais / Bancos)",
+                        data=geojson_export_bytes,
+                        file_name=f"{cod_geo_atual}_{nome_cli_kml}.geojson",
+                        mime="application/geo+json",
+                        use_container_width=True,
+                    )
 
                 ga2, ga3 = st.columns([2.2, 1.3])
                 op_rem_g = [f"{i + 1} — {g.get('nome', 'Gleba')}" for i, g in enumerate(glebas_salvas)]
@@ -8020,33 +8468,74 @@ elif aba_ativa == "🖨️ 4. Imprimir / PDFs (P&B)":
                             st.session_state["_aba4_zip_pronto_bytes"] = gerar_zip_documentos_proposta(d_pdf["proposta_id"], d_pdf.get("cliente_nome") or "PROPOSTA")
                             st.rerun()
 
-        # Anexo Georreferenciado (NÃO entra no pacote padrão — impresso exclusivamente quando solicitado!)
+        # Anexo Georreferenciado (NÃO entra no pacote padrão — impresso/baixado quando solicitado!)
         if d_pdf.get("glebas_kml"):
             st.divider()
             ga_a4 = d_pdf.get("geo_anexo") or {}
+            cams_a4 = list(d_pdf.get("camadas_car") or ga_a4.get("camadas_car") or [])
             cod_geo_a4 = ga_a4.get("codigo_anexo") or (f"GEO-{int(d_pdf['proposta_id']):05d}" if d_pdf.get("proposta_id") else "GEO-ANEXO")
             qtd_gl_a4 = len(d_pdf["glebas_kml"])
             area_gl_a4 = round(sum(float(g.get("area_ha") or 0.0) for g in d_pdf["glebas_kml"]), 4)
             st.info(
-                f"🛰️ **Anexo Georreferenciado Vinculado ({cod_geo_a4}):** **{qtd_gl_a4} gleba(s)** | **{area_gl_a4:.4f} ha**. "
-                "Este anexo não é impresso automaticamente — utilize os botões abaixo se precisar imprimir o Croqui/Memorial ou baixar o `.kml`."
+                f"🛰️ **Anexo Georreferenciado Vinculado ({cod_geo_a4}):** **{qtd_gl_a4} gleba(s)** | **{area_gl_a4:.4f} ha** "
+                + (f"| **{len(cams_a4)} camada(s) CAR**. " if cams_a4 else ". ")
+                + "Utilize os botões abaixo para baixar o Croqui/Memorial (PDF com UTM) ou os arquivos vetoriais para o banco/SICOR.".replace(".", ",")
             )
-            c_g4_pdf, c_g4_kml = st.columns(2)
+            c_g4_1, c_g4_2, c_g4_3 = st.columns(3)
             pdf_geo_a4 = gerar_pdf_bytes(d_pdf, ["CROQUI GEORREFERENCIADO"], empresa_cfg=EMPRESA_ATUAL, taxa_cheia_cfg=TAXA_CHEIA_ATUAL)
-            c_g4_pdf.download_button(
-                label=f"🖨️ Imprimir / Baixar Croqui & Memorial ({cod_geo_a4}) — PDF (P&B)",
+            c_g4_1.download_button(
+                label=f"🖨️ Croqui & Memorial UTM ({cod_geo_a4}) — PDF",
                 data=pdf_geo_a4,
                 file_name=f"CROQUI_GEO_{cod_geo_a4}_{nome_arquivo_base}.pdf",
                 mime="application/pdf",
                 type="primary",
                 use_container_width=True,
             )
-            kml_a4_bytes = (ga_a4.get("kml_conteudo") or "").encode("utf-8") or gerar_kml_google_earth(d_pdf["glebas_kml"])
-            c_g4_kml.download_button(
-                label=f"🌍 Baixar Arquivo .KML Anexado ({cod_geo_a4})",
+            tem_poly_a4 = any(g.get("tipo", "Polígono") == "Polígono" and len(g.get("coordenadas") or []) >= 3 for g in d_pdf["glebas_kml"])
+            if tem_poly_a4:
+                shp_a4 = gerar_shapefile_zip_sirgas2000(d_pdf["glebas_kml"], nome_base=f"{cod_geo_a4}_{nome_arquivo_base}")
+                c_g4_2.download_button(
+                    label="🗺️ Shapefile SICOR (.ZIP SIRGAS 2000)",
+                    data=shp_a4,
+                    file_name=f"SHAPEFILE_SIRGAS2000_{cod_geo_a4}_{nome_arquivo_base}.zip",
+                    mime="application/zip",
+                    use_container_width=True,
+                )
+            else:
+                c_g4_2.button("🗺️ Shapefile (.ZIP)", disabled=True, use_container_width=True)
+
+            xlsx_a4 = gerar_excel_vertices_utm(d_pdf["glebas_kml"], dados_proposta=d_pdf)
+            c_g4_3.download_button(
+                label="📊 Planilha Vértices UTM (.XLSX)",
+                data=xlsx_a4,
+                file_name=f"VERTICES_UTM_{cod_geo_a4}_{nome_arquivo_base}.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                use_container_width=True,
+            )
+
+            c_g4_4, c_g4_5, c_g4_6 = st.columns(3)
+            kml_a4_bytes = gerar_kml_completo(d_pdf["glebas_kml"], camadas_car=cams_a4, titulo_doc=f"{cod_geo_a4} — {d_pdf.get('cliente_nome') or 'Regularize'}")
+            kmz_a4_bytes = gerar_kmz_google_earth(d_pdf["glebas_kml"], camadas_car=cams_a4, titulo_doc=f"{cod_geo_a4} — {d_pdf.get('cliente_nome') or 'Regularize'}")
+            gj_a4_bytes = gerar_geojson_glebas(d_pdf["glebas_kml"], camadas_car=cams_a4, numero_car=d_pdf.get("numero_car") or "", cliente_nome=d_pdf.get("cliente_nome") or "")
+            c_g4_4.download_button(
+                label=f"🌍 Google Earth (.KML)",
                 data=kml_a4_bytes,
-                file_name=ga_a4.get("nome_arquivo_kml") or f"{cod_geo_a4}_{nome_arquivo_base}.kml",
+                file_name=f"{cod_geo_a4}_{nome_arquivo_base}.kml",
                 mime="application/vnd.google-earth.kml+xml",
+                use_container_width=True,
+            )
+            c_g4_5.download_button(
+                label="📦 Google Earth (.KMZ)",
+                data=kmz_a4_bytes,
+                file_name=f"{cod_geo_a4}_{nome_arquivo_base}.kmz",
+                mime="application/vnd.google-earth.kmz",
+                use_container_width=True,
+            )
+            c_g4_6.download_button(
+                label="🌐 GeoJSON (Portais)",
+                data=gj_a4_bytes,
+                file_name=f"{cod_geo_a4}_{nome_arquivo_base}.geojson",
+                mime="application/geo+json",
                 use_container_width=True,
             )
 
