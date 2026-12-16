@@ -487,18 +487,92 @@ def avaliar_enquadramento_pncf(dossie, docs_anexados=None, params_override=None)
     if dossie.get("imovel_origem_reforma_pncf") and not dossie.get("beneficiario_unico_area_total") and not dossie.get("sucessao_rural"):
         impedimentos.append("Ofício Circular MDA nº 6/2025: Imóvel oriundo de Reforma Agrária/PNCF deve ir integralmente a beneficiário único (salvo sucessão rural).")
 
-    # 8. Documentos
+    # 7b. Validação de Cônjuge (quando Casado ou União Estável)
+    ec_norm = _norm_txt(dossie.get("beneficiario_estado_civil"))
+    if "CASAD" in ec_norm or "UNIAO ESTAVEL" in ec_norm:
+        falt_conj = []
+        if not str(dossie.get("conjuge_nome") or "").strip():
+            falt_conj.append("Nome do Cônjuge")
+        if not str(dossie.get("conjuge_cpf") or "").strip():
+            falt_conj.append("CPF do Cônjuge")
+        if falt_conj:
+            alertas.append(f"Estado civil '{dossie.get('beneficiario_estado_civil')}': preencha {' e '.join(falt_conj)} (obrigatório para CNIS/CTPS/TRE e análise PNCF).")
+        else:
+            itens_ok.append("Dados do cônjuge/companheiro(a) (Nome e CPF) informados.")
+
+    # 8. Documentos (detalhando exatamente quais estão vencidos, reprovados, ressalva ou a vencer)
     eh_pj = "PJ" in _norm_txt(dossie.get("vendedor_tipo")) or "JUR" in _norm_txt(dossie.get("vendedor_tipo"))
     tipos_an = {}
     docs_venc, docs_rep = [], []
+    docs_vencidos_detalhes, docs_reprovados_detalhes = [], []
+    docs_ressalva_detalhes, docs_a_vencer_detalhes = [], []
+
     for d in docs_anexados:
-        t = d.get("tipo_documento") or ""
+        t = d.get("tipo_documento") or "Documento"
+        arq_n = d.get("nome_arquivo") or ""
+        grp_cod = d.get("grupo") or (CATALOGO_DOCS_PNCF.get(t) or {}).get("grupo") or "BENEFICIARIO"
+        grp_rot = GRUPOS_DOCS_PNCF.get(grp_cod, grp_cod)
+        st_norm = _norm_txt(d.get("status_analise"))
+        obs_txt = str(d.get("observacao") or "").strip()
+        if not obs_txt:
+            ia_d = d.get("analise_ia") or {}
+            if isinstance(ia_d, dict):
+                obs_txt = str(ia_d.get("resumo_analise") or "").strip()
         tipos_an.setdefault(t, []).append(d)
-        if _norm_txt(d.get("status_analise")) == "REPROVADO":
-            docs_rep.append(f"{t} ({d.get('nome_arquivo', '')})")
+
         vi = verificar_validade_documento(d)
-        if vi["situacao"] == "VENCIDO":
-            docs_venc.append(f"{t}: {vi['rotulo']}")
+        eh_venc = (vi["situacao"] == "VENCIDO") or (st_norm == "VENCIDO")
+        if eh_venc:
+            rot_v = vi["rotulo"] if vi["situacao"] == "VENCIDO" else "🔴 Status marcado como VENCIDO"
+            desc_v = f"[{grp_rot.split('.')[0]}] {t} ({arq_n}) — {rot_v}"
+            docs_venc.append(desc_v)
+            docs_vencidos_detalhes.append({
+                "id": d.get("id"),
+                "grupo": grp_cod,
+                "grupo_rotulo": grp_rot,
+                "tipo_documento": t,
+                "nome_arquivo": arq_n,
+                "situacao": "VENCIDO",
+                "validade": rot_v,
+                "motivo": obs_txt or "Documento fora do prazo de validade — solicitar reemissão.",
+            })
+        elif vi["situacao"] == "ALERTA":
+            docs_a_vencer_detalhes.append({
+                "id": d.get("id"),
+                "grupo": grp_cod,
+                "grupo_rotulo": grp_rot,
+                "tipo_documento": t,
+                "nome_arquivo": arq_n,
+                "situacao": "A VENCER",
+                "validade": vi["rotulo"],
+                "motivo": obs_txt or "Atenção ao prazo de validade antes do protocolo.",
+            })
+
+        if st_norm == "REPROVADO":
+            mot_r = obs_txt or "Reprovado na conferência técnica"
+            desc_r = f"[{grp_rot.split('.')[0]}] {t} ({arq_n}) — {mot_r}"
+            docs_rep.append(desc_r)
+            docs_reprovados_detalhes.append({
+                "id": d.get("id"),
+                "grupo": grp_cod,
+                "grupo_rotulo": grp_rot,
+                "tipo_documento": t,
+                "nome_arquivo": arq_n,
+                "situacao": "REPROVADO",
+                "validade": vi["rotulo"] or "-",
+                "motivo": mot_r,
+            })
+        elif st_norm == "RESSALVA":
+            docs_ressalva_detalhes.append({
+                "id": d.get("id"),
+                "grupo": grp_cod,
+                "grupo_rotulo": grp_rot,
+                "tipo_documento": t,
+                "nome_arquivo": arq_n,
+                "situacao": "RESSALVA",
+                "validade": vi["rotulo"] or "-",
+                "motivo": obs_txt or "Requer revisão/complemento.",
+            })
 
     docs_falt = []
     tot_obrig = 0
@@ -518,9 +592,9 @@ def avaliar_enquadramento_pncf(dossie, docs_anexados=None, params_override=None)
                 docs_falt.append(f"[{GRUPOS_DOCS_PNCF[meta['grupo']].split('.')[0]}] {nd}")
 
     if docs_venc:
-        impedimentos.append(f"{len(docs_venc)} documento(s) vencido(s).")
+        impedimentos.append(f"Documento(s) VENCIDO(S) ({len(docs_venc)}): " + " | ".join(docs_venc))
     if docs_rep:
-        impedimentos.append(f"{len(docs_rep)} documento(s) reprovado(s).")
+        impedimentos.append(f"Documento(s) REPROVADO(S) ({len(docs_rep)}): " + " | ".join(docs_rep))
     if docs_falt:
         alertas.append(f"Checklist documental: {tot_pres}/{tot_obrig} obrigatórios anexados ({len(docs_falt)} pendente(s)).")
     elif tot_obrig > 0:
@@ -560,6 +634,10 @@ def avaliar_enquadramento_pncf(dossie, docs_anexados=None, params_override=None)
         "docs_faltantes_obrigatorios": docs_falt,
         "docs_vencidos": docs_venc,
         "docs_reprovados": docs_rep,
+        "docs_vencidos_detalhes": docs_vencidos_detalhes,
+        "docs_reprovados_detalhes": docs_reprovados_detalhes,
+        "docs_ressalva_detalhes": docs_ressalva_detalhes,
+        "docs_a_vencer_detalhes": docs_a_vencer_detalhes,
         "total_obrigatorios": tot_obrig,
         "total_obrigatorios_presentes": tot_pres,
     }
@@ -718,10 +796,10 @@ Analise o documento anexado (PDF/imagem) de forma objetiva e extraia os dados-ch
 
 DOSSIÊ:
 - Beneficiário: {dossie.get('beneficiario_nome') or 'A preencher'} | CPF: {dossie.get('beneficiario_cpf') or 'A preencher'}
-- Cônjuge: {dossie.get('conjuge_nome') or 'Não informado'}
+- Cônjuge: {dossie.get('conjuge_nome') or 'Não informado'} | CPF Cônjuge: {dossie.get('conjuge_cpf') or 'Não informado'}
 - Modalidade: {dossie.get('linha_pncf') or 'PNCF Mais'}
 - Imóvel: {dossie.get('imovel_nome') or 'A preencher'} | Município/UF: {dossie.get('imovel_municipio') or ''}/{dossie.get('imovel_uf') or 'MG'} | Matrícula: {dossie.get('imovel_matricula') or ''} | Área: {dossie.get('imovel_area_ha') or 0} ha
-- Vendedor: {dossie.get('vendedor_nome') or 'A preencher'} ({dossie.get('vendedor_cpf_cnpj') or ''})
+- Vendedor: {dossie.get('vendedor_nome') or 'A preencher'} ({dossie.get('vendedor_cpf_cnpj') or ''}) | Cônjuge Vendedor: {dossie.get('vendedor_conjuge') or 'Não informado'} (CPF: {dossie.get('vendedor_conjuge_cpf') or ''})
 - Tipo esperado: {tipo_doc}
 - Regra MDA/UTE: {dica_doc}
 - Data atual: {hoje}
@@ -737,6 +815,12 @@ Responda EXCLUSIVAMENTE em JSON válido:
     "beneficiario_nome": null,
     "beneficiario_cpf": null,
     "beneficiario_data_nasc": null,
+    "conjuge_nome": null,
+    "conjuge_cpf": null,
+    "vendedor_nome": null,
+    "vendedor_cpf_cnpj": null,
+    "vendedor_conjuge": null,
+    "vendedor_conjuge_cpf": null,
     "imovel_nome": null,
     "imovel_matricula": null,
     "imovel_area_ha": null,

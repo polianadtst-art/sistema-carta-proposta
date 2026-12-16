@@ -1,5 +1,5 @@
 # ============================================================================
-# ARQUIVO: pdf_generator.py (Versão 2.0 PNCF — Regularize Assessoria Rural)
+# ARQUIVO: pdf_generator.py (Versão 4.0 PNCF — Regularize Assessoria Rural)
 # O QUE ESTE ARQUIVO FAZ:
 #   Gera TODOS os 8 documentos oficiais do PNCF em PDF (100% Preto e Branco,
 #   A4, letras legíveis e marca d'água oficial da Regularize em todas as folhas):
@@ -288,7 +288,7 @@ def doc_ficha_pncf(d, docs_anexados, est, emp_cfg):
     elems.append(faixa_secao("2. VENDEDOR E IMÓVEL RURAL OBJETO DA AQUISIÇÃO", est))
     elems.append(tabela_pb([
         [cel("Vendedor", d.get("vendedor_nome", ""), est), cel("Tipo / CPF-CNPJ", f"{d.get('vendedor_tipo', '')} — {fmt_doc(d.get('vendedor_cpf_cnpj'))}", est)],
-        [cel("Cônjuge / Representante", d.get("vendedor_conjuge", ""), est), cel("Domicílio / Telefone", f"{d.get('vendedor_municipio', '')} | {fmt_telefone(d.get('vendedor_telefone'))}", est)],
+        [cel("Cônjuge / Rep. Vendedor", f"{d.get('vendedor_conjuge', '')}" + (f" (CPF: {fmt_doc(d.get('vendedor_conjuge_cpf'))})" if d.get("vendedor_conjuge_cpf") else ""), est), cel("Domicílio / Telefone", f"{d.get('vendedor_municipio', '')} | {fmt_telefone(d.get('vendedor_telefone'))}", est)],
         [cel("Nome do Imóvel", d.get("imovel_nome", ""), est), cel("Município / UF", f"{d.get('imovel_municipio', '')}/{d.get('imovel_uf', 'MG')}", est)],
         [cel("Matrícula / Cartório", f"{d.get('imovel_matricula', '')} ({d.get('imovel_cartorio', '')})", est), cel("Área Total / FMP", f"{d.get('imovel_area_ha', 0)} ha (FMP: {d.get('imovel_fmp_ha', 2.0)} ha)", est)],
         [cel("CCIR / CIB-NIRF", f"CCIR: {d.get('imovel_ccir', '')} | CIB/ITR: {d.get('imovel_cib_itr', '')}", est), cel("Recibo CAR", d.get("imovel_car", ""), est)],
@@ -460,6 +460,15 @@ def doc_parecer_pncf(d, docs_anexados, est, emp_cfg):
             elems.append(Paragraph(f"• {safe(imp)}", est["valor"]))
         elems.append(Spacer(1, 5))
 
+    docs_crit = (res.get("docs_vencidos_detalhes") or []) + (res.get("docs_reprovados_detalhes") or [])
+    if docs_crit:
+        elems.append(faixa_secao("DOCUMENTOS VENCIDOS E/OU REPROVADOS (AÇÃO IMEDIATA)", est))
+        rows_dc = [["Situação", "Grupo", "Documento / Arquivo", "Validade / Motivo"]]
+        for dc in docs_crit:
+            rows_dc.append([dc["situacao"], dc["grupo_rotulo"].split("(")[0].strip(), f"{dc['tipo_documento']} ({dc['nome_arquivo']})", f"{dc['validade']} — {dc['motivo']}"])
+        elems.append(tabela_pb(rows_dc, [2.1 * cm, 3.0 * cm, 6.6 * cm, LARGURA_UTIL - 11.7 * cm], est, cabecalho_cinza=True, pad_v=2.2))
+        elems.append(Spacer(1, 5))
+
     if res["alertas"]:
         elems.append(Paragraph("<b>ALERTAS E PONTOS DE ATENÇÃO:</b>", est["rotulo"]))
         for al in res["alertas"]:
@@ -580,7 +589,7 @@ def doc_intencao_venda_pncf(d, docs_anexados, est, emp_cfg):
     txt = (
         f"Eu, <b>{safe(d.get('vendedor_nome', '________________________________'))}</b>, CPF/CNPJ nº <b>{safe(fmt_doc(d.get('vendedor_cpf_cnpj')))}</b>, "
         f"domiciliado(a) em <b>{safe(d.get('vendedor_municipio', ''))}</b>"
-        + (f", com cônjuge <b>{safe(d.get('vendedor_conjuge'))}</b>" if d.get("vendedor_conjuge") else "")
+        + (f", com cônjuge <b>{safe(d.get('vendedor_conjuge'))}</b>" + (f" (CPF nº <b>{safe(fmt_doc(d.get('vendedor_conjuge_cpf')))}</b>)" if d.get("vendedor_conjuge_cpf") else "") if d.get("vendedor_conjuge") else "")
         + f", legítimo(a) proprietário(a) do imóvel abaixo descrito, DECLARO intenção firme de vendê-lo a <b>{safe(d.get('beneficiario_nome', '________________________________'))}</b> "
         f"(CPF {safe(fmt_doc(d.get('beneficiario_cpf')))}) por meio do PNCF:"
     )
@@ -604,7 +613,7 @@ def doc_intencao_venda_pncf(d, docs_anexados, est, emp_cfg):
     local = f"{d.get('imovel_municipio') or emp_cfg.get('cidade_padrao', 'Poços de Caldas')}/{d.get('imovel_uf') or 'MG'}"
     assin = [(d.get("vendedor_nome", ""), fmt_doc(d.get("vendedor_cpf_cnpj", "")), "Vendedor(a) / Proprietário(a)")]
     if d.get("vendedor_conjuge"):
-        assin.append((d.get("vendedor_conjuge", ""), "", "Cônjuge do(a) Vendedor(a)"))
+        assin.append((d.get("vendedor_conjuge", ""), fmt_doc(d.get("vendedor_conjuge_cpf", "")), "Cônjuge do(a) Vendedor(a)"))
     elems.extend(bloco_assinaturas(est, local, assin))
     return [KeepInFrame(LARGURA_UTIL, ALTURA_UTIL, elems, mode="shrink")]
 

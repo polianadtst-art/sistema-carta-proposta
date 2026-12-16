@@ -1,18 +1,18 @@
 # ============================================================================
-# ARQUIVO: app.py (Versão 3.0 PNCF — Ultra-Rápida & Checklist Direto)
+# ARQUIVO: app.py (Versão 4.0 PNCF — Regularize Assessoria Rural)
 # O QUE ESTE ARQUIVO FAZ:
 #   Sistema web ágil, leve e intuitivo para Cadastro, Conferência Documental,
 #   Montagem de Projeto Técnico por Cultura × Área Utilizada, Geo/CAR e PDFs
 #   do Programa Nacional de Crédito Fundiário (PNCF / Terra Brasil — MDA 2026).
-#   OTIMIZAÇÕES V3.0:
-#   - Cache inteligente (@st.cache_data / @st.cache_resource) eliminando
-#     consultas repetidas ao Supabase a cada clique.
-#   - Download e reanálise IA sob demanda de 1 único arquivo por vez (sem baixar
-#     todos os PDFs do dossiê).
-#   - Formulários sem recarregamento a cada campo e sem envio ao apertar Enter.
-#   - PDFs e Excel gerados somente ao clicar no botão (zero travamento).
-#   - Aba exclusiva "📎 2. Documentos" com checklist unificado: anexe direto no
-#     item exato, sem mudar de aba e sem confusão (com envio em lote opcional).
+#   NOVIDADES V4.0:
+#   - Painel explícito de Documentos Vencidos e/ou Reprovados na Aba 1 e Aba 2
+#     (mostrando Grupo, Documento, Arquivo, Validade/Motivo) + filtro rápido
+#     "🚨 Somente Vencidos / Reprovados" + contadores 🔴/❌ nos botões de grupo.
+#   - CPF do Cônjuge (Beneficiário e Vendedor) visíveis na tela principal de
+#     Cadastro, validados, extraídos pela IA e impressos nos PDFs oficiais.
+#   - Configuração inicial corrigida: dossiê novo começa limpo (sem valores
+#     fictícios de área, terra, SIB ou cultura), formulários com chaves dinâmicas
+#     (sem dados presos ao trocar de dossiê) e Unidade Padrão configurável.
 # ============================================================================
 
 import hashlib
@@ -278,7 +278,6 @@ def conectar_banco():
         """))
         conn.execute(text("CREATE INDEX IF NOT EXISTS idx_pncf_docs_did ON pncf_dossie_documentos (dossie_id)"))
 
-        # Garante Admin Master uma única vez na inicialização do servidor
         senha_padrao = str(st.secrets.get("ADMIN_PASSWORD", "Regularize27pncf")).strip()
         email_master = ADMIN_MASTER_EMAILS[0].lower()
         row = conn.execute(text("SELECT email FROM pncf_usuarios WHERE email = :e"), {"e": email_master}).fetchone()
@@ -286,12 +285,13 @@ def conectar_banco():
             conn.execute(
                 text("""
                     INSERT INTO pncf_usuarios (email, nome, senha_hash, perfil, sede_unidade, ativo, permissoes, criado_por)
-                    VALUES (:e, :n, :h, 'ADMIN', 'POÇOS DE CALDAS (MG)', TRUE, CAST(:p AS JSONB), 'sistema')
+                    VALUES (:e, :n, :h, 'ADMIN', :sede, TRUE, CAST(:p AS JSONB), 'sistema')
                 """),
                 {
                     "e": email_master,
                     "n": "Admin Master Regularize",
                     "h": gerar_hash_senha(senha_padrao),
+                    "sede": EMPRESA.get("sede_padrao", "POÇOS DE CALDAS (MG)"),
                     "p": json.dumps(PERFIS_AUTORIZACAO["ADMIN"]["permissoes"]),
                 },
             )
@@ -361,7 +361,7 @@ def verificar_login():
     if st.session_state.get("autenticado"):
         return
 
-    st.markdown("### 🌱 Regularize Assessoria Rural — Sistema PNCF (v3.0 Ágil)")
+    st.markdown("### 🌱 Regularize Assessoria Rural — Sistema PNCF (v4.0)")
     st.caption("Programa Nacional de Crédito Fundiário (Terra Brasil — MDA 2026)")
 
     with st.form("form_login_pncf", enter_to_submit=True):
@@ -398,7 +398,7 @@ def verificar_login():
                     "email": row[0],
                     "nome": row[1] or row[0],
                     "perfil": "ADMIN" if eh_admin_master(em) else row[3],
-                    "sede_unidade": row[4] or "POÇOS DE CALDAS (MG)",
+                    "sede_unidade": row[4] or EMPRESA.get("sede_padrao", "POÇOS DE CALDAS (MG)"),
                     "permissoes": PERFIS_AUTORIZACAO["ADMIN"]["permissoes"] if eh_admin_master(em) else perms,
                 }
         elif sec_email and em == sec_email and pw == sec_pass:
@@ -407,7 +407,7 @@ def verificar_login():
                 "email": em,
                 "nome": "Administrador Regularize",
                 "perfil": "ADMIN",
-                "sede_unidade": "POÇOS DE CALDAS (MG)",
+                "sede_unidade": EMPRESA.get("sede_padrao", "POÇOS DE CALDAS (MG)"),
                 "permissoes": PERFIS_AUTORIZACAO["ADMIN"]["permissoes"],
             }
 
@@ -453,7 +453,7 @@ def obter_chave_gemini():
 
 
 # ============================================================================
-# 4. CRUD POSTGRESQL COM CACHE LEVE (SEM DOWNLOAD DESNECESSÁRIO DE BYTEA)
+# 4. CRUD POSTGRESQL COM CACHE LEVE E CONFIGURAÇÃO INICIAL LIMPA
 # ============================================================================
 def buscar_cep_online(cep_texto):
     dig = re.sub(r"\D", "", str(cep_texto or ""))
@@ -490,7 +490,12 @@ def validar_cpf_simples(valor):
 
 
 def dossie_vazio():
-    sede_def = st.session_state.get("usuario_sede") or "POÇOS DE CALDAS (MG)"
+    """Retorna um dossiê 100% limpo, sem valores fictícios pré-preenchidos."""
+    sede_def = (
+        st.session_state.get("usuario_sede")
+        or EMPRESA_ATUAL.get("sede_padrao")
+        or "POÇOS DE CALDAS (MG)"
+    )
     if sede_def not in SEDES_REGULARIZE:
         sede_def = "POÇOS DE CALDAS (MG)"
     return {
@@ -500,20 +505,22 @@ def dossie_vazio():
         "etapa_tramitacao": ETAPAS_TRAMITACAO_PNCF[0],
         "status_dossie": STATUS_DOSSIE_OPCOES[0],
         "agente_financeiro": AGENTES_FINANCEIROS_PNCF[0],
+        # Beneficiário & Cônjuge (limpos)
         "beneficiario_nome": "",
         "beneficiario_cpf": "",
         "beneficiario_data_nasc": "",
         "beneficiario_emancipado": False,
-        "beneficiario_estado_civil": "Casado(a)",
+        "beneficiario_estado_civil": "Solteiro(a)",
         "conjuge_nome": "",
         "conjuge_cpf": "",
         "beneficiario_telefone": "",
         "beneficiario_email": "",
         "beneficiario_cep": "",
         "beneficiario_endereco": "",
-        "beneficiario_municipio": SEDES_REGULARIZE[sede_def]["cidade_padrao"],
-        "beneficiario_uf": "MG",
-        "experiencia_rural_anos": 5.0,
+        "beneficiario_municipio": "",
+        "beneficiario_uf": EMPRESA_ATUAL.get("uf_padrao", "MG"),
+        # Elegibilidade PNCF (zerados — sem pré-aprovar nada automaticamente)
+        "experiencia_rural_anos": 0.0,
         "escola_tecnica_ou_origem_familiar": False,
         "renda_bruta_anual": 0.0,
         "patrimonio_bruto": 0.0,
@@ -527,44 +534,47 @@ def dossie_vazio():
         "possui_imovel_acima_fmp": False,
         "ocupa_cargo_publico_incompativel": False,
         "cnis_possui_auxilio_doenca": False,
+        # Vendedor & Cônjuge Vendedor
         "vendedor_tipo": "Pessoa Física (PF)",
         "vendedor_nome": "",
         "vendedor_cpf_cnpj": "",
         "vendedor_conjuge": "",
+        "vendedor_conjuge_cpf": "",
         "vendedor_municipio": "",
         "vendedor_telefone": "",
+        # Imóvel Rural & Uso do Solo (zerados — sem 10 ha fictícios)
         "imovel_nome": "",
-        "imovel_municipio": SEDES_REGULARIZE[sede_def]["cidade_padrao"],
-        "imovel_uf": "MG",
+        "imovel_municipio": "",
+        "imovel_uf": EMPRESA_ATUAL.get("uf_padrao", "MG"),
         "imovel_matricula": "",
         "imovel_cartorio": "",
-        "imovel_area_ha": 10.0,
+        "imovel_area_ha": 0.0,
         "imovel_fmp_ha": 2.0,
-        "uso_solo_rl_ha": 2.0,
-        "uso_solo_app_ha": 0.5,
-        "uso_solo_benfeitorias_ha": 0.5,
+        "uso_solo_rl_ha": 0.0,
+        "uso_solo_app_ha": 0.0,
+        "uso_solo_benfeitorias_ha": 0.0,
         "imovel_ccir": "",
         "imovel_cib_itr": "",
         "imovel_car": "",
         "imovel_origem_reforma_pncf": False,
         "beneficiario_unico_area_total": True,
         "sucessao_rural": False,
-        "projeto_culturas": [
-            criar_item_cultura_padrao("Café Arábica — Lavoura Formada (Produção)", 4.0),
-        ],
+        # Projeto Técnico & Composição Financeira (zerados — sem café ou R$ 200 mil fictícios)
+        "projeto_culturas": [],
         "projeto_sib_itens": [],
         "projeto_justificativa_ia": {},
         "custo_vida_familiar_anual": 18000.0,
         "outras_rendas_familiares_anuais": 0.0,
-        "valor_sat_terra": 200000.0,
-        "valor_sib_investimentos": 45000.0,
+        "valor_sat_terra": 0.0,
+        "valor_sib_investimentos": 0.0,
         "dispensa_sib_oficio_6_2025": False,
         "descricao_sib": "",
-        "valor_despesas_acessorias": 12000.0,
-        "valor_ater_projeto": 7000.0,
-        "valor_ater_pat": 12500.0,
+        "valor_despesas_acessorias": 0.0,
+        "valor_ater_projeto": 0.0,
+        "valor_ater_pat": 0.0,
         "prazo_anos": 25,
         "carencia_meses": 36,
+        # ATER / CET / CMDRS / OS
         "ater_entidade": EMPRESA_ATUAL.get("nome_fantasia", "Regularize Assessoria Rural"),
         "ater_cet": EMPRESA_ATUAL.get("registro_cet", ""),
         "ater_tecnico": EMPRESA_ATUAL.get("responsavel_tecnico_padrao", ""),
@@ -586,6 +596,12 @@ if "dossie_atual" not in st.session_state:
     st.session_state["dossie_atual"] = dossie_vazio()
 if "_up_ver" not in st.session_state:
     st.session_state["_up_ver"] = 0
+if "_form_ver" not in st.session_state:
+    st.session_state["_form_ver"] = 0
+
+
+def resetar_forms_visuais():
+    st.session_state["_form_ver"] = int(st.session_state.get("_form_ver", 0)) + 1
 
 
 @st.cache_data(ttl=120, show_spinner=False)
@@ -620,7 +636,6 @@ def listar_docs_meta_db(dossie_id):
 
 
 def obter_doc_unico_bytes_db(doc_id):
-    """Busca APENAS o 1 documento solicitado (rápido e leve!)."""
     with engine.connect() as conn:
         r = conn.execute(
             text("""
@@ -633,10 +648,7 @@ def obter_doc_unico_bytes_db(doc_id):
         return None
     b = r[4]
     return {
-        "id": r[0],
-        "tipo_documento": r[1],
-        "nome_arquivo": r[2],
-        "mime_type": r[3],
+        "id": r[0], "tipo_documento": r[1], "nome_arquivo": r[2], "mime_type": r[3],
         "conteudo_bytes": b.tobytes() if isinstance(b, memoryview) else bytes(b),
     }
 
@@ -838,6 +850,8 @@ def excluir_doc_dossie_db(doc_id):
 def aplicar_extracao_ia_no_dossie(dossie, docs_lista):
     campos_mapa = [
         "beneficiario_nome", "beneficiario_cpf", "beneficiario_data_nasc",
+        "conjuge_nome", "conjuge_cpf",
+        "vendedor_nome", "vendedor_cpf_cnpj", "vendedor_conjuge", "vendedor_conjuge_cpf",
         "imovel_nome", "imovel_matricula", "imovel_area_ha",
         "imovel_car", "imovel_ccir", "imovel_cib_itr",
     ]
@@ -907,27 +921,72 @@ def eh_doc_obrigatorio(meta, linha_nome, eh_pj):
     return bool(meta.get("obrigatorio"))
 
 
+def renderizar_painel_vencidos_reprovados(eval_res, mostrar_botao_ir=False):
+    """Exibe painel claro com a lista exata de documentos VENCIDOS, REPROVADOS e A VENCER."""
+    venc = eval_res.get("docs_vencidos_detalhes") or []
+    rep = eval_res.get("docs_reprovados_detalhes") or []
+    avenc = eval_res.get("docs_a_vencer_detalhes") or []
+
+    if not (venc or rep or avenc):
+        return
+
+    if venc or rep:
+        titulo_al = f"🚨 ATENÇÃO: {len(venc)} Documento(s) VENCIDO(S) e {len(rep)} REPROVADO(S)"
+        with st.container(border=True):
+            st.error(f"**{titulo_al}**")
+            linhas_tab = []
+            for item in venc:
+                linhas_tab.append({
+                    "Situação": "🔴 VENCIDO",
+                    "Grupo": item["grupo_rotulo"].split("(")[0].strip(),
+                    "Documento": item["tipo_documento"],
+                    "Arquivo": item["nome_arquivo"],
+                    "Validade / Motivo": f"{item['validade']} — {item['motivo']}",
+                })
+            for item in rep:
+                linhas_tab.append({
+                    "Situação": "❌ REPROVADO",
+                    "Grupo": item["grupo_rotulo"].split("(")[0].strip(),
+                    "Documento": item["tipo_documento"],
+                    "Arquivo": item["nome_arquivo"],
+                    "Validade / Motivo": item["motivo"],
+                })
+            st.dataframe(pd.DataFrame(linhas_tab), use_container_width=True, hide_index=True)
+            if mostrar_botao_ir:
+                if st.button("📎 Abrir Documentos Vencidos / Reprovados na Aba Docs →", key="btn_ir_venc_rep", type="primary"):
+                    st.session_state["_aba_id"] = "documentos"
+                    st.session_state["rad_filtro_docs"] = "🚨 Vencidos / Reprovados (todos os grupos)"
+                    st.rerun()
+
+    if avenc:
+        with st.expander(f"🟡 {len(avenc)} Documento(s) vencendo nos próximos 15 dias", expanded=False):
+            for av in avenc:
+                st.warning(f"**{av['tipo_documento']}** (`{av['nome_arquivo']}`) — {av['validade']}")
+
+
 # ============================================================================
-# 5. BARRA LATERAL E NAVEGAÇÃO PRINCIPAL (7 ABAS LIMPAS — SEM SUB-ABAS QUE PULAM)
+# 5. BARRA LATERAL E NAVEGAÇÃO PRINCIPAL (7 ABAS LIMPAS)
 # ============================================================================
 d = st.session_state["dossie_atual"]
 docs_atuais = listar_docs_meta_db(d.get("id")) if d.get("id") else []
 eval_pncf = avaliar_enquadramento_pncf(d, docs_atuais, PARAMS_PNCF_ATUAL)
 
+qtd_alertas_doc = len(eval_pncf.get("docs_vencidos_detalhes") or []) + len(eval_pncf.get("docs_reprovados_detalhes") or [])
+rot_docs = f"📎 2. Docs ({eval_pncf['total_obrigatorios_presentes']}/{eval_pncf['total_obrigatorios']})"
+if qtd_alertas_doc > 0:
+    rot_docs += f" 🚨{qtd_alertas_doc}"
+
 ABAS = [
-    ("📋 1. Cadastro", "Triagem rápida, Beneficiário, Vendedor e Imóvel"),
-    (f"📎 2. Docs ({eval_pncf['total_obrigatorios_presentes']}/{eval_pncf['total_obrigatorios']})", "Checklist direto: anexe e valide cada documento sem sair da tela"),
+    ("📋 1. Cadastro", "Triagem rápida, Beneficiário, Cônjuge, Vendedor e Imóvel"),
+    (rot_docs, "Checklist direto: anexe, valide e veja vencidos/reprovados"),
     ("🌾 3. Projeto", "Projeto Técnico por Cultura × Área, SIB automático e Fluxo 10 Anos"),
     ("🗺️ 4. Geo & CAR", "Mapa Satélite, CAR ZIP, KML/KMZ, Shapefile SIRGAS 2000 e UTM"),
     ("🖨️ 5. PDFs & ZIP", "8 PDFs P&B Regularize, Excel do Projeto e Pacote Gov.br"),
     ("🗂️ 6. Histórico", "Carteira de Dossiês PNCF"),
 ]
-if tem_permissao("gerenciar_usuarios") or eh_master:
-    ABAS.append(("⚙️ 7. Admin", "Usuários, Empresa/CET, Tetos PNCF e Auditoria"))
-
-# Identificador estável para cada aba (independe do contador de docs no rótulo)
 IDS_ABAS = ["cadastro", "documentos", "projeto", "geo", "pdfs", "historico"]
 if tem_permissao("gerenciar_usuarios") or eh_master:
+    ABAS.append(("⚙️ 7. Admin", "Usuários, Empresa/CET, Tetos PNCF e Auditoria"))
     IDS_ABAS.append("admin")
 
 if "_aba_id" not in st.session_state or st.session_state["_aba_id"] not in IDS_ABAS:
@@ -944,14 +1003,18 @@ with st.sidebar:
     st.caption(f"📍 {st.session_state['usuario_sede']}")
     st.divider()
     if d.get("id"):
+        n_v = len(eval_pncf.get("docs_vencidos_detalhes") or [])
+        n_r = len(eval_pncf.get("docs_reprovados_detalhes") or [])
+        extra_sb = f"\n\n🚨 Vencidos: `{n_v}` | Reprovados: `{n_r}`" if (n_v or n_r) else ""
         st.success(
             f"📂 Dossiê **#{d['id']}**\n\n"
             f"**{d.get('beneficiario_nome', '')}**\n\n"
             f"Linha: `{d.get('linha_pncf', '')}`\n\n"
             f"Obrigatórios: `{eval_pncf['total_obrigatorios_presentes']}/{eval_pncf['total_obrigatorios']}`"
+            + extra_sb
         )
     else:
-        st.info("🆕 Novo Dossiê PNCF (salve na Aba 1 para anexar documentos)")
+        st.info("🆕 Novo Dossiê PNCF (em branco)")
     if st.session_state.get("ultimo_salvamento"):
         st.caption(f"🕒 Salvo às {st.session_state['ultimo_salvamento']}")
 
@@ -960,7 +1023,8 @@ with st.sidebar:
         salvar_dossie_db(d, silencioso=False)
     if c_sb2.button("🆕 Novo", use_container_width=True):
         st.session_state["dossie_atual"] = dossie_vazio()
-        for k_tmp in ("_pdf_pronto", "_xlsx_pronto", "_zip_pronto"):
+        resetar_forms_visuais()
+        for k_tmp in ("_pdf_pronto", "_xlsx_pronto", "_zip_pronto", "_pt_pdf_bytes", "_pt_xlsx_bytes"):
             st.session_state.pop(k_tmp, None)
         st.rerun()
 
@@ -983,42 +1047,51 @@ if str(SISTEMA_ATUAL.get("aviso_equipe") or "").strip():
     st.info(f"📢 **Aviso:** {SISTEMA_ATUAL['aviso_equipe']}")
 
 aba_id = st.session_state["_aba_id"]
+form_tag = f"{d.get('id') or 'novo'}_{st.session_state['_form_ver']}"
 
 
 # ============================================================================
-# ABA 1: CADASTRO E TRIAGEM RÁPIDA (COM st.form -> ZERO TRAVAMENTO AO DIGITAR!)
+# ABA 1: CADASTRO E TRIAGEM RÁPIDA (COM CPF DO CÔNJUGE VISÍVEL + INÍCIO LIMPO)
 # ============================================================================
 if aba_id == "cadastro":
-    c_sem, c_act = st.columns([3.0, 1.4])
-    st_cor = eval_pncf["status_geral"]
-    with c_sem:
-        if "INAPTO" in st_cor:
-            st.error(f"⛔ **Triagem PNCF:** {st_cor} — {len(eval_pncf['impedimentos_criticos'])} impedimento(s)")
-        elif "PENDÊNCIAS" in st_cor:
-            st.warning(f"⚠️ **Triagem PNCF:** {st_cor} — Obrigatórios: {eval_pncf['total_obrigatorios_presentes']}/{eval_pncf['total_obrigatorios']}")
-        else:
-            st.success(f"✅ **Triagem PNCF:** {st_cor}")
-    with c_act:
-        linha_sug = eval_pncf.get("linha_sugerida")
-        if linha_sug and linha_sug != d.get("linha_pncf"):
-            if st.button(f"⚡ Migrar para {linha_sug}", type="primary", use_container_width=True):
-                d["linha_pncf"] = linha_sug
-                if d.get("id"):
-                    salvar_dossie_db(d, silencioso=True)
-                st.rerun()
-        elif d.get("id"):
-            if st.button("📎 Ir para Anexar Docs →", type="primary", use_container_width=True):
-                ir_para_aba("documentos")
-                st.rerun()
+    eh_novo_vazio = (d.get("id") is None) and (not str(d.get("beneficiario_nome") or "").strip())
 
-    if eval_pncf["impedimentos_criticos"]:
-        with st.expander(f"⛔ Ver {len(eval_pncf['impedimentos_criticos'])} Impedimento(s) Crítico(s)", expanded=True):
-            for imp in eval_pncf["impedimentos_criticos"]:
-                st.error(imp)
+    if eh_novo_vazio:
+        st.info("🆕 **Novo Dossiê PNCF** — Preencha os dados essenciais abaixo e clique em **💾 Salvar Cadastro** para ativar a triagem PNCF e liberar o anexo de documentos.")
+    else:
+        c_sem, c_act = st.columns([3.0, 1.4])
+        st_cor = eval_pncf["status_geral"]
+        with c_sem:
+            if "INAPTO" in st_cor:
+                st.error(f"⛔ **Triagem PNCF:** {st_cor} — {len(eval_pncf['impedimentos_criticos'])} impedimento(s)")
+            elif "PENDÊNCIAS" in st_cor:
+                st.warning(f"⚠️ **Triagem PNCF:** {st_cor} — Obrigatórios: {eval_pncf['total_obrigatorios_presentes']}/{eval_pncf['total_obrigatorios']}")
+            else:
+                st.success(f"✅ **Triagem PNCF:** {st_cor}")
+        with c_act:
+            linha_sug = eval_pncf.get("linha_sugerida")
+            if linha_sug and linha_sug != d.get("linha_pncf"):
+                if st.button(f"⚡ Migrar para {linha_sug}", type="primary", use_container_width=True):
+                    d["linha_pncf"] = linha_sug
+                    resetar_forms_visuais()
+                    if d.get("id"):
+                        salvar_dossie_db(d, silencioso=True)
+                    st.rerun()
+            elif d.get("id"):
+                if st.button("📎 Ir para Anexar Docs →", type="primary", use_container_width=True):
+                    ir_para_aba("documentos")
+                    st.rerun()
 
-    # Formulário único: você digita TODOS os campos instantaneamente sem recarregar a página!
-    with st.form("form_cadastro_pncf_v3", enter_to_submit=False):
-        st.markdown("#### 1. Modalidade, Beneficiário e Critérios de Elegibilidade")
+        # Mostra explicitamente QUAIS documentos estão vencidos e/ou reprovados
+        renderizar_painel_vencidos_reprovados(eval_pncf, mostrar_botao_ir=True)
+
+        if eval_pncf["impedimentos_criticos"]:
+            with st.expander(f"⛔ Ver todos os {len(eval_pncf['impedimentos_criticos'])} Impedimento(s) Crítico(s)", expanded=True):
+                for imp in eval_pncf["impedimentos_criticos"]:
+                    st.error(imp)
+
+    with st.form(f"form_cadastro_pncf_v4_{form_tag}", enter_to_submit=False):
+        st.markdown("#### 1. Modalidade, Beneficiário e Cônjuge")
         c1, c2, c3, c4 = st.columns(4)
         sedes_lista = list(SEDES_REGULARIZE.keys())
         sede_v = c1.selectbox("Unidade Regularize", sedes_lista, index=sedes_lista.index(d["sede_regularize"]) if d["sede_regularize"] in sedes_lista else 0)
@@ -1029,11 +1102,19 @@ if aba_id == "cadastro":
 
         b1, b2, b3, b4 = st.columns([2.2, 1.2, 1.1, 1.2])
         bnome = b1.text_input("Nome Completo do Beneficiário *", value=d["beneficiario_nome"])
-        bcpf = b2.text_input("CPF *", value=d["beneficiario_cpf"], placeholder="000.000.000-00")
+        bcpf = b2.text_input("CPF do Beneficiário *", value=d["beneficiario_cpf"], placeholder="000.000.000-00")
         dt_n_val = datetime.strptime(d["beneficiario_data_nasc"], "%Y-%m-%d").date() if d.get("beneficiario_data_nasc") else None
         bnasc = b3.date_input("Data de Nascimento *", value=dt_n_val, min_value=date(1940, 1, 1), max_value=date.today(), format="DD/MM/YYYY")
         bec = b4.selectbox("Estado Civil", ESTADOS_CIVIS, index=ESTADOS_CIVIS.index(d["beneficiario_estado_civil"]) if d["beneficiario_estado_civil"] in ESTADOS_CIVIS else 0)
 
+        # Cônjuge (Nome e CPF) SEMPRE VISÍVEIS na tela principal!
+        cj1, cj2, cj3, cj4 = st.columns([2.0, 1.3, 1.2, 1.4])
+        cnome = cj1.text_input("Nome do Cônjuge / Companheiro(a)", value=d["conjuge_nome"], placeholder="Se casado(a) ou união estável")
+        ccpf = cj2.text_input("CPF do Cônjuge", value=d["conjuge_cpf"], placeholder="000.000.000-00")
+        btel = cj3.text_input("WhatsApp / Telefone", value=d["beneficiario_telefone"], placeholder="(35) 99999-9999")
+        bmail = cj4.text_input("E-mail", value=d["beneficiario_email"])
+
+        st.markdown("#### 2. Critérios de Elegibilidade PNCF (Dec. 11.585/2023 & Manual 2026)")
         r1, r2, r3, r4 = st.columns(4)
         exp_a = r1.number_input("Experiência Rural (anos nos últ. 15) *", min_value=0.0, max_value=50.0, step=0.5, value=float(d.get("experiencia_rural_anos") or 0.0))
         renda_v = r2.number_input("Renda Bruta Familiar Anual (R$) *", min_value=0.0, step=1000.0, value=float(d.get("renda_bruta_anual") or 0.0), format="%.2f")
@@ -1055,23 +1136,18 @@ if aba_id == "cadastro":
         cargo_p = ck3.checkbox("⛔ Ocupa cargo público/eletivo incompatível?", value=bool(d.get("ocupa_cargo_publico_incompativel")))
         cnis_ad = ck3.checkbox("⚠️ CNIS consta auxílio-doença? (Exige doc. INSS)", value=bool(d.get("cnis_possui_auxilio_doenca")))
 
-        with st.expander("📞 Cônjuge, Endereço, Contato e CAF/DAP (opcional)", expanded=False):
-            b5, b6, b7, b8 = st.columns([2.0, 1.2, 1.2, 1.4])
-            cnome = b5.text_input("Nome do Cônjuge", value=d["conjuge_nome"])
-            ccpf = b6.text_input("CPF Cônjuge", value=d["conjuge_cpf"])
-            btel = b7.text_input("WhatsApp / Telefone", value=d["beneficiario_telefone"])
-            bmail = b8.text_input("E-mail", value=d["beneficiario_email"])
+        with st.expander("🏠 Endereço de Residência e CAF/DAP (opcional)", expanded=False):
             ce1, ce2, ce3, ce4 = st.columns([1.0, 2.2, 1.4, 0.7])
-            bcep = ce1.text_input("CEP", value=d["beneficiario_cep"])
+            bcep = ce1.text_input("CEP", value=d["beneficiario_cep"], placeholder="37701-000")
             bend = ce2.text_input("Endereço / Comunidade Rural", value=d["beneficiario_endereco"])
-            bmun = ce3.text_input("Município Residência", value=d["beneficiario_municipio"])
+            bmun = ce3.text_input("Município Residência", value=d["beneficiario_municipio"], placeholder="Ex: Poços de Caldas")
             buf = ce4.text_input("UF", value=d["beneficiario_uf"], max_chars=2)
             caf_v = st.text_input("Nº CAF / DAP (Opcional)", value=d.get("numero_caf_dap", ""))
 
-        st.markdown("#### 2. Imóvel Rural e Vendedor")
+        st.markdown("#### 3. Imóvel Rural e Vendedor")
         i1, i2, i3, i4 = st.columns([2.0, 1.5, 0.6, 1.2])
         inome = i1.text_input("Nome do Imóvel Rural *", value=d["imovel_nome"])
-        imun = i2.text_input("Município do Imóvel *", value=d["imovel_municipio"])
+        imun = i2.text_input("Município do Imóvel *", value=d["imovel_municipio"], placeholder="Ex: Poços de Caldas")
         iuf = i3.text_input("UF Imóvel", value=d["imovel_uf"], max_chars=2)
         iarea = i4.number_input("Área Total (ha) *", min_value=0.0, step=0.5, value=float(d.get("imovel_area_ha") or 0.0), format="%.2f")
 
@@ -1079,20 +1155,23 @@ if aba_id == "cadastro":
         ifmp = i5.number_input("FMP Município (mín. 2,0 ha)", min_value=2.0, step=0.5, value=max(2.0, float(d.get("imovel_fmp_ha") or 2.0)), format="%.2f")
         imat = i6.text_input("Nº Matrícula (CRI)", value=d["imovel_matricula"])
         iccir = i7.text_input("CCIR (INCRA)", value=d["imovel_ccir"])
-        icar = i8.text_input("Recibo CAR", value=d["imovel_car"])
+        icar = i8.text_input("Recibo CAR", value=d["imovel_car"], placeholder="MG-...")
 
-        v1, v2, v3, v4 = st.columns([1.2, 2.0, 1.3, 1.5])
+        v1, v2, v3 = st.columns([1.2, 2.2, 1.5])
         vtipo = v1.selectbox("Tipo Vendedor", ["Pessoa Física (PF)", "Pessoa Jurídica (PJ)"], index=0 if "PF" in str(d.get("vendedor_tipo", "")) else 1)
-        vnome = v2.text_input("Nome / Razão Social Vendedor", value=d["vendedor_nome"])
-        vcpf = v3.text_input("CPF / CNPJ Vendedor", value=d["vendedor_cpf_cnpj"])
-        vconj = v4.text_input("Cônjuge / Rep. Legal Vendedor", value=d["vendedor_conjuge"])
+        vnome = v2.text_input("Nome / Razão Social do Vendedor", value=d["vendedor_nome"])
+        vcpf = v3.text_input("CPF / CNPJ do Vendedor", value=d["vendedor_cpf_cnpj"], placeholder="000.000.000-00")
 
-        with st.expander("📋 Cartório, CIB/ITR, Domicílio Vendedor e Reforma Agrária", expanded=False):
-            ex1, ex2, ex3, ex4 = st.columns(4)
+        vc1, vc2, vc3 = st.columns([2.2, 1.5, 1.2])
+        vconj = vc1.text_input("Nome do Cônjuge / Rep. Legal do Vendedor", value=d["vendedor_conjuge"])
+        vconj_cpf = vc2.text_input("CPF do Cônjuge / Rep. Legal Vendedor", value=d.get("vendedor_conjuge_cpf", ""), placeholder="000.000.000-00")
+        vtel = vc3.text_input("Telefone do Vendedor", value=d["vendedor_telefone"])
+
+        with st.expander("📋 Cartório, CIB/ITR, Domicílio Vendedor e Origem Reforma Agrária", expanded=False):
+            ex1, ex2, ex3 = st.columns(3)
             icart = ex1.text_input("Cartório / Comarca", value=d["imovel_cartorio"])
             icib = ex2.text_input("CIB / NIRF (ITR)", value=d["imovel_cib_itr"])
-            vmun = ex3.text_input("Domicílio Vendedor", value=d["vendedor_municipio"])
-            vtel = ex4.text_input("Telefone Vendedor", value=d["vendedor_telefone"])
+            vmun = ex3.text_input("Município Domicílio Vendedor", value=d["vendedor_municipio"])
             im_c1, im_c2, im_c3 = st.columns(3)
             iorig = im_c1.checkbox("Imóvel oriundo de Reforma Agrária / PNCF?", value=bool(d.get("imovel_origem_reforma_pncf")))
             ibun = im_c2.checkbox("Área total p/ beneficiário único", value=bool(d.get("beneficiario_unico_area_total", True)))
@@ -1103,35 +1182,48 @@ if aba_id == "cadastro":
         salvar_e_docs = fb2.form_submit_button("💾 Salvar e Ir para Anexar Documentos →", use_container_width=True)
 
     if salvar_cad or salvar_e_docs:
+        if bcpf.strip() and not validar_cpf_simples(bcpf):
+            st.warning("⚠️ Atenção: o CPF do Beneficiário informado parece ter dígitos inválidos — verifique antes do protocolo.")
+        if ccpf.strip() and not validar_cpf_simples(ccpf):
+            st.warning("⚠️ Atenção: o CPF do Cônjuge do Beneficiário parece ter dígitos inválidos.")
+        if vconj_cpf.strip() and not validar_cpf_simples(vconj_cpf):
+            st.warning("⚠️ Atenção: o CPF do Cônjuge do Vendedor parece ter dígitos inválidos.")
+
         d.update({
             "sede_regularize": sede_v, "linha_pncf": linha_v, "agente_financeiro": ag_v, "status_dossie": st_v,
-            "beneficiario_nome": bnome.strip(), "beneficiario_cpf": bcpf.strip(),
+            "beneficiario_nome": bnome.strip(), "beneficiario_cpf": fmt_doc(bcpf) if bcpf.strip() else "",
             "beneficiario_data_nasc": bnasc.isoformat() if bnasc else "", "beneficiario_estado_civil": bec,
+            "conjuge_nome": cnome.strip(), "conjuge_cpf": fmt_doc(ccpf) if ccpf.strip() else "",
+            "beneficiario_telefone": btel.strip(), "beneficiario_email": bmail.strip(),
             "experiencia_rural_anos": exp_a, "renda_bruta_anual": renda_v, "patrimonio_bruto": pat_b,
             "valor_casa_moradia": v_casa, "compra_entre_herdeiros": comp_her, "valor_cota_heranca": v_her,
             "possui_cadunico": p_cad, "data_atualizacao_cadunico": dt_cad.isoformat() if dt_cad else "",
-            "beneficiario_emancipado": emancip if False else emanc,
-            "escola_tecnica_ou_origem_familiar": esc_t, "ja_foi_beneficiario_reforma_pncf": ja_ben,
-            "possui_imovel_acima_fmp": im_fmp, "ocupa_cargo_publico_incompativel": cargo_p, "cnis_possui_auxilio_doenca": cnis_ad,
-            "conjuge_nome": cnome.strip(), "conjuge_cpf": ccpf.strip(), "beneficiario_telefone": btel.strip(),
-            "beneficiario_email": bmail.strip(), "beneficiario_cep": bcep.strip(), "beneficiario_endereco": bend.strip(),
-            "beneficiario_municipio": bmun.strip(), "beneficiario_uf": buf.strip().upper()[:2], "numero_caf_dap": caf_v.strip(),
-            "imovel_nome": inome.strip(), "imovel_municipio": imun.strip(), "imovel_uf": iuf.strip().upper()[:2],
-            "imovel_area_ha": iarea, "imovel_fmp_ha": ifmp, "imovel_matricula": imat.strip(),
-            "imovel_ccir": iccir.strip(), "imovel_car": icar.strip(),
-            "vendedor_tipo": vtipo, "vendedor_nome": vnome.strip(), "vendedor_cpf_cnpj": vcpf.strip(),
-            "vendedor_conjuge": vconj.strip(), "imovel_cartorio": icart.strip(), "imovel_cib_itr": icib.strip(),
+            "beneficiario_emancipado": emanc, "escola_tecnica_ou_origem_familiar": esc_t,
+            "ja_foi_beneficiario_reforma_pncf": ja_ben, "possui_imovel_acima_fmp": im_fmp,
+            "ocupa_cargo_publico_incompativel": cargo_p, "cnis_possui_auxilio_doenca": cnis_ad,
+            "beneficiario_cep": bcep.strip(), "beneficiario_endereco": bend.strip(),
+            "beneficiario_municipio": bmun.strip(), "beneficiario_uf": (buf.strip().upper()[:2] or "MG"),
+            "numero_caf_dap": caf_v.strip(),
+            "imovel_nome": inome.strip(), "imovel_municipio": imun.strip(),
+            "imovel_uf": (iuf.strip().upper()[:2] or "MG"), "imovel_area_ha": iarea, "imovel_fmp_ha": ifmp,
+            "imovel_matricula": imat.strip(), "imovel_ccir": iccir.strip(), "imovel_car": icar.strip(),
+            "vendedor_tipo": vtipo, "vendedor_nome": vnome.strip(),
+            "vendedor_cpf_cnpj": fmt_doc(vcpf) if vcpf.strip() else "",
+            "vendedor_conjuge": vconj.strip(),
+            "vendedor_conjuge_cpf": fmt_doc(vconj_cpf) if vconj_cpf.strip() else "",
+            "imovel_cartorio": icart.strip(), "imovel_cib_itr": icib.strip(),
             "vendedor_municipio": vmun.strip(), "vendedor_telefone": vtel.strip(),
             "imovel_origem_reforma_pncf": iorig, "beneficiario_unico_area_total": ibun, "sucessao_rural": isuc,
         })
         did = salvar_dossie_db(d, silencioso=False)
+        resetar_forms_visuais()
         if salvar_e_docs and did:
             st.session_state["_aba_id"] = "documentos"
         st.rerun()
 
 
 # ============================================================================
-# ABA 2: CHECKLIST DIRETO DE DOCUMENTOS (ZERO CONFUSÃO — ANEXE NO PRÓPRIO ITEM!)
+# ABA 2: CHECKLIST DIRETO DE DOCUMENTOS + PAINEL DE VENCIDOS / REPROVADOS
 # ============================================================================
 elif aba_id == "documentos":
     if not d.get("id"):
@@ -1141,7 +1233,6 @@ elif aba_id == "documentos":
             st.rerun()
         st.stop()
 
-    # Barra de progresso e utilidades no topo
     tot_ob = max(1, eval_pncf["total_obrigatorios"])
     pres_ob = eval_pncf["total_obrigatorios_presentes"]
     top1, top2, top3 = st.columns([2.2, 1.3, 1.3])
@@ -1150,10 +1241,11 @@ elif aba_id == "documentos":
         st.progress(min(1.0, pres_ob / tot_ob), text=f"Obrigatórios anexados: {pres_ob} de {eval_pncf['total_obrigatorios']} | Total de arquivos: {len(docs_atuais)}")
     with top2:
         st.write("")
-        if st.button("✨ Autopreencher Cadastro via IA", use_container_width=True, help="Preenche CPF, matrícula, área, CAR e CCIR vazios a partir dos docs já analisados"):
+        if st.button("✨ Autopreencher Cadastro via IA", use_container_width=True, help="Preenche CPF, CPF cônjuge, matrícula, área, CAR e CCIR vazios a partir dos docs lidos"):
             preench = aplicar_extracao_ia_no_dossie(d, docs_atuais)
             if preench:
                 salvar_dossie_db(d, silencioso=True)
+                resetar_forms_visuais()
                 st.success(f"Preenchido: {', '.join(set(preench))}")
             else:
                 st.info("Nenhum campo vazio novo para preencher.")
@@ -1164,14 +1256,16 @@ elif aba_id == "documentos":
     if mostrar_wpp:
         st.code(gerar_mensagem_whatsapp_pendencias_pncf(d, eval_pncf), language=None)
 
-    # Opção recolhida para quem prefere arrastar vários arquivos de uma vez
+    # PAINEL DESTACADO: MOSTRA EXATAMENTE QUAIS DOCUMENTOS ESTÃO VENCIDOS E/OU REPROVADOS!
+    renderizar_painel_vencidos_reprovados(eval_pncf, mostrar_botao_ir=False)
+
     with st.expander("⚡ Quer enviar vários PDFs/fotos de uma só vez? (Upload em Lote com identificação automática)", expanded=False):
         lote_ia = st.checkbox("Rodar análise IA automaticamente em cada arquivo do lote", value=False, key="chk_lote_ia")
         arqs_lote = st.file_uploader(
             "Selecione vários arquivos (PDF, JPG, PNG — até 12 MB cada)",
             type=["pdf", "jpg", "jpeg", "png", "webp"],
             accept_multiple_files=True,
-            key=f"up_lote_v3_{d['id']}_{st.session_state['_up_ver']}",
+            key=f"up_lote_v4_{d['id']}_{st.session_state['_up_ver']}",
         )
         if arqs_lote and st.button(f"🚀 Salvar {len(arqs_lote)} Arquivo(s) no Checklist", type="primary"):
             chave_ia = obter_chave_gemini()
@@ -1207,14 +1301,20 @@ elif aba_id == "documentos":
 
     st.divider()
 
-    # Botões FIXOS de Grupo (nunca resetam ao anexar ou aprovar!)
     if "_grupo_doc_ativo" not in st.session_state or st.session_state["_grupo_doc_ativo"] not in GRUPOS_DOCS_PNCF:
         st.session_state["_grupo_doc_ativo"] = "BENEFICIARIO"
 
-    # Mapeia anexos existentes por tipo_documento
     anexos_por_tipo = {}
+    venc_por_grupo = {k: 0 for k in GRUPOS_DOCS_PNCF}
+    rep_por_grupo = {k: 0 for k in GRUPOS_DOCS_PNCF}
     for doc_it in docs_atuais:
         anexos_por_tipo.setdefault(doc_it["tipo_documento"], []).append(doc_it)
+    for dv in (eval_pncf.get("docs_vencidos_detalhes") or []):
+        if dv["grupo"] in venc_por_grupo:
+            venc_por_grupo[dv["grupo"]] += 1
+    for dr in (eval_pncf.get("docs_reprovados_detalhes") or []):
+        if dr["grupo"] in rep_por_grupo:
+            rep_por_grupo[dr["grupo"]] += 1
 
     eh_pj = "PJ" in str(d.get("vendedor_tipo", "")).upper() or "JUR" in str(d.get("vendedor_tipo", "")).upper()
     linha_atual = d.get("linha_pncf") or "PNCF Mais"
@@ -1225,8 +1325,13 @@ elif aba_id == "documentos":
         ob_g = [k for k, v in itens_g if eh_doc_obrigatorio(v, linha_atual, eh_pj)]
         ok_g = sum(1 for k in ob_g if k in anexos_por_tipo)
         curto = tit_g.split("(")[0].strip()
+        al_str = ""
+        if venc_por_grupo[cod_g]:
+            al_str += f" 🔴{venc_por_grupo[cod_g]}"
+        if rep_por_grupo[cod_g]:
+            al_str += f" ❌{rep_por_grupo[cod_g]}"
         if g_cols[idx_g].button(
-            f"{curto} ({ok_g}/{len(ob_g)})",
+            f"{curto} ({ok_g}/{len(ob_g)}){al_str}",
             key=f"btn_grp_{cod_g}",
             type="primary" if st.session_state["_grupo_doc_ativo"] == cod_g else "secondary",
             use_container_width=True,
@@ -1234,22 +1339,38 @@ elif aba_id == "documentos":
             st.session_state["_grupo_doc_ativo"] = cod_g
             st.rerun()
 
-    # Filtro simples da lista
-    filtro_chk = st.radio(
-        "Exibir:",
-        ["Todos do grupo", "⚪ Somente o que falta anexar", "📎 Somente já anexados"],
-        horizontal=True,
-        key="rad_filtro_docs",
-    )
+    filtro_opcoes = [
+        "Todos do grupo",
+        "🚨 Vencidos / Reprovados (todos os grupos)",
+        "⚪ Somente o que falta anexar",
+        "📎 Somente já anexados",
+    ]
+    filtro_chk = st.radio("Exibir:", filtro_opcoes, horizontal=True, key="rad_filtro_docs")
 
     grp_ativo = st.session_state["_grupo_doc_ativo"]
-    itens_do_grupo = sorted(
-        [(k, v) for k, v in CATALOGO_DOCS_PNCF.items() if v["grupo"] == grp_ativo],
-        key=lambda x: x[1]["ordem"],
-    )
 
-    # Checklist UNIFICADO: cada documento tem seu próprio espaço para anexar e validar!
-    for idx_item, (nome_doc, meta) in enumerate(itens_do_grupo, 1):
+    # Quando o filtro for Vencidos / Reprovados, varre TODOS os 4 grupos de uma vez!
+    if filtro_chk == "🚨 Vencidos / Reprovados (todos os grupos)":
+        itens_para_exibir = []
+        for cod_g in GRUPOS_DOCS_PNCF:
+            for k, v in sorted([(k, v) for k, v in CATALOGO_DOCS_PNCF.items() if v["grupo"] == cod_g], key=lambda x: x[1]["ordem"]):
+                lista_an = anexos_por_tipo.get(k, [])
+                tem_prob = any(
+                    (str(x.get("status_analise") or "").upper() in ("REPROVADO", "VENCIDO"))
+                    or (verificar_validade_documento(x)["situacao"] == "VENCIDO")
+                    for x in lista_an
+                )
+                if tem_prob:
+                    itens_para_exibir.append((cod_g, k, v))
+        if not itens_para_exibir:
+            st.success("✅ Nenhum documento vencido ou reprovado neste dossiê!")
+    else:
+        itens_para_exibir = [
+            (grp_ativo, k, v)
+            for k, v in sorted([(k, v) for k, v in CATALOGO_DOCS_PNCF.items() if v["grupo"] == grp_ativo], key=lambda x: x[1]["ordem"])
+        ]
+
+    for idx_item, (cod_grp_item, nome_doc, meta) in enumerate(itens_para_exibir, 1):
         obrig = eh_doc_obrigatorio(meta, linha_atual, eh_pj)
         lista_an = anexos_por_tipo.get(nome_doc, [])
 
@@ -1264,13 +1385,17 @@ elif aba_id == "documentos":
         else:
             st_ult = lista_an[0]["status_analise"]
             val_i = verificar_validade_documento(lista_an[0])
-            ico = {"APROVADO": "✅", "RESSALVA": "⚠️", "REPROVADO": "❌", "VENCIDO": "🔴"}.get(st_ult, "⏳")
-            badge = f"{ico} {st_ult} ({len(lista_an)} arq.) {val_i['rotulo']}"
+            eh_v = val_i["situacao"] == "VENCIDO" or st_ult == "VENCIDO"
+            ico = "🔴" if eh_v else {"APROVADO": "✅", "RESSALVA": "⚠️", "REPROVADO": "❌"}.get(st_ult, "⏳")
+            rot_st = "VENCIDO" if eh_v else st_ult
+            badge = f"{ico} {rot_st} ({len(lista_an)} arq.) {val_i['rotulo']}"
 
-        with st.expander(f"{idx_item}. **{nome_doc}** — `{tag_ob}` | {badge}", expanded=False):
+        pref_grp = f"[{GRUPOS_DOCS_PNCF[cod_grp_item].split('.')[0]}] " if filtro_chk.startswith("🚨") else ""
+        expandir_auto = filtro_chk.startswith("🚨")
+
+        with st.expander(f"{idx_item}. {pref_grp}**{nome_doc}** — `{tag_ob}` | {badge}", expanded=expandir_auto):
             st.caption(f"📌 **Regra PNCF / UTE:** {meta['dica']}")
 
-            # 1) Mostra arquivos já anexados neste item
             for doc_it in lista_an:
                 with st.container(border=True):
                     c_info, c_btns = st.columns([2.6, 2.4])
@@ -1331,28 +1456,28 @@ elif aba_id == "documentos":
                     elif ia_d.get("erro_ia"):
                         st.caption(f"⚠️ {ia_d['erro_ia']}")
 
-                    # Edição rápida de validade e observação dentro de form leve
                     with st.form(f"form_ed_doc_{doc_it['id']}", enter_to_submit=False):
-                        ed1, ed2, ed3 = st.columns([1.0, 2.2, 0.9])
+                        ed1, ed2, ed3, ed4 = st.columns([0.9, 0.9, 1.8, 0.8])
+                        sts_l = ["PENDENTE", "APROVADO", "RESSALVA", "REPROVADO", "VENCIDO"]
+                        n_st = ed1.selectbox("Status", sts_l, index=sts_l.index(doc_it["status_analise"]) if doc_it["status_analise"] in sts_l else 0)
                         vcur = datetime.strptime(doc_it["data_validade"], "%Y-%m-%d").date() if doc_it.get("data_validade") else None
-                        nval = ed1.date_input("Validade", value=vcur, format="DD/MM/YYYY")
-                        nobs = ed2.text_input("Observação", value=doc_it.get("observacao") or "")
-                        ed3.write("")
-                        if ed3.form_submit_button("💾 Salvar", use_container_width=True):
-                            atualizar_doc_dossie_db(doc_it["id"], doc_it["status_analise"], doc_it.get("data_emissao"), nval.isoformat() if nval else None, nobs)
+                        nval = ed2.date_input("Validade", value=vcur, format="DD/MM/YYYY")
+                        nobs = ed3.text_input("Observação / Motivo", value=doc_it.get("observacao") or "")
+                        ed4.write("")
+                        if ed4.form_submit_button("💾 Salvar", use_container_width=True):
+                            atualizar_doc_dossie_db(doc_it["id"], n_st, doc_it.get("data_emissao"), nval.isoformat() if nval else None, nobs)
                             st.rerun()
 
-            # 2) Área direta para anexar (ou substituir/adicionar outro arquivo) NESTE item exato
             u_col1, u_col2 = st.columns([2.2, 1.2])
             arq_item = u_col1.file_uploader(
                 f"Anexar PDF ou Foto para '{nome_doc[:45]}'",
                 type=["pdf", "jpg", "jpeg", "png", "webp"],
-                key=f"up_item_{d['id']}_{grp_ativo}_{idx_item}_{st.session_state['_up_ver']}",
+                key=f"up_item_{d['id']}_{cod_grp_item}_{idx_item}_{st.session_state['_up_ver']}",
                 label_visibility="collapsed",
             )
-            rodar_ia_item = u_col2.checkbox("Analisar com IA ao salvar", value=bool(obter_chave_gemini()), key=f"ia_chk_{grp_ativo}_{idx_item}")
+            rodar_ia_item = u_col2.checkbox("Analisar com IA ao salvar", value=bool(obter_chave_gemini()), key=f"ia_chk_{cod_grp_item}_{idx_item}")
             if arq_item is not None:
-                if u_col2.button("💾 Salvar neste item", key=f"btn_save_item_{grp_ativo}_{idx_item}", type="primary", use_container_width=True):
+                if u_col2.button("💾 Salvar neste item", key=f"btn_save_item_{cod_grp_item}_{idx_item}", type="primary", use_container_width=True):
                     ok_p, info_p, err_p = preparar_arquivo_para_upload(arq_item.name, arq_item.type, arq_item.getvalue())
                     if not ok_p:
                         st.error(err_p)
@@ -1372,13 +1497,12 @@ elif aba_id == "documentos":
                                 d_em, d_vl, obs_i = r_i.get("data_emissao"), r_i.get("data_validade"), str(r_i.get("resumo_analise") or "")
                             else:
                                 analise_ia = {"erro_ia": e_i}
-                        inserir_doc_dossie_db(d["id"], grp_ativo, nome_doc, info_p["nome"], info_p["mime_type"], info_p["bytes"], analise_ia, st_ini, d_em, d_vl, obs_i)
+                        inserir_doc_dossie_db(d["id"], cod_grp_item, nome_doc, info_p["nome"], info_p["mime_type"], info_p["bytes"], analise_ia, st_ini, d_em, d_vl, obs_i)
                         st.session_state["_up_ver"] += 1
                         st.toast(f"✅ '{nome_doc[:35]}' salvo!", icon="📎")
                         st.rerun()
 
-    # Painel Agro Brasil + Sustentável fica no lugar certo: grupo IMOVEL
-    if grp_ativo == "IMOVEL":
+    if grp_ativo == "IMOVEL" and not filtro_chk.startswith("🚨"):
         st.divider()
         with st.expander("🌱 Agro Brasil + Sustentável (MAPA / RASOE) — Autorização de Representante", expanded=False):
             st.markdown(f"**Portal:** [agrobrasil.agricultura.gov.br](https://agrobrasil.agricultura.gov.br) | **CAR:** `{d.get('imovel_car') or 'Não informado'}` | **Vendedor:** `{fmt_doc(d.get('vendedor_cpf_cnpj')) or 'Não informado'}`")
@@ -1399,8 +1523,7 @@ elif aba_id == "documentos":
 elif aba_id == "projeto":
     st.subheader("🌾 Montador Ágil de Projeto Técnico PNCF (Cultura × Área Utilizada)")
 
-    # 1. Quadro de Uso do Solo em formulário rápido
-    with st.form("form_uso_solo_v3", enter_to_submit=False):
+    with st.form(f"form_uso_solo_v4_{form_tag}", enter_to_submit=False):
         st.markdown("#### 1. Uso do Solo do Imóvel")
         s1, s2, s3, s4 = st.columns(4)
         a_tot = s1.number_input("Área Total (ha)", min_value=0.0, step=0.5, value=float(d.get("imovel_area_ha") or 0.0), format="%.2f")
@@ -1416,6 +1539,7 @@ elif aba_id == "projeto":
         d["uso_solo_rl_ha"] = round(a_tot * 0.20, 2) if ok_rl20 else a_rl
         d["uso_solo_app_ha"] = a_app
         d["uso_solo_benfeitorias_ha"] = a_bnf
+        resetar_forms_visuais()
         st.rerun()
 
     pt_calc = calcular_projeto_tecnico(d, PARAMS_PNCF_ATUAL)
@@ -1429,10 +1553,9 @@ elif aba_id == "projeto":
     for al_s in us["alertas_solo"]:
         st.warning(f"⚠️ {al_s}")
 
-    # 2. Culturas x Área Utilizada
     st.divider()
     st.markdown("#### 2. Culturas / Atividades e Área a Utilizar (ha)")
-    with st.form("form_add_cult_v3", enter_to_submit=False):
+    with st.form(f"form_add_cult_v4_{form_tag}", enter_to_submit=False):
         ad1, ad2, ad3 = st.columns([2.6, 1.0, 1.2])
         nova_cult = ad1.selectbox("Escolher Cultura / Atividade (MG)", list(CATALOGO_CULTURAS_PNCF.keys()))
         area_sug = max(0.5, round(us["saldo_area_ha"], 2)) if us["saldo_area_ha"] > 0 else 2.0
@@ -1440,11 +1563,12 @@ elif aba_id == "projeto":
         ad3.write("")
         if ad3.form_submit_button("➕ Adicionar Cultura", type="primary", use_container_width=True):
             d.setdefault("projeto_culturas", []).append(criar_item_cultura_padrao(nova_cult, nova_area))
+            resetar_forms_visuais()
             st.rerun()
 
     lista_cult = d.get("projeto_culturas") or []
     df_cult = pd.DataFrame(lista_cult) if lista_cult else pd.DataFrame(columns=["cultura", "area_ha", "unidade", "produtividade_ha", "preco_unitario", "custo_ha_ano", "mao_obra_dh_ha"])
-    with st.form("form_tab_cult_v3", enter_to_submit=False):
+    with st.form(f"form_tab_cult_v4_{form_tag}", enter_to_submit=False):
         df_cult_edit = st.data_editor(
             df_cult, num_rows="dynamic", use_container_width=True, hide_index=True,
             column_config={
@@ -1456,7 +1580,7 @@ elif aba_id == "projeto":
                 "custo_ha_ano": st.column_config.NumberColumn("COE/ha/ano (R$)", min_value=0.0, format="R$ %.2f"),
                 "mao_obra_dh_ha": st.column_config.NumberColumn("DH/ha", min_value=0.0, format="%.0f"),
             },
-            key="editor_culturas_v3",
+            key=f"editor_culturas_v4_{form_tag}",
         )
         if st.form_submit_button("✅ Aplicar Alterações da Tabela de Culturas", use_container_width=True):
             cult_limpas = []
@@ -1475,11 +1599,11 @@ elif aba_id == "projeto":
                     "mao_obra_dh_ha": float(row_c.get("mao_obra_dh_ha") or ref_c.get("mao_obra_dh_ha", 20.0)),
                 })
             d["projeto_culturas"] = cult_limpas
+            resetar_forms_visuais()
             st.rerun()
 
-    # 3. Composição Financeira SAT/SIB/ATER + Custo de Vida em um único form rápido
     st.divider()
-    with st.form("form_fin_pncf_v3", enter_to_submit=False):
+    with st.form(f"form_fin_pncf_v4_{form_tag}", enter_to_submit=False):
         st.markdown("#### 3. Composição Financeira (SAT + SIB + ATER — Teto R$ 306.044,77) & Família")
         f1, f2, f3 = st.columns(3)
         v_sat = f1.number_input("SAT — Aquisição da Terra (R$)", min_value=0.0, step=5000.0, value=float(d.get("valor_sat_terra") or 0.0), format="%.2f")
@@ -1509,14 +1633,17 @@ elif aba_id == "projeto":
             aprt = a7.text_input("Protocolo Gov.br", value=d.get("protocolo_govbr", ""))
             aetp = a8.selectbox("Etapa Tramitação", ETAPAS_TRAMITACAO_PNCF, index=ETAPAS_TRAMITACAO_PNCF.index(d["etapa_tramitacao"]) if d["etapa_tramitacao"] in ETAPAS_TRAMITACAO_PNCF else 0)
 
-        bf1, bf2 = st.columns(2)
+        bf1, bf2, bf3 = st.columns(3)
         ok_fin = bf1.form_submit_button("💾 Salvar e Recalcular Viabilidade", type="primary", use_container_width=True)
-        ok_sib_auto = bf2.form_submit_button("⚡ Sugerir SIB Automático p/ Culturas (10%–50%)", use_container_width=True)
+        ok_sib_auto = bf2.form_submit_button("⚡ Sugerir SIB Automático (10%–50%)", use_container_width=True)
+        ok_ater_teto = bf3.form_submit_button("📐 Aplicar Tetos ATER (7 mil + 12,5 mil)", use_container_width=True)
 
-    if ok_fin or ok_sib_auto:
+    if ok_fin or ok_sib_auto or ok_ater_teto:
         d.update({
             "valor_sat_terra": v_sat, "valor_sib_investimentos": v_sib, "valor_despesas_acessorias": v_ac,
-            "valor_ater_projeto": v_ap, "valor_ater_pat": v_at, "prazo_anos": v_prz, "carencia_meses": v_car,
+            "valor_ater_projeto": 7000.0 if ok_ater_teto else v_ap,
+            "valor_ater_pat": 12500.0 if ok_ater_teto else v_at,
+            "prazo_anos": v_prz, "carencia_meses": v_car,
             "custo_vida_familiar_anual": v_cv, "outras_rendas_familiares_anuais": v_or,
             "dispensa_sib_oficio_6_2025": v_disp,
             "ater_entidade": ae, "ater_cet": acet, "ater_tecnico": atec, "ater_registro": areg,
@@ -1528,20 +1655,20 @@ elif aba_id == "projeto":
             d["valor_sib_investimentos"] = sug["total_sib_sugerido"]
         if d.get("id"):
             salvar_dossie_db(d, silencioso=True)
+        resetar_forms_visuais()
         st.rerun()
 
     if d.get("projeto_sib_itens"):
         with st.expander(f"🛠️ Itens Detalhados do SIB ({len(d['projeto_sib_itens'])} itens)", expanded=False):
             st.dataframe(pd.DataFrame(d["projeto_sib_itens"]), use_container_width=True, hide_index=True)
 
-    # 4. Resultado da Viabilidade + Fluxo de Caixa 10 Anos
     pt_live = calcular_projeto_tecnico(d, PARAMS_PNCF_ATUAL)
     fl = avaliar_enquadramento_pncf(d, docs_atuais, PARAMS_PNCF_ATUAL)["resumo_financeiro"]
 
     st.divider()
     if pt_live["status_viabilidade"] == "VIÁVEL ECONOMICAMENTE":
         st.success(f"✅ **PROJETO TÉCNICO: {pt_live['status_viabilidade']}** — ICD Médio: **{pt_live['icd_medio']:.2f}x**")
-    elif "AJUSTADA" in pt_live["status_viabilidade"]:
+    elif "AJUSTADA" in pt_live["status_viabilidade"] or "PENDENTE" in pt_live["status_viabilidade"]:
         st.warning(f"⚠️ **PROJETO TÉCNICO: {pt_live['status_viabilidade']}** — ICD Médio: **{pt_live['icd_medio']:.2f}x**")
     else:
         st.error(f"⛔ **PROJETO TÉCNICO: {pt_live['status_viabilidade']}** — ICD Médio: **{pt_live['icd_medio']:.2f}x**")
@@ -1553,7 +1680,7 @@ elif aba_id == "projeto":
     km4.metric("ICD Médio (Amort.)", f"{pt_live['icd_medio']:.2f}x", f"Carência: {pt_live['anos_carencia']} ano(s)")
 
     df_fc = pd.DataFrame(pt_live["fluxo_10_anos"])
-    if not df_fc.empty:
+    if not df_fc.empty and pt_live["totais_plenos"]["receita_bruta"] > 0:
         df_chart = df_fc.set_index("ano")[["receita_bruta", "custo_operacional", "parcela_pncf_bonus", "saldo_liquido"]]
         df_chart.columns = ["Receita Bruta", "Custo Operacional", "Parcela PNCF", "Saldo Líquido"]
         st.bar_chart(df_chart, height=250)
@@ -1561,7 +1688,6 @@ elif aba_id == "projeto":
             st.dataframe(df_fc, use_container_width=True, hide_index=True)
             st.dataframe(pd.DataFrame(pt_live["cronograma_pat"]), use_container_width=True, hide_index=True)
 
-    # Geração SOB DEMANDA (nunca gera PDF/Excel sem o usuário clicar!)
     ex1, ex2, ex3 = st.columns(3)
     if ex1.button("🤖 Redigir Justificativa Agronômica IA", use_container_width=True):
         with st.spinner("🤖 Redigindo justificativa..."):
@@ -1602,7 +1728,7 @@ elif aba_id == "geo":
     st.subheader("🗺️ Georreferenciamento do Imóvel Rural (CAR ZIP, KML, Mapa & SIRGAS 2000)")
     g1, g2 = st.columns(2)
     with g1:
-        up_car = st.file_uploader("📥 Importar ZIP do CAR (Shapefile SICAR)", type=["zip"], key="up_car_v3")
+        up_car = st.file_uploader("📥 Importar ZIP do CAR (Shapefile SICAR)", type=["zip"], key="up_car_v4")
         if up_car and st.button("🔄 Importar CAR e Preencher Uso do Solo", type="primary"):
             camadas = importar_todas_camadas_car_zip(up_car.name, up_car.getvalue())
             if camadas:
@@ -1619,11 +1745,12 @@ elif aba_id == "geo":
                     d["uso_solo_app_ha"] = round(sum(float(c.get("area_ha") or 0) for c in apps), 2)
                 if d.get("id"):
                     salvar_dossie_db(d, silencioso=True)
+                resetar_forms_visuais()
                 st.success(f"✅ {len(camadas)} camada(s) importada(s) e Uso do Solo atualizado!")
                 st.rerun()
     with g2:
-        with st.form("form_busca_geo_v3", enter_to_submit=True):
-            busca_loc = st.text_input("🔎 Centralizar Mapa por Município / Coordenada", value=f"{d.get('imovel_municipio', '')}, {d.get('imovel_uf', 'MG')}")
+        with st.form("form_busca_geo_v4", enter_to_submit=True):
+            busca_loc = st.text_input("🔎 Centralizar Mapa por Município / Coordenada", value=f"{d.get('imovel_municipio', '')}, {d.get('imovel_uf', 'MG')}".strip(", "))
             if st.form_submit_button("📍 Buscar Coordenada"):
                 res_loc = buscar_coordenada_local_online(busca_loc)
                 if res_loc:
@@ -1649,7 +1776,7 @@ elif aba_id == "geo":
                 folium.Polygon(locations=pts_g, color="#16A34A", fill=True, fill_opacity=0.25, tooltip=f"{gl.get('nome', 'Gleba')} ({gl.get('area_ha', 0):.2f} ha)").add_to(m)
         FoliumDraw(export=False, draw_options={"polygon": True, "polyline": False, "rectangle": True, "circle": False, "marker": False, "circlemarker": False}).add_to(m)
         FoliumMeasure().add_to(m)
-        out_map = st_folium(m, height=410, width=None, key="mapa_pncf_v3")
+        out_map = st_folium(m, height=410, width=None, key="mapa_pncf_v4")
         if out_map and out_map.get("last_active_drawing"):
             tipo_g, coords_g = extrair_geometria_desenho_folium(out_map["last_active_drawing"])
             if tipo_g == "Polígono" and coords_g and st.button("➕ Salvar Polígono Desenhado", type="primary"):
@@ -1685,7 +1812,7 @@ elif aba_id == "geo":
 
 
 # ============================================================================
-# ABA 5: 8 PDFs P&B REGULARIZE, EXCEL & PACOTE ZIP OBTER CRÉDITO (SOB DEMANDA)
+# ABA 5: 8 PDFs P&B REGULARIZE, EXCEL & PACOTE ZIP OBTER CRÉDITO
 # ============================================================================
 elif aba_id == "pdfs":
     st.subheader("🖨️ Impressão de PDFs Oficiais (100% P&B com Marca d'Água) & Pacote Gov.br")
@@ -1715,7 +1842,7 @@ elif aba_id == "pdfs":
 
 
 # ============================================================================
-# ABA 6: HISTÓRICO & CARTEIRA DE DOSSIÊS (COM CACHE)
+# ABA 6: HISTÓRICO & CARTEIRA DE DOSSIÊS
 # ============================================================================
 elif aba_id == "historico":
     st.subheader("🗂️ Carteira de Dossiês PNCF")
@@ -1754,6 +1881,7 @@ elif aba_id == "historico":
                 carregado = carregar_dossie_db(opcs[sel])
                 if carregado:
                     st.session_state["dossie_atual"] = carregado
+                    resetar_forms_visuais()
                     for k_tmp in ("_pdf_pronto", "_xlsx_pronto", "_zip_pronto", "_pt_pdf_bytes", "_pt_xlsx_bytes"):
                         st.session_state.pop(k_tmp, None)
                     st.session_state["_aba_id"] = "cadastro"
@@ -1770,24 +1898,25 @@ elif aba_id == "historico":
                 registrar_auditoria("EXCLUIR_DOSSIE_PNCF", f"ID {did_del}")
                 if d.get("id") == did_del:
                     st.session_state["dossie_atual"] = dossie_vazio()
+                    resetar_forms_visuais()
                 st.rerun()
             if st.session_state.get("_hist_xlsx"):
                 st.download_button("⬇️ Baixar Excel da Carteira", data=st.session_state["_hist_xlsx"], file_name="carteira_pncf_regularize.xlsx")
 
 
 # ============================================================================
-# ABA 7: ADMINISTRAÇÃO (USUÁRIOS + CONFIGURAÇÕES DO SISTEMA)
+# ABA 7: ADMINISTRAÇÃO (USUÁRIOS + CONFIGURAÇÕES INICIAIS)
 # ============================================================================
 elif aba_id == "admin" and (tem_permissao("gerenciar_usuarios") or eh_master):
-    st.subheader("⚙️ Administração & Configurações do Sistema PNCF")
-    tabs_adm = ["🔐 Usuários"] + (["🏢 Empresa & CET", "📐 Tetos PNCF", "📜 Auditoria"] if eh_master else [])
+    st.subheader("⚙️ Administração & Configurações Iniciais do Sistema PNCF")
+    tabs_adm = ["🔐 Usuários"] + (["🏢 Empresa, Unidade & CET", "📐 Tetos PNCF", "📜 Auditoria"] if eh_master else [])
     t_obj = st.tabs(tabs_adm)
 
     with t_obj[0]:
         with engine.connect() as conn:
             usrs = conn.execute(text("SELECT email, nome, perfil, sede_unidade, ativo, ultimo_acesso FROM pncf_usuarios ORDER BY email")).fetchall()
         st.dataframe(pd.DataFrame(usrs, columns=["E-mail", "Nome", "Perfil", "Unidade", "Ativo", "Último Acesso"]), use_container_width=True, hide_index=True)
-        with st.form("form_usr_v3", enter_to_submit=False):
+        with st.form("form_usr_v4", enter_to_submit=False):
             u1, u2, u3, u4 = st.columns(4)
             u_email = u1.text_input("E-mail *").strip().lower()
             u_nome = u2.text_input("Nome Completo *")
@@ -1811,27 +1940,33 @@ elif aba_id == "admin" and (tem_permissao("gerenciar_usuarios") or eh_master):
 
     if eh_master:
         with t_obj[1]:
-            with st.form("form_emp_v3", enter_to_submit=False):
+            with st.form("form_emp_v4", enter_to_submit=False):
                 e1, e2 = st.columns(2)
                 nf = e1.text_input("Nome Fantasia", value=EMPRESA_ATUAL.get("nome_fantasia", ""))
                 rs = e2.text_input("Razão Social", value=EMPRESA_ATUAL.get("razao_social", ""))
-                e3, e4 = st.columns(2)
+                e3, e4, e5 = st.columns(3)
                 cnpj = e3.text_input("CNPJ", value=EMPRESA_ATUAL.get("cnpj", ""))
                 tels = e4.text_input("Telefones", value=EMPRESA_ATUAL.get("telefones", ""))
+                sedes_l = list(SEDES_REGULARIZE.keys())
+                sede_pad = e5.selectbox("Unidade Padrão Novos Dossiês", sedes_l, index=sedes_l.index(EMPRESA_ATUAL.get("sede_padrao", sedes_l[1])) if EMPRESA_ATUAL.get("sede_padrao") in sedes_l else 1)
                 endc = st.text_input("Endereço Completo", value=EMPRESA_ATUAL.get("endereco_completo", ""))
-                e5, e6, e7 = st.columns(3)
-                cet = e5.text_input("Registro CET Padrão", value=EMPRESA_ATUAL.get("registro_cet", ""))
-                rt = e6.text_input("Responsável Técnico Padrão", value=EMPRESA_ATUAL.get("responsavel_tecnico_padrao", ""))
-                cr = e7.text_input("CREA / CFTA Padrão", value=EMPRESA_ATUAL.get("crea_cfta_padrao", ""))
-                if st.form_submit_button("💾 Salvar Dados da Empresa", type="primary"):
+                e6, e7, e8 = st.columns(3)
+                cet = e6.text_input("Registro CET Padrão", value=EMPRESA_ATUAL.get("registro_cet", ""))
+                rt = e7.text_input("Responsável Técnico Padrão", value=EMPRESA_ATUAL.get("responsavel_tecnico_padrao", ""))
+                cr = e8.text_input("CREA / CFTA Padrão", value=EMPRESA_ATUAL.get("crea_cfta_padrao", ""))
+                if st.form_submit_button("💾 Salvar Configurações da Empresa", type="primary"):
                     novo_emp = dict(EMPRESA_ATUAL)
-                    novo_emp.update({"nome_fantasia": nf, "razao_social": rs, "cnpj": cnpj, "telefones": tels, "endereco_completo": endc, "registro_cet": cet, "responsavel_tecnico_padrao": rt, "crea_cfta_padrao": cr})
+                    novo_emp.update({
+                        "nome_fantasia": nf, "razao_social": rs, "cnpj": cnpj, "telefones": tels,
+                        "sede_padrao": sede_pad, "endereco_completo": endc,
+                        "registro_cet": cet, "responsavel_tecnico_padrao": rt, "crea_cfta_padrao": cr,
+                    })
                     salvar_config_sistema("empresa", novo_emp, "ATUALIZAR_EMPRESA")
-                    st.success("Atualizado!")
+                    st.success("Configurações atualizadas!")
                     st.rerun()
 
         with t_obj[2]:
-            with st.form("form_par_v3", enter_to_submit=False):
+            with st.form("form_par_v4", enter_to_submit=False):
                 p1, p2, p3 = st.columns(3)
                 teto_f = p1.number_input("Teto Financiamento PNCF (R$)", value=float(PARAMS_PNCF_ATUAL["teto_financiamento"]), step=1000.0, format="%.2f")
                 teto_a = p2.number_input("Teto ATER Total (R$)", value=float(PARAMS_PNCF_ATUAL["ater_teto_total"]), step=500.0, format="%.2f")
