@@ -1,63 +1,429 @@
 # ============================================================================
-# ARQUIVO: config.py (Versão 46.0 — Regularize Assessoria Rural)
+# ARQUIVO: config.py (Versão 2.0 PNCF — Regularize Assessoria Rural)
 # O QUE ESTE ARQUIVO FAZ:
-#   Centraliza TODAS as configurações da Regularize Assessoria Rural com
-#   todas as listas selecionáveis organizadas em ORDEM ALFABÉTICA (A–Z, PT-BR):
-#   - Dados da empresa (CNPJ, endereço, telefones, agência)
-#   - Faixas de honorários e descontos da Ordem de Serviço
-#   - Carências (Não, SIM 1 ano, 2 anos e 3 anos)
-#   - Principais culturas de Minas Gerais (A–Z)
-#   - Linhas de crédito, itens financiáveis por linha e descrições completas (A–Z)
-#   - Municípios de bancos/cooperativas num raio de 150 km de Divino - MG (A–Z)
-#   - Administradores Master e perfis de autorização (A–Z)
+#   Centraliza TODAS as configurações do Sistema Ágil de Cadastro, Análise e
+#   Montagem de Projeto Técnico do Programa Nacional de Crédito Fundiário
+#   (PNCF / Terra Brasil — MDA 2026), baseado na arquitetura Regularize v47.
 # ============================================================================
 
-# ============================================================================
-# 1. DADOS DA EMPRESA (APARECEM NOS DOCUMENTOS E PDFs IMPRESSOS)
-# ============================================================================
 EMPRESA = {
     'nome_fantasia': 'Regularize Assessoria Rural',
     'razao_social': 'Regularize Assessoria Rural Ltda.',
     'cnpj': '32.916.668/0001-70',
     'endereco_completo': 'Rua Marinho Carlos de Souza, 199, loja 1, Centro, Divino/MG',
-    'telefones': '(32) 99911-6790 / 99970-1414',
-    'email': 'regularizeassessoriarural@gmail.com',
-    'cidade_padrao': 'Divino',
+    'telefones': '(35) 99911-4482 / (32) 99911-6790',
+    'email': 'regularizesulmg@gmail.com',
+    'email_matriz': 'regularizeassessoriarural@gmail.com',
+    'cidade_padrao': 'Poços de Caldas',
     'uf_padrao': 'MG',
-    'sicoob_singular': '3118',
-    'sicoob_cooperativa': 'SICOOB CREDISUDESTE',
-    'cresol_cooperativa': 'CRESOL ZONA DA MATA',
-    'caixa_cod_agencia': '4401',
-    'caixa_nome_agencia': 'Divino',
+    'registro_cet': '',
+    'responsavel_tecnico_padrao': '',
+    'crea_cfta_padrao': '',
 }
 
-# ============================================================================
-# 2. FAIXAS DE HONORÁRIOS DA ORDEM DE SERVIÇO (ORDEM ALFABÉTICA)
-# ============================================================================
-TAXA_HONORARIO_CHEIA = 0.02  # 2,00% (valor cheio padrão)
-
-FAIXAS_HONORARIOS = {
-    3: {'rotulo': 'Desconto de 0,20% — Taxa final 1,80%', 'percentual': 0.018, 'desconto_pct': 0.002},
-    4: {'rotulo': 'Desconto de 0,50% — Taxa final 1,50%', 'percentual': 0.015, 'desconto_pct': 0.005},
-    5: {'rotulo': 'Desconto de 0,75% — Taxa final 1,25%', 'percentual': 0.0125, 'desconto_pct': 0.0075},
-    6: {'rotulo': 'Desconto de 1,00% — Taxa final 1,00%', 'percentual': 0.01, 'desconto_pct': 0.01},
-    1: {'rotulo': 'Isento — Desconto de 2,00% (Taxa final 0,00%)', 'percentual': 0.0, 'desconto_pct': 0.02},
-    2: {'rotulo': 'Sem desconto — 2,00% (Valor Cheio)', 'percentual': 0.02, 'desconto_pct': 0.0},
-}
-
-# ============================================================================
-# 3. OPÇÕES DE CARÊNCIA (ORDEM ALFABÉTICA)
-# ============================================================================
-CARENCIAS_PADRAO = [
-    'Não',
-    'SIM (1 ano)',
-    'SIM (2 anos)',
-    'SIM (3 anos)',
+ADMIN_MASTER_EMAILS = [
+    'regularizesulmg@gmail.com',
 ]
 
+ADMIN_EMAILS_PADRAO = list(ADMIN_MASTER_EMAILS)
+
+SEDES_REGULARIZE = {
+    'MATRIZ — DIVINO (MG)': {
+        'rotulo': 'Matriz — Divino (MG)',
+        'cidade_padrao': 'Divino',
+        'uf': 'MG',
+        'raio_km': 150,
+    },
+    'POÇOS DE CALDAS (MG)': {
+        'rotulo': 'Poços de Caldas (MG)',
+        'cidade_padrao': 'Poços de Caldas',
+        'uf': 'MG',
+        'raio_km': 100,
+    },
+    'VARGINHA (MG)': {
+        'rotulo': 'Varginha (MG)',
+        'cidade_padrao': 'Varginha',
+        'uf': 'MG',
+        'raio_km': 100,
+    },
+}
+
 # ============================================================================
-# 4. PRINCIPAIS CULTURAS E ATIVIDADES DE MINAS GERAIS (ORDEM ALFABÉTICA A–Z)
+# 1. REGRAS OFICIAIS DO PNCF (TERRA BRASIL — MDA / CONDIÇÕES VIGENTES 2026)
 # ============================================================================
+PARAMETROS_PNCF_2026 = {
+    'teto_financiamento': 306044.77,
+    'prazo_max_anos': 25,
+    'carencia_max_meses': 36,
+    'sib_min_pct': 10.0,
+    'sib_max_pct': 50.0,
+    'ater_teto_total': 20500.00,
+    'ater_teto_projeto': 7000.00,
+    'ater_teto_pat_5anos': 12500.00,
+    'fmp_minima_padrao_ha': 2.0,
+    'experiencia_min_anos': 5.0,
+    'experiencia_janela_anos': 15,
+    'experiencia_jovem_16_19_anos': 2.0,
+    'cadunico_validade_dias': 730,
+    'reserva_legal_min_pct_mg': 20.0,
+}
+
+LINHAS_PNCF_2026 = {
+    'PNCF Social': {
+        'nome_completo': 'PNCF Social (Combate à Pobreza Rural)',
+        'renda_max': 30359.63,
+        'patrimonio_max': 70000.00,
+        'juros_aa': 0.5,
+        'bonus_adimplencia_pct': 40.0,
+        'abrangencia': 'Região Norte e municípios da área da SUDENE',
+        'exige_norte_ou_sudene': True,
+        'cadunico_obrigatorio': True,
+        'idade_min': 16,
+        'idade_max': 70,
+        'observacao': 'Famílias inscritas no CadÚnico (validade 2 anos) na Região Norte e área da SUDENE.',
+    },
+    'PNCF Jovem': {
+        'nome_completo': 'PNCF Jovem (Terra da Juventude)',
+        'renda_max': 60719.26,
+        'patrimonio_max': 140000.00,
+        'juros_aa': 0.5,
+        'bonus_adimplencia_pct': 40.0,
+        'abrangencia': 'Todo o território nacional',
+        'exige_norte_ou_sudene': False,
+        'cadunico_obrigatorio': False,
+        'idade_min': 16,
+        'idade_max': 29,
+        'observacao': 'Jovens de 16 a 29 anos e 11 meses (16-17 exige emancipação; 16-19 exige 2 anos na agricultura familiar ou escola técnica/CEFFA).',
+    },
+    'PNCF Mais': {
+        'nome_completo': 'PNCF Mais (Agricultura Familiar Nacional)',
+        'renda_max': 60719.26,
+        'patrimonio_max': 140000.00,
+        'juros_aa': 2.5,
+        'bonus_adimplencia_pct': 20.0,
+        'abrangencia': 'Todo o território nacional',
+        'exige_norte_ou_sudene': False,
+        'cadunico_obrigatorio': False,
+        'idade_min': 16,
+        'idade_max': 70,
+        'observacao': 'Abrangência nacional para trabalhadores rurais e agricultores familiares sem terra ou com área insuficiente.',
+    },
+    'PNCF Empreendedor': {
+        'nome_completo': 'PNCF Empreendedor',
+        'renda_max': 327785.79,
+        'patrimonio_max': 500000.00,
+        'juros_aa': 4.0,
+        'bonus_adimplencia_pct': 0.0,
+        'abrangencia': 'Todo o território nacional',
+        'exige_norte_ou_sudene': False,
+        'cadunico_obrigatorio': False,
+        'idade_min': 16,
+        'idade_max': 70,
+        'observacao': 'Abrangência nacional com maior limite de renda/patrimônio; sem bônus de adimplência.',
+    },
+}
+
+ETAPAS_TRAMITACAO_PNCF = [
+    '01. Pré-Enquadramento & Triagem Inicial',
+    '02. Escolha & Avaliação Preliminar do Imóvel',
+    '03. Organização & Validação Documental',
+    '04. Elaboração do Projeto Técnico (SAT + SIB + PAT)',
+    '05. Protocolo Digital — Gov.br (Obter Crédito Fundiário)',
+    '06. Análise Estadual (UTE) & Vistoria',
+    '07. Análise Federal (MDA / DGFUND)',
+    '08. Análise Financeira & Contratação no Agente Financeiro',
+    '09. Registro em Cartório, Garantia & Implantação ATER (5 anos)',
+]
+
+STATUS_DOSSIE_OPCOES = [
+    'EM TRIAGEM',
+    'PENDENTE DOCUMENTAÇÃO',
+    'APTO PARA PROTOCOLO',
+    'PROTOCOLADO (UTE/MDA)',
+    'EM DILIGÊNCIA / EXIGÊNCIA',
+    'APROVADO / EM CONTRATAÇÃO',
+    'CONTRATADO / FINALIZADO',
+    'INAPTO / ARQUIVADO',
+]
+
+AGENTES_FINANCEIROS_PNCF = [
+    'BANCO DO BRASIL',
+    'BANCO DO NORDESTE (BNB)',
+    'BANCO DA AMAZÔNIA (BASA)',
+    'CAIXA ECONÔMICA FEDERAL',
+    'CRESOL',
+    'SICOOB',
+    'SICREDI',
+    'OUTRO AGENTE CREDENCIADO',
+]
+
+ESTADOS_CIVIS = [
+    'Solteiro(a)',
+    'Casado(a)',
+    'União Estável',
+    'Divorciado(a)',
+    'Viúvo(a)',
+    'Separado(a) Judicialmente',
+]
+
+ESTADOS_NORTE = {'AC', 'AP', 'AM', 'PA', 'RO', 'RR', 'TO'}
+
+MUNICIPIOS_SUDENE_MG = {
+    'AGUA BOA', 'AGUAS VERMELHAS', 'ALMENARA', 'ANGELANDIA', 'ARACUAI', 'ARICANDUVA',
+    'ATALEIA', 'AUGUSTO DE LIMA', 'BANDEIRA', 'BERILO', 'BERIZAL', 'BOCAIUVA',
+    'BONITO DE MINAS', 'BOTUMIRIM', 'BRASILIA DE MINAS', 'BUENOPOLIS', 'BURITIZEIRO',
+    'CACHOEIRA DE PAJE', 'CAMPO AZUL', 'CAPELINHA', 'CAPITAO ENEAS', 'CARAI', 'CARBONITA',
+    'CARLOS CHAGAS', 'CATUJI', 'CATUTI', 'CHAPADA DO NORTE', 'CHAPADA GAUCHA',
+    'CLARO DOS POCOES', 'COMERCINHO', 'CONEGO MARINHO', 'CORACAO DE JESUS', 'CORONEL MURTA',
+    'COUTO DE MAGALHAES DE MINAS', 'CRISOLITA', 'CRISTALIA', 'CURRAL DE DENTRO', 'DATAS',
+    'DIAMANTINA', 'DIVISA ALEGRE', 'DIVISOPOLIS', 'ENGENHEIRO NAVARRO', 'ESPINOSA',
+    'FELICIO DOS SANTOS', 'FELISBURGO', 'FELIXLANDIA', 'FRANCISCO BADARO', 'FRANCISCO DUMONT',
+    'FRANCISCO SA', 'FRANCISCOPOLIS', 'FRUTA DE LEITE', 'GAMELEIRAS', 'GLAUCILANDIA',
+    'GOUVEIA', 'GRAO MOGOL', 'GUARACIAMA', 'IBIAI', 'IBIRACATU', 'ICARAI DE MINAS',
+    'INDAIABIRA', 'ITACAMBIRA', 'ITACARAMBI', 'ITAIPE', 'ITAMARANDIBA', 'ITAOBIM',
+    'ITINGA', 'JACINTO', 'JAIBA', 'JAMPRUCA', 'JANAUBA', 'JANUARIA', 'JAPONVAR',
+    'JEQUITAI', 'JEQUITINHONHA', 'JOAIMA', 'JOAQUIM FELICIO', 'JORDANIA', 'JOSE GONCALVES DE MINAS',
+    'JOSE RAYDAN', 'JOSENOPOLIS', 'JURAMENTO', 'JUVENILIA', 'LADAINHA', 'LAGOA DOS PATOS',
+    'LASSANCE', 'LEME DO PRADO', 'LONTRA', 'LUISLANDIA', 'MACHACALIS', 'MALACACHETA',
+    'MANGA', 'MATIAS CARDOSO', 'MATO VERDE', 'MEDINA', 'MINAS NOVAS', 'MIRABELA',
+    'MIRAVANIA', 'MONJOLOS', 'MONTALVANIA', 'MONTE AZUL', 'MONTE FORMOSO', 'MONTES CLAROS',
+    'NANUQUE', 'NINHEIRA', 'NOVA PORTEIRINHA', 'NOVO CRUZEIRO', 'NOVO ORIENTE DE MINAS',
+    'NOVORIZONTE', 'OLHOS D AGUA', 'OURO VERDE DE MINAS', 'PADRE CARVALHO', 'PADRE PARAISO',
+    'PAI PEDRO', 'PALMOPOLIS', 'PATIS', 'PAVAO', 'PEDRA AZUL', 'PEDRAS DE MARIA DA CRUZ',
+    'PINTOPOLIS', 'PIRAPORA', 'PONTO CHIQUE', 'PONTO DOS VOLANTES', 'PORTEIRINHA',
+    'POTE', 'PRESIDENTE JUSCELINO', 'PRESIDENTE KUBITSCHEK', 'RIACHO DOS MACHADOS',
+    'RIO DO PRADO', 'RIO PARDO DE MINAS', 'RUBELITA', 'RUBIM', 'SALINAS', 'SALTO DA DIVISA',
+    'SANTA CRUZ DE SALINAS', 'SANTA FE DE MINAS', 'SANTA HELENA DE MINAS', 'SANTA MARIA DO SUACUI',
+    'SANTO ANTONIO DO JACINTO', 'SANTO ANTONIO DO RETIRO', 'SAO FRANCISCO', 'SAO GONCALO DO RIO PRETO',
+    'SAO JOAO DA LAGOA', 'SAO JOAO DA PONTE', 'SAO JOAO DAS MISSOES', 'SAO JOAO DO PACUI',
+    'SAO JOAO DO PARAISO', 'SAO JOSE DA SAFIRA', 'SAO JOSE DO DIVINO', 'SAO ROMAO',
+    'SAO SEBASTIAO DO MARANHAO', 'SENADOR MODESTINO GONCALVES', 'SERRA DOS AIMORES',
+    'SERRANOPOLIS DE MINAS', 'SERRO', 'SETUBINHA', 'TAIOBEIRAS', 'TEOFILO OTONI',
+    'TURMALINA', 'UBAI', 'UMBURATIBA', 'URUCUIA', 'VARGEM GRANDE DO RIO PARDO',
+    'VARZELANDIA', 'VERDELANDIA', 'VEREDINHA', 'VIRGEM DA LAPA',
+}
+
+# ============================================================================
+# 2. CATÁLOGO OFICIAL DE DOCUMENTOS PNCF (4 GRUPOS — 33 DOCUMENTOS)
+# ============================================================================
+GRUPOS_DOCS_PNCF = {
+    'BENEFICIARIO': '1. Beneficiário (Titular e Cônjuge)',
+    'VENDEDOR': '2. Vendedor (PF ou PJ)',
+    'IMOVEL': '3. Imóvel Rural (Registro, Fiscal e Ambiental)',
+    'PROJETO_ATER_UTE': '4. Projeto Técnico, ATER, CMDRS & UTE',
+}
+
+CATALOGO_DOCS_PNCF = {
+    # GRUPO 1: BENEFICIÁRIO
+    'RG e CPF do Beneficiário (e Cônjuge)': {
+        'grupo': 'BENEFICIARIO', 'ordem': 1, 'obrigatorio': True, 'condicao': 'sempre', 'validade_dias': None,
+        'dica': 'Conferir legibilidade, data de nascimento (18-70 geral; 16-29 Jovem; 16-17 exige emancipação) e CPF regular.',
+    },
+    'Comprovante de Estado Civil (Nascimento/Casamento/União Estável/Divórcio)': {
+        'grupo': 'BENEFICIARIO', 'ordem': 2, 'obrigatorio': True, 'condicao': 'sempre', 'validade_dias': None,
+        'dica': 'Se casado ou união estável, exige documentação completa do cônjuge/companheiro(a).',
+    },
+    'Comprovante de Residência Atualizado': {
+        'grupo': 'BENEFICIARIO', 'ordem': 3, 'obrigatorio': True, 'condicao': 'sempre', 'validade_dias': 90,
+        'dica': 'Conta recente (até 90 dias) ou declaração de residência rural.',
+    },
+    'Extrato CNIS — Vínculos e Remunerações (Gov.br — Titular e Cônjuge)': {
+        'grupo': 'BENEFICIARIO', 'ordem': 4, 'obrigatorio': True, 'condicao': 'sempre', 'validade_dias': 90,
+        'dica': 'Manual 2026 (item 7.11.2): se constar auxílio-doença no período de apuração da renda, exige documento do INSS atestando a doença.',
+    },
+    'Carteira de Trabalho — CTPS Digital ou Física (Titular e Cônjuge)': {
+        'grupo': 'BENEFICIARIO', 'ordem': 5, 'obrigatorio': True, 'condicao': 'sempre', 'validade_dias': None,
+        'dica': 'Verificação de renda, vínculos empregatícios e experiência rural.',
+    },
+    'Certidão de Quitação Eleitoral — TRE (Titular e Cônjuge)': {
+        'grupo': 'BENEFICIARIO', 'ordem': 6, 'obrigatorio': True, 'condicao': 'sempre', 'validade_dias': 180,
+        'dica': 'Emitida pelo TSE/TRE (titular e cônjuge).',
+    },
+    'Comprovante do CadÚnico (Obrigatório PNCF Social)': {
+        'grupo': 'BENEFICIARIO', 'ordem': 7, 'obrigatorio': False, 'condicao': 'social_only', 'validade_dias': 730,
+        'dica': 'Obrigatório para PNCF Social (cadunico.dataprev.gov.br). Validade de 2 anos (Manual 2026 item 7.9).',
+    },
+    'Comprovação de Experiência Rural (STTR + Ficha de Filiação / EMATER / Notas / Contratos)': {
+        'grupo': 'BENEFICIARIO', 'ordem': 8, 'obrigatorio': True, 'condicao': 'sempre', 'validade_dias': None,
+        'dica': 'Mín. 5 anos nos últimos 15 anos (ou 2 anos para jovens 16-19). Declaração STTR exige ficha de filiação anexa.',
+    },
+    'Declaração e Comprovantes de Renda e Patrimônio (IRPF / Recibos / Declaração)': {
+        'grupo': 'BENEFICIARIO', 'ordem': 9, 'obrigatorio': True, 'condicao': 'sempre', 'validade_dias': 365,
+        'dica': 'Aferição da renda bruta familiar anual e patrimônio (casa de moradia e cota de herança excluídas).',
+    },
+    'Autodeclaração PNCF e Formulários Oficiais MDA': {
+        'grupo': 'BENEFICIARIO', 'ordem': 10, 'obrigatorio': True, 'condicao': 'sempre', 'validade_dias': 180,
+        'dica': 'Não ter sido beneficiário de reforma agrária/PNCF, não possuir área >= FMP e sem cargo público incompatível.',
+    },
+    'Declaração de Consulta ao SICOR / BACEN (Modelo MDA)': {
+        'grupo': 'BENEFICIARIO', 'ordem': 11, 'obrigatorio': True, 'condicao': 'sempre', 'validade_dias': 90,
+        'dica': 'Exigência explícita do Manual do Analista do PNCF 2026 no modelo oficial do MDA.',
+    },
+    'CAF / DAP Ativa (Opcional — Complementar)': {
+        'grupo': 'BENEFICIARIO', 'ordem': 12, 'obrigatorio': False, 'condicao': 'opcional', 'validade_dias': 730,
+        'dica': 'Opcional no PNCF, mas fortalece comprovação de agricultura familiar e experiência rural.',
+    },
+    'Comprovante de Conta / Atualização Cadastral no Agente Financeiro': {
+        'grupo': 'BENEFICIARIO', 'ordem': 13, 'obrigatorio': False, 'condicao': 'contratacao', 'validade_dias': 180,
+        'dica': 'Conta e cadastro atualizado no Banco do Brasil, BNB, BASA ou cooperativa habilitada.',
+    },
+    # GRUPO 2: VENDEDOR
+    'Declaração de Intenção de Venda Assinada pelo Vendedor (e Cônjuge)': {
+        'grupo': 'VENDEDOR', 'ordem': 1, 'obrigatorio': True, 'condicao': 'sempre', 'validade_dias': 180,
+        'dica': 'Identificação completa do imóvel, matrícula, área, valor negociado, validade e assinaturas.',
+    },
+    'RG e CPF do Vendedor e Cônjuge (ou Sócios/Representantes se PJ)': {
+        'grupo': 'VENDEDOR', 'ordem': 2, 'obrigatorio': True, 'condicao': 'sempre', 'validade_dias': None,
+        'dica': 'Titularidade deve coincidir exatamente com a matrícula do imóvel.',
+    },
+    'Comprovante de Estado Civil do Vendedor (PF) ou Contrato Social + CNPJ (PJ)': {
+        'grupo': 'VENDEDOR', 'ordem': 3, 'obrigatorio': True, 'condicao': 'sempre', 'validade_dias': None,
+        'dica': 'PF: certidão atualizada (inventário se espólio). PJ: contrato social consolidado + cartão CNPJ.',
+    },
+    'Comprovante de Residência / Endereço do Vendedor': {
+        'grupo': 'VENDEDOR', 'ordem': 4, 'obrigatorio': True, 'condicao': 'sempre', 'validade_dias': 90,
+        'dica': 'Define a comarca de emissão das certidões cíveis do vendedor.',
+    },
+    'CND Federal e Dívida Ativa da União do Vendedor (RFB/PGFN)': {
+        'grupo': 'VENDEDOR', 'ordem': 5, 'obrigatorio': True, 'condicao': 'sempre', 'validade_dias': 180,
+        'dica': 'Negativa ou Positiva com Efeitos de Negativa vigente.',
+    },
+    'Certidão de Regularidade do FGTS — CRF Caixa (Vendedor)': {
+        'grupo': 'VENDEDOR', 'ordem': 6, 'obrigatorio': False, 'condicao': 'pj_ou_empregador', 'validade_dias': 30,
+        'dica': 'Obrigatória para vendedor PJ ou PF empregador rural (validade 30 dias).',
+    },
+    'CND Estadual e Municipal do Vendedor': {
+        'grupo': 'VENDEDOR', 'ordem': 7, 'obrigatorio': False, 'condicao': 'pj_obrigatorio', 'validade_dias': 90,
+        'dica': 'Obrigatória para vendedor PJ e recomendada para PF.',
+    },
+    'Certidões Negativas de Ações Cíveis, Pessoais e Reipersecutórias (Vendedor e Cônjuge)': {
+        'grupo': 'VENDEDOR', 'ordem': 8, 'obrigatorio': True, 'condicao': 'sempre', 'validade_dias': 90,
+        'dica': 'Fórum do domicílio do vendedor E da comarca do imóvel (se diferentes).',
+    },
+    # GRUPO 3: IMÓVEL RURAL
+    'Matrícula Atualizada / Certidão de Inteiro Teor do Imóvel': {
+        'grupo': 'IMOVEL', 'ordem': 1, 'obrigatorio': True, 'condicao': 'sempre', 'validade_dias': 30,
+        'dica': 'Titularidade do vendedor, área >= FMP (mín. 2 ha) e verificar se não há cláusula impeditiva.',
+    },
+    'Certidão de Ônus Reais, Gravames e Ações Reais e Reipersecutórias': {
+        'grupo': 'IMOVEL', 'ordem': 2, 'obrigatorio': True, 'condicao': 'sempre', 'validade_dias': 30,
+        'dica': 'Imóvel livre de hipotecas, penhoras ou indisponibilidades impeditivas.',
+    },
+    'Certidão Vintenária (Cadeia Dominial de 20 Anos)': {
+        'grupo': 'IMOVEL', 'ordem': 3, 'obrigatorio': True, 'condicao': 'sempre', 'validade_dias': 90,
+        'dica': 'Cadeia dominial ininterrupta de 20 anos emitida pelo CRI.',
+    },
+    'CCIR Atualizado e Quitado (INCRA)': {
+        'grupo': 'IMOVEL', 'ordem': 4, 'obrigatorio': True, 'condicao': 'sempre', 'validade_dias': 365,
+        'dica': 'Manual 2026: verificar quitação da taxa cadastral, área e nome do vendedor.',
+    },
+    'Certidão de Regularidade Fiscal do Imóvel Rural (CND ITR / CIB)': {
+        'grupo': 'IMOVEL', 'ordem': 5, 'obrigatorio': True, 'condicao': 'sempre', 'validade_dias': 180,
+        'dica': 'Emitida pela RFB para o NIRF/CIB do imóvel dentro da validade.',
+    },
+    'CAR — Recibo de Inscrição E Demonstrativo de Situação': {
+        'grupo': 'IMOVEL', 'ordem': 6, 'obrigatorio': True, 'condicao': 'sempre', 'validade_dias': None,
+        'dica': 'Manual 2026 exige TANTO o Recibo quanto o Demonstrativo do CAR; checar status Ativo e Reserva Legal.',
+    },
+    'Relatório Agro Brasil + Sustentável (RASOE / Conformidade Ambiental)': {
+        'grupo': 'IMOVEL', 'ordem': 7, 'obrigatorio': False, 'condicao': 'recomendado', 'validade_dias': 90,
+        'dica': 'Checa alertas de desmatamento (Manual 2026 exige ASV se houver alerta) e embargos IBAMA/ICMBio.',
+    },
+    'Peças Técnicas Georreferenciadas (Planta + Memorial UTM SIRGAS 2000 + ART + SIGEF)': {
+        'grupo': 'IMOVEL', 'ordem': 8, 'obrigatorio': True, 'condicao': 'sempre', 'validade_dias': None,
+        'dica': 'Planta e memorial em coordenadas UTM / SIRGAS 2000 + ART do técnico (+ SIGEF quando exigido).',
+    },
+    'Laudo de Avaliação do Imóvel Rural + ART do Laudo': {
+        'grupo': 'IMOVEL', 'ordem': 9, 'obrigatorio': True, 'condicao': 'sempre', 'validade_dias': 180,
+        'dica': 'Comprova valor compatível com mercado / referencial regional de terras (PPR).',
+    },
+    # GRUPO 4: PROJETO TÉCNICO, ATER & UTE
+    'Projeto Técnico de Financiamento PNCF (SAT + SIB + Fluxo de Caixa) + ART/TRT': {
+        'grupo': 'PROJETO_ATER_UTE', 'ordem': 1, 'obrigatorio': True, 'condicao': 'sempre', 'validade_dias': None,
+        'dica': 'Demonstra uso do solo, culturas, viabilidade econômica, capacidade de pagamento e SIB entre 10% e 50%.',
+    },
+    'Certificado CET + Plano de Assistência Técnica (PAT 5 anos) + Contrato ATER': {
+        'grupo': 'PROJETO_ATER_UTE', 'ordem': 2, 'obrigatorio': True, 'condicao': 'sempre', 'validade_dias': None,
+        'dica': 'Entidade/técnico ativo no CET; ATER até R$ 20.500 (R$ 7.000 projeto + R$ 12.500 PAT — Res. nº 1/2025).',
+    },
+    'Parecer ou Ata do CMDRS (Conselho Municipal de Desenvolvimento Rural Sustentável)': {
+        'grupo': 'PROJETO_ATER_UTE', 'ordem': 3, 'obrigatorio': True, 'condicao': 'sempre', 'validade_dias': 180,
+        'dica': 'Aprovação/ciência do CMDRS do município do imóvel.',
+    },
+    'Comprovante de Protocolo Gov.br (Obter Crédito Fundiário) / PRONAF A': {
+        'grupo': 'PROJETO_ATER_UTE', 'ordem': 4, 'obrigatorio': False, 'condicao': 'protocolo', 'validade_dias': None,
+        'dica': 'Protocolo digital na plataforma Gov.br após conferência completa do dossiê.',
+    },
+}
+
+# ============================================================================
+# 3. PERFIS DE ACESSO E CONFIGURAÇÕES DO SISTEMA
+# ============================================================================
+CONFIG_SISTEMA_PADRAO = {
+    'auto_save_padrao': True,
+    'modo_manutencao': False,
+    'mensagem_manutencao': 'Sistema PNCF em manutenção programada pela administração.',
+    'aviso_equipe': '',
+    'restringir_dados_por_unidade': True,
+    'teto_financiamento': 306044.77,
+    'ater_teto_total': 20500.00,
+    'sib_min_pct': 10.0,
+    'sib_max_pct': 50.0,
+}
+
+PERMISSOES_DESCRICAO = {
+    'criar_editar_dossie': 'Criar e editar dossiês PNCF, beneficiários, imóveis e projeto técnico',
+    'analisar_documentos': 'Subir documentos, executar análise IA e alterar status de conferência',
+    'gerar_pdf_zip': 'Gerar PDFs P&B oficiais, Excel do Projeto Técnico e ZIP Obter Crédito',
+    'ver_historico_todos': 'Visualizar dossiês de toda a equipe da unidade no Histórico',
+    'excluir_dossie': 'Excluir dossiês cadastrados no banco de dados',
+    'exportar_excel': 'Exportar carteira de dossiês PNCF para Excel (.xlsx)',
+    'gerenciar_usuarios': 'Gerenciar usuários operacionais na Aba 6 (Admin)',
+}
+
+PERFIS_AUTORIZACAO = {
+    'ADMIN': {
+        'rotulo': 'Administrador Operacional (Todas as unidades e gestão de equipe)',
+        'permissoes': {k: True for k in PERMISSOES_DESCRICAO},
+    },
+    'SUPERVISOR': {
+        'rotulo': 'Supervisor / Coordenador Técnico ATER (Tudo na sua unidade)',
+        'permissoes': {
+            'criar_editar_dossie': True,
+            'analisar_documentos': True,
+            'gerar_pdf_zip': True,
+            'ver_historico_todos': True,
+            'excluir_dossie': False,
+            'exportar_excel': True,
+            'gerenciar_usuarios': False,
+        },
+    },
+    'ATENDENTE': {
+        'rotulo': 'Analista / Técnico PNCF (Cria dossiês, monta projetos, analisa docs e gera PDFs)',
+        'permissoes': {
+            'criar_editar_dossie': True,
+            'analisar_documentos': True,
+            'gerar_pdf_zip': True,
+            'ver_historico_todos': False,
+            'excluir_dossie': False,
+            'exportar_excel': False,
+            'gerenciar_usuarios': False,
+        },
+    },
+    'CONSULTA': {
+        'rotulo': 'Somente Consulta / Impressão',
+        'permissoes': {
+            'criar_editar_dossie': False,
+            'analisar_documentos': False,
+            'gerar_pdf_zip': True,
+            'ver_historico_todos': True,
+            'excluir_dossie': False,
+            'exportar_excel': False,
+            'gerenciar_usuarios': False,
+        },
+    },
+}
+
 CULTURAS_MG = [
     'ABACATE',
     'ALHO',
@@ -91,1344 +457,4 @@ CULTURAS_MG = [
     'TRIGO',
     'UVA',
     'OUTRA CULTURA / ATIVIDADE',
-]
-
-# ============================================================================
-# 5. LINHAS DE CRÉDITO, ITENS FINANCIÁVEIS E DESCRIÇÕES (ORDEM ALFABÉTICA A–Z)
-# ============================================================================
-GRUPOS_LINHAS_CREDITO_PADRAO = [
-    '1. PRONAF (Agricultura Familiar)',
-    '2. PRONAMP (Médio Produtor Rural)',
-    '3. CRÉDITO RURAL GERAL (Demais Produtores & Consórcio)',
-    '4. CONTRATOS RURAIS',
-    '5. REGULARIZAÇÃO RURAL (CAR & Cartão do Produtor)',
-]
-
-CATALOGO_SERVICOS = {
-    'CAR - CADASTRO AMBIENTAL RURAL': {
-        'linha': '5. REGULARIZAÇÃO RURAL (CAR & Cartão do Produtor)',
-        'descricao': 'Serviço de Regularização Ambiental — CAR: Orientação técnica, conferência de perímetros/matrículas e apoio completo na inscrição, retificação ou regularização do Cadastro Ambiental Rural (CAR) do imóvel, com base nos dados e documentos fornecidos pelo produtor.',
-        'itens': [
-            'INSCRIÇÃO DE CAR',
-            'REGULARIZAÇÃO AMBIENTAL (PRA / RESERVA LEGAL)',
-            'RETIFICAÇÃO / ATUALIZAÇÃO DE CAR',
-        ],
-    },
-    'CARTÃO DE PRODUTOR': {
-        'linha': '5. REGULARIZAÇÃO RURAL (CAR & Cartão do Produtor)',
-        'descricao': 'Serviço de Regularização Cadastral — Cartão de Produtor Rural: Apoio técnico na solicitação, renovação ou regularização do Cartão de Produtor Rural, incluindo conferência das informações cadastrais e organização dos documentos exigidos pelo órgão competente.',
-        'itens': [
-            'EMISSÃO DE CARTÃO DE PRODUTOR RURAL',
-            'RENOVAÇÃO / ATUALIZAÇÃO DE CARTÃO DE PRODUTOR',
-        ],
-    },
-    'CONSÓRCIO': {
-        'linha': '3. CRÉDITO RURAL GERAL (Demais Produtores & Consórcio)',
-        'descricao': 'Linha Consórcio Rural — Serviço de Estruturação de Proposta: Análise cadastral, simulação e organização das informações e documentos da operação vinculada a consórcio de máquinas, veículos, imóveis ou equipamentos, com encaminhamento da proposta à instituição responsável.',
-        'itens': [
-            'CONSÓRCIO DE CAMINHONETE / VEÍCULO',
-            'CONSÓRCIO DE ENERGIA SOLAR / EQUIPAMENTOS',
-            'CONSÓRCIO DE IMÓVEL RURAL / GALPÃO',
-            'CONSÓRCIO DE TRATOR / MÁQUINA AGRÍCOLA',
-        ],
-    },
-    'CONTRATO - ARRENDATÁRIO': {
-        'linha': '4. CONTRATOS RURAIS',
-        'descricao': 'Serviço de Contratos Rurais — Arrendamento Rural: Elaboração e organização de instrumento contratual de arrendamento rural, com qualificação das partes, identificação da área/matrícula, prazo, cultura e condições acordadas entre os envolvidos para fins de crédito rural.',
-        'itens': [
-            'ADITIVO / RENOVAÇÃO DE CONTRATO DE ARRENDAMENTO',
-            'ELABORAÇÃO DE CONTRATO DE ARRENDAMENTO RURAL',
-        ],
-    },
-    'CONTRATO - COMODATÁRIO': {
-        'linha': '4. CONTRATOS RURAIS',
-        'descricao': 'Serviço de Contratos Rurais — Comodato Rural: Elaboração e organização de contrato de comodato rural, com qualificação completa das partes, identificação do imóvel e condições de cessão gratuita informadas pelos envolvidos para instrução bancária.',
-        'itens': [
-            'ADITIVO / RENOVAÇÃO DE CONTRATO DE COMODATO',
-            'ELABORAÇÃO DE CONTRATO DE COMODATO RURAL',
-        ],
-    },
-    'CONTRATO - PARCERIA': {
-        'linha': '4. CONTRATOS RURAIS',
-        'descricao': 'Serviço de Contratos Rurais — Parceria Rural: Elaboração e organização de contrato de parceria agrícola ou pecuária, com qualificação das partes, identificação do imóvel, percentual de partilha e demais condições informadas pelos envolvidos.',
-        'itens': [
-            'ELABORAÇÃO DE CONTRATO DE PARCERIA AGRÍCOLA',
-            'ELABORAÇÃO DE CONTRATO DE PARCERIA PECUÁRIA',
-        ],
-    },
-    'CONTRATO - POSSEIRO': {
-        'linha': '4. CONTRATOS RURAIS',
-        'descricao': 'Serviço de Contratos Rurais — Posse / Cessão de Uso: Organização de instrumento contratual e declaração relacionada à posse e ao uso produtivo do imóvel rural, conforme documentos e condições informados pelas partes para instrução cadastral.',
-        'itens': [
-            'CONTRATO / DECLARAÇÃO DE POSSE RURAL',
-            'TERMO DE CESSÃO DE USO DE IMÓVEL RURAL',
-        ],
-    },
-    'CRÉDITO RURAL GERAL - CUSTEIO': {
-        'linha': '3. CRÉDITO RURAL GERAL (Demais Produtores & Consórcio)',
-        'descricao': 'Linha Crédito Rural Geral (Demais Produtores) — Serviço de Custeio: Elaboração técnica, levantamento produtivo e instrução de proposta de custeio agrícola ou pecuário com recursos obrigatórios ou livres, com conferência completa dos documentos e protocolo junto à instituição financeira.',
-        'itens': [
-            'CUSTEIO AGRÍCOLA (ADUBOS, DEFENSIVOS E COLHEITA)',
-            'CUSTEIO DE BENEFICIAMENTO DE SAFRA',
-            'CUSTEIO PECUÁRIO (RAÇÃO, SANIDADE E PASTAGEM)',
-        ],
-    },
-    'CRÉDITO RURAL GERAL - INVESTIMENTO': {
-        'linha': '3. CRÉDITO RURAL GERAL (Demais Produtores & Consórcio)',
-        'descricao': 'Linha Crédito Rural Geral (Demais Produtores) — Serviço de Investimento: Elaboração de projeto técnico e instrução documental de proposta de investimento rural com recursos controlados ou livres para aquisição de máquinas, benfeitorias, irrigação, energia solar ou implantação de lavouras.',
-        'itens': [
-            'AQUISIÇÃO DE MATRIZES E ANIMAIS',
-            'FORMAÇÃO / RENOVAÇÃO DE LAVOURAS',
-            'INFRAESTRUTURA RURAL / GALPÃO / TERREIRO',
-            'IRRIGAÇÃO E ENERGIA SOLAR',
-            'MÁQUINAS E EQUIPAMENTOS AGRÍCOLAS',
-        ],
-    },
-    'PRONAF - CUSTEIO AGRÍCOLA': {
-        'linha': '1. PRONAF (Agricultura Familiar)',
-        'descricao': 'Linha PRONAF — Serviço de Custeio Agrícola: Elaboração técnica, organização cadastral e instrução completa de proposta de crédito rural para custeio de lavoura no âmbito do PRONAF, abrangendo orçamento de insumos, adubação, defensivos, tratos culturais e colheita, com conferência documental e acompanhamento até a análise bancária.',
-        'itens': [
-            'COMBUSTÍVEL E ENERGIA PARA CUSTEIO',
-            'CUSTEIO ADUBOS E CORRETIVOS',
-            'CUSTEIO COLHEITA',
-            'CUSTEIO DEFENSIVOS E INSUMOS AGRÍCOLAS',
-            'CUSTEIO MANUTENÇÃO DE LAVOURA',
-            'CUSTEIO MÃO DE OBRA E SERVIÇOS AGRÍCOLAS',
-            'CUSTEIO SEMENTES E MUDAS',
-        ],
-    },
-    'PRONAF - CUSTEIO PECUÁRIO': {
-        'linha': '1. PRONAF (Agricultura Familiar)',
-        'descricao': 'Linha PRONAF — Serviço de Custeio Pecuário: Preparação, enquadramento e instrução técnica de proposta de custeio pecuário no âmbito do PRONAF, contemplando alimentação do rebanho, sanidade animal, manejo e manutenção de pastagens, com conferência de documentação e suporte junto à instituição financeira.',
-        'itens': [
-            'AQUISIÇÃO DE BEZERROS / ANIMAIS PARA RECRIA',
-            'CUSTEIO PRODUÇÃO LEITEIRA',
-            'INSEMINAÇÃO ARTIFICIAL E MANEJO REPRODUTIVO',
-            'MANUTENÇÃO DE PASTAGENS E SILAGEM',
-            'RAÇÃO, SAL MINERAL E SUPLEMENTAÇÃO',
-            'VACINAS E MEDICAMENTOS VETERINÁRIOS',
-        ],
-    },
-    'PRONAF - INVESTIMENTO (MAIS ALIMENTOS)': {
-        'linha': '1. PRONAF (Agricultura Familiar)',
-        'descricao': 'Linha PRONAF — Serviço de Investimento Rural (Mais Alimentos): Elaboração de projeto técnico e instrução de proposta de investimento no âmbito do PRONAF para modernização da propriedade familiar, abrangendo máquinas, benfeitorias, infraestrutura produtiva, formação de lavouras ou aquisição de matrizes, conforme orçamentos apresentados.',
-        'itens': [
-            'CAMINHONETE / VEÍCULO UTILITÁRIO',
-            'CERCA E BENFEITORIAS',
-            'CONSTRUÇÃO / REFORMA DE CASA RURAL',
-            'CONSTRUÇÃO DE GRANJA',
-            'CURRAL (CONSTRUÇÃO / REFORMA)',
-            'DRONE AGRÍCOLA',
-            'ENERGIA SOLAR (SISTEMA FOTOVOLTAICO)',
-            'GALPÃO / ARMAZÉM RURAL',
-            'IMPLEMENTOS AGRÍCOLAS',
-            'IRRIGAÇÃO',
-            'LAVADOR DE CAFÉ',
-            'LAVOURA - RECAPA / ESQUELETAMENTO',
-            'MATRIZES BOVINAS (LEITE / CORTE)',
-            'MOTOCICLETA RURAL',
-            'ORDENHADEIRA MECÂNICA',
-            'PLANTIO / FORMAÇÃO DE LAVOURA',
-            'PRÉ-LIMPEZA E BENEFICIAMENTO DE CAFÉ',
-            'PULVERIZADOR',
-            'SECADOR DE CAFÉ',
-            'TANQUE DE RESFRIAMENTO DE LEITE',
-            'TERREIRO DE CIMENTO',
-            'TRATOR AGRÍCOLA',
-        ],
-    },
-    'PRONAMP - COMERCIALIZAÇÃO': {
-        'linha': '2. PRONAMP (Médio Produtor Rural)',
-        'descricao': 'Linha PRONAMP — Serviço de Crédito de Comercialização: Preparação e instrução de proposta voltada à estocagem, garantia de preços e escoamento planejado da produção agropecuária, com conferência de estoques, documentação fiscal e encaminhamento ao banco.',
-        'itens': [
-            'DESCONTO DE DUPLICATA RURAL / NPR',
-            'ESTOCAGEM DE CAFÉ / GRÃOS (FEE)',
-            'GARANTIA DE PREÇO E ESCOAMENTO DA PRODUÇÃO',
-            'PRÉ-COMERCIALIZAÇÃO DE SAFRA',
-        ],
-    },
-    'PRONAMP - CPR': {
-        'linha': '2. PRONAMP (Médio Produtor Rural)',
-        'descricao': 'Linha CPR (Cédula de Produto Rural) — Serviço de Estruturação de CPR: Organização cadastral, conferência de garantias, cálculo de capacidade produtiva e instrução da operação de Cédula de Produto Rural (física ou financeira) para antecipação de receita e financiamento da safra.',
-        'itens': [
-            'ANTECIPAÇÃO DE RECEITA DE SAFRA',
-            'CAPITAL DE GIRO / CUSTEIO VIA CPR',
-            'CPR FINANCEIRA (LIQUIDAÇÃO EM DINHEIRO)',
-            'CPR FÍSICA (ENTREGA DE CAFÉ / GRÃOS)',
-        ],
-    },
-    'PRONAMP - CUSTEIO AGRÍCOLA': {
-        'linha': '2. PRONAMP (Médio Produtor Rural)',
-        'descricao': 'Linha PRONAMP — Serviço de Custeio Agrícola: Elaboração técnica e organização de proposta de crédito de custeio agrícola destinada ao médio produtor rural (PRONAMP), incluindo enquadramento de renda, orçamento da atividade financiada, conferência de documentos do imóvel e protocolo junto ao agente financeiro.',
-        'itens': [
-            'CUSTEIO ADUBOS E CORRETIVOS',
-            'CUSTEIO COLHEITA',
-            'CUSTEIO DEFENSIVOS E INSUMOS AGRÍCOLAS',
-            'CUSTEIO MANUTENÇÃO DE LAVOURA',
-            'CUSTEIO SEMENTES E MUDAS',
-            'CUSTEIO SILAGEM E FORRAGEM',
-            'SERVIÇOS MECANIZADOS DE CUSTEIO',
-        ],
-    },
-    'PRONAMP - CUSTEIO PECUÁRIO': {
-        'linha': '2. PRONAMP (Médio Produtor Rural)',
-        'descricao': 'Linha PRONAMP — Serviço de Custeio Pecuário: Preparação e instrução técnica de proposta de custeio pecuário na linha PRONAMP, com levantamento de rebanho, orçamento de nutrição, sanidade e pastagens, além da conferência documental necessária à aprovação bancária.',
-        'itens': [
-            'AQUISIÇÃO DE ANIMAIS PARA RECRIA / ENGORDA',
-            'CUSTEIO PECUÁRIA LEITEIRA',
-            'MANUTENÇÃO DE PASTAGENS',
-            'MEDICAMENTOS, VACINAS E SANIDADE ANIMAL',
-            'RAÇÃO, CONCENTRADO E SILAGEM',
-        ],
-    },
-    'PRONAMP - INDUSTRIALIZAÇÃO': {
-        'linha': '2. PRONAMP (Médio Produtor Rural)',
-        'descricao': 'Linha PRONAMP — Serviço de Crédito para Industrialização Rural: Organização técnica e documental de proposta para beneficiamento, agregação de valor e processamento agroindustrial na propriedade rural, conforme projeto, licenças e orçamentos apresentados.',
-        'itens': [
-            'AGROINDÚSTRIA / EQUIPAMENTOS DE PROCESSAMENTO',
-            'BENEFICIAMENTO E EMBALAGEM DE PRODUTOS RURAIS',
-            'CÂMARA FRIA E ARMAZENAGEM REFRIGERADA',
-            'LATICÍNIO / QUEIJARIA ARTESANAL',
-            'TORREFAÇÃO E MOAGEM DE CAFÉ',
-        ],
-    },
-    'PRONAMP - INOVAGRO': {
-        'linha': '2. PRONAMP (Médio Produtor Rural)',
-        'descricao': 'Linha INOVAGRO — Serviço de Inovação Tecnológica na Propriedade Rural: Preparação técnica e instrução de proposta vinculada ao INOVAGRO para incorporação de tecnologias de automação, agricultura de precisão, drones, energia renovável, genética animal e gestão moderna na propriedade rural.',
-        'itens': [
-            'AGRICULTURA DE PRECISÃO (GPS / PILOTO AUTOMÁTICO)',
-            'DRONE AGRÍCOLA / PULVERIZAÇÃO',
-            'ENERGIA SOLAR / BIODIGESTOR',
-            'ESTAÇÃO METEOROLÓGICA E SENSORES',
-            'ESTUFA AGRÍCOLA AUTOMATIZADA',
-            'MELHORAMENTO GENÉTICO / FIV',
-            'ORDENHA ROBOTIZADA / RESFRIAMENTO AUTOMATIZADO',
-            'SOFTWARE E AUTOMAÇÃO RURAL',
-        ],
-    },
-    'PRONAMP - INVESTIMENTO': {
-        'linha': '2. PRONAMP (Médio Produtor Rural)',
-        'descricao': 'Linha PRONAMP — Serviço de Investimento Rural: Elaboração de projeto técnico e instrução de proposta de investimento rural para médio produtor (PRONAMP), abrangendo infraestrutura produtiva, formação ou renovação de lavouras, benfeitorias, energia solar, máquinas ou aquisição de matrizes.',
-        'itens': [
-            'BENEFICIAMENTO E PRÉ-LIMPEZA DE CAFÉ',
-            'CAMINHONETE UTILITÁRIA',
-            'CERCA E COCHEIRA',
-            'CONSTRUÇÃO / REFORMA DE CASA RURAL',
-            'CONSTRUÇÃO DE GRANJA',
-            'CORREÇÃO INTENSIVA DE SOLO',
-            'CURRAL (CONSTRUÇÃO / REFORMA)',
-            'ENERGIA SOLAR (SISTEMA FOTOVOLTAICO)',
-            'GALPÃO / ARMAZÉM RURAL',
-            'LAVADOR DE CAFÉ',
-            'LAVOURA - RECAPA / ESQUELETAMENTO',
-            'MATRIZES E REPRODUTORES',
-            'MOTOCICLETA RURAL',
-            'ORDENHADEIRA MECÂNICA',
-            'PLANTIO / IMPLANTAÇÃO DE LAVOURA',
-            'SECADOR DE CAFÉ',
-            'TANQUE DE RESFRIAMENTO DE LEITE',
-            'TERREIRO DE CIMENTO',
-            'TRATOR E IMPLEMENTOS AGRÍCOLAS',
-        ],
-    },
-    'PRONAMP - MODERFROTA': {
-        'linha': '2. PRONAMP (Médio Produtor Rural)',
-        'descricao': 'Linha MODERFROTA (PRONAMP) — Serviço de Financiamento de Máquinas e Equipamentos: Elaboração técnica e instrução documental de proposta vinculada ao MODERFROTA para aquisição de tratores, colheitadeiras, pulverizadores e implementos agrícolas novos ou usados, conforme orçamentos e regras do BNDES/banco.',
-        'itens': [
-            'CARRETA AGRÍCOLA E GUINCHO',
-            'COLHEITADEIRA / DERRIÇADORA / RECOLHEDORA',
-            'EQUIPAMENTOS DE PREPARO DE SOLO',
-            'EQUIPAMENTOS PARA BENEFICIAMENTO DE CAFÉ',
-            'IMPLEMENTOS AGRÍCOLAS',
-            'PLANTADEIRA / SEMEADEIRA',
-            'PULVERIZADOR (AUTOPROPELIDO OU TRATORIZADO)',
-            'TRATOR AGRÍCOLA (NOVO OU USADO)',
-        ],
-    },
-    'PRONAMP - PCA (ARMAZENAGEM)': {
-        'linha': '2. PRONAMP (Médio Produtor Rural)',
-        'descricao': 'Linha PCA (Programa para Construção e Ampliação de Armazéns) — Serviço de Investimento em Armazenagem: Elaboração e organização técnica de proposta vinculada ao PCA para construção, ampliação ou modernização de galpões, armazéns, silos, tulhas e equipamentos de secagem e pré-limpeza de grãos e café.',
-        'itens': [
-            'AMPLIAÇÃO / MODERNIZAÇÃO DE ARMAZÉM',
-            'ARMAZÉM CONVENCIONAL',
-            'BALANÇA RODOVIÁRIA E MOEGAS',
-            'EQUIPAMENTOS DE PRÉ-LIMPEZA E CLASSIFICAÇÃO',
-            'GALPÃO PARA ARMAZENAGEM DE GRÃOS',
-            'SECADOR DE CAFÉ / GRÃOS',
-            'SILO METÁLICO / TULHA DE CAFÉ',
-        ],
-    },
-    'PRONAMP - PROIRRIGA (IRRIGAÇÃO)': {
-        'linha': '2. PRONAMP (Médio Produtor Rural)',
-        'descricao': 'Linha PROIRRIGA — Serviço de Investimento em Irrigação e Cultivo Protegido: Instrução técnica e organização documental de proposta vinculada ao PROIRRIGA para implantação, ampliação ou modernização de sistemas de irrigação, fertirrigação, reservatórios e estruturas de cultivo protegido.',
-        'itens': [
-            'ASPERSÃO CONVENCIONAL / MICROASPERSÃO',
-            'CONJUNTO MOTOBOMBA E TUBULAÇÕES',
-            'ESTUFA / CULTIVO PROTEGIDO',
-            'FERTIRRIGAÇÃO E AUTOMAÇÃO DE IRRIGAÇÃO',
-            'PIVÔ CENTRAL',
-            'RESERVATÓRIO / BARRAGEM / POÇO ARTESIANO',
-            'SISTEMA DE IRRIGAÇÃO POR GOTEJAMENTO',
-        ],
-    },
-    'PRONAMP - RENOVAGRO (SUSTENTÁVEL)': {
-        'linha': '2. PRONAMP (Médio Produtor Rural)',
-        'descricao': 'Linha RENOVAGRO (antigo Programa ABC) — Serviço de Investimento Sustentável: Elaboração e organização de proposta vinculada ao RENOVAGRO para recuperação de pastagens degradadas, sistemas ILPF, energia limpa, conservação de solo, tratamento de dejetos e regularização/adequação ambiental produtiva.',
-        'itens': [
-            'AGRICULTURA ORGÂNICA / BIOINSUMOS',
-            'ENERGIA SOLAR / ENERGIA RENOVÁVEL',
-            'PLANTIO DIRETO E CONSERVAÇÃO DE SOLO',
-            'RECUPERAÇÃO DE PASTAGENS DEGRADADAS',
-            'REFLORESTAMENTO / ADEQUAÇÃO AMBIENTAL (APP / RESERVA LEGAL)',
-            'SISTEMA ILPF (INTEGRAÇÃO LAVOURA-PECUÁRIA-FLORESTA)',
-            'TRATAMENTO DE DEJETOS / COMPOSTAGEM',
-        ],
-    },
-}
-
-# ============================================================================
-# 6. OUTRAS LISTAS PADRÃO EM PORTUGUÊS DO BRASIL (ORDEM ALFABÉTICA A–Z)
-# ============================================================================
-BANCOS_PADRAO = [
-    'BANCO DO BRASIL',
-    'BRADESCO',
-    'CAIXA',
-    'CRESOL',
-    'SICOOB',
-]
-
-TIPOS_CLIENTE_PADRAO = [
-    'ARRENDATÁRIO',
-    'COMODATÁRIO',
-    'PARCEIRO',
-    'POSSEIRO',
-    'PROPRIETÁRIO',
-]
-
-TIPOS_CREDITO_PESSOAL_PADRAO = [
-    'AUTOMÁTICO',
-    'BENEFÍCIO',
-    'CONSIGNADO',
-    'SALÁRIO',
-]
-
-TIPOS_ENVIO_PADRAO = [
-    'DIGITAL/E-MAIL',
-    'FÍSICO',
-]
-
-# Tipos de Garantia Real (ordem alfabética A–Z)
-TIPOS_GARANTIA_REAL_PADRAO = [
-    'ALIENAÇÃO FIDUCIÁRIA DE IMÓVEL RURAL',
-    'ALIENAÇÃO FIDUCIÁRIA DE MÁQUINAS / VEÍCULOS',
-    'CESSÃO FIDUCIÁRIA DE DIREITOS / RECEBÍVEIS',
-    'HIPOTECA DE IMÓVEL RURAL',
-    'OUTRA GARANTIA REAL',
-    'PENHOR AGRÍCOLA / SAFRA',
-    'PENHOR CEDULAR / PECUÁRIO',
-    'PENHOR DE MÁQUINAS E EQUIPAMENTOS',
-    'SEM GARANTIA REAL (APENAS AVAL / GARANTIA PESSOAL)',
-]
-
-# Formas de pagamento disponíveis para o Histórico de Pagamento e Recibo (A–Z)
-FORMAS_PAGAMENTO_RECIBO_PADRAO = [
-    'BOLETO BANCÁRIO',
-    'CARTÃO DE CRÉDITO',
-    'CARTÃO DE DÉBITO',
-    'CHEQUE',
-    'DEPÓSITO BANCÁRIO',
-    'DINHEIRO',
-    'OUTRA FORMA',
-    'PIX',
-    'TRANSFERÊNCIA / TED',
-]
-
-# Palavras-chave que identificam itens/serviços que exigem demarcação de glebas (plantio / reformas)
-PALAVRAS_CHAVE_GLEBA_KML = (
-    'PLANTIO',
-    'REFORMA',
-    'FORMACAO',
-    'RENOVACAO',
-    'LAVOURA',
-    'PASTAGEM',
-    'RECUPERACAO',
-    'FLORESTA',
-    'IRRIGACAO',
-    'IMPLANTACAO',
-    'CULTIVO',
-    'CUSTEIO AGR',
-    'CORRECAO',
-    'SOLO',
-    'TERRACEAMENTO',
-    'CONSTRUCAO',
-    'GALPAO',
-    'TERREIRO',
-    'CAFE',
-    'SILVICULTURA',
-    'FRUTICULTURA',
-)
-
-# ============================================================================
-# 7. CHECKLIST DE DOCUMENTOS DA CARTA-PROPOSTA (PADRÃO DA PLANILHA)
-# ============================================================================
-DOCS_PROPONENTE = [
-    'Identidade ou CNH',
-    'Comp. de endereço (atual)',
-    'Cartão do Produtor',
-    'IRPF',
-    'Guias (NF da Cultura)',
-    'Orçamento do bem',
-    'CAF/DAP (Pronaf)',
-    'Cert. Casamento',
-    'Identidade/CNH Cônjuge',
-    'Contrato (Arrendamento, Parceria ou Comodato)',
-]
-
-DOCS_IMOVEL = [
-    'CAR',
-    'ITR',
-    'CCIR',
-    'Certidão de Inteiro Teor (atual)',
-]
-
-DOCS_COOBRIGADOS = [
-    'Identidade ou CNH',
-    'Identidade/CNH Cônjuge',
-    'Certidão de Casamento',
-    'Comp. Endereço (atual)',
-]
-
-# ============================================================================
-# 8. PACOTES E DOCUMENTOS DE IMPRESSÃO (ORDEM ALFABÉTICA A–Z)
-# ============================================================================
-DOCUMENTOS_CLIENTE_PADRAO = [
-    'NOVA PROPOSTA',
-    'PRODUÇÃO',
-    'ORDEM DE SERVIÇO',
-    'PROTEÇÃO DE DADOS',
-]
-
-PACOTES_BANCOS = {
-    'BANCO DO BRASIL': ['B. DO BRASIL', 'AUTORIZAÇÃO BB', 'SICOR'],
-    'BRADESCO': ['BRADESCO', 'AUTORIZAÇÃO BRADESCO'],
-    'CAIXA': ['CAIXA', 'AUTORIZAÇÃO CAIXA', 'INVEST CAIXA'],
-    'CRESOL': ['CRESOL', 'AUTORIZAÇÃO CRESOL'],
-    'PACOTE CLIENTE (SEM BANCO)': [],
-    'SICOOB': ['SICOOB BNDES', 'AUTORIZAÇÃO SICOOB', 'SICOOB', 'TERMO SICOOB'],
-}
-
-TODOS_OS_DOCUMENTOS = [
-    'AUTORIZAÇÃO BB',
-    'AUTORIZAÇÃO BRADESCO',
-    'AUTORIZAÇÃO CAIXA',
-    'AUTORIZAÇÃO CRESOL',
-    'AUTORIZAÇÃO SICOOB',
-    'B. DO BRASIL',
-    'BB AVAL',
-    'BB CONJUGE AVAL',
-    'BRADESCO',
-    'CAIXA',
-    'CHECKLIST DE DOCUMENTOS',
-    'CRESOL',
-    'GALPÃO DE GRÃOS',
-    'INVEST CAIXA',
-    'NOVA PROPOSTA',
-    'ORDEM DE SERVIÇO',
-    'PRODUÇÃO',
-    'PROTEÇÃO DE DADOS',
-    'SICOOB',
-    'SICOOB BNDES',
-    'SICOR',
-    'SICOR AVAL',
-    'SICOR CONJUGE AVAL',
-    'TERMO SICOOB',
-]
-
-# ============================================================================
-# 9. MUNICÍPIOS DE BANCOS / COOPERATIVAS — RAIO 150 KM DE DIVINO-MG (A–Z)
-# ============================================================================
-MUNICIPIOS_BANCOS_150KM_DIVINO = [
-    'Abre Campo - MG',
-    'Acaiaca - MG',
-    'Afonso Cláudio - ES',
-    'Alegre - ES',
-    'Além Paraíba - MG',
-    'Alto Caparaó - MG',
-    'Alto Jequitibá - MG',
-    'Alvarenga - MG',
-    'Alvinópolis - MG',
-    'Amparo do Serra - MG',
-    'Antônio Prado de Minas - MG',
-    'Aperibé - RJ',
-    'Apiacá - ES',
-    'Araponga - MG',
-    'Argirita - MG',
-    'Astolfo Dutra - MG',
-    'Atílio Vivácqua - ES',
-    'Barão do Monte Alto - MG',
-    'Barra Longa - MG',
-    'Bom Jesus do Galho - MG',
-    'Bom Jesus do Itabapoana - RJ',
-    'Bom Jesus do Norte - ES',
-    'Brás Pires - MG',
-    'Brejetuba - ES',
-    'Bugre - MG',
-    'Cachoeiro de Itapemirim - ES',
-    'Caiana - MG',
-    'Cajuri - MG',
-    'Cambuci - RJ',
-    'Canaã - MG',
-    'Caparaó - MG',
-    'Caputira - MG',
-    'Carangola - MG',
-    'Caratinga - MG',
-    'Cardoso Moreira - RJ',
-    'Castelo - ES',
-    'Cataguases - MG',
-    'Chalé - MG',
-    'Coimbra - MG',
-    'Conceição de Ipanema - MG',
-    'Conceição do Castelo - ES',
-    'Coronel Fabriciano - MG',
-    'Córrego Novo - MG',
-    'Descoberto - MG',
-    'Diogo de Vasconcelos - MG',
-    'Dionísio - MG',
-    'Divinésia - MG',
-    'Divino - MG',
-    'Divino de São Lourenço - ES',
-    'Dom Cavati - MG',
-    'Dom Silvério - MG',
-    'Dona Eusébia - MG',
-    'Dores do Rio Preto - ES',
-    'Dores do Turvo - MG',
-    'Durandé - MG',
-    'Entre Folhas - MG',
-    'Ervália - MG',
-    'Espera Feliz - MG',
-    'Estrela Dalva - MG',
-    'Eugenópolis - MG',
-    'Faria Lemos - MG',
-    'Fervedouro - MG',
-    'Goianá - MG',
-    'Guaçuí - ES',
-    'Guaraciaba - MG',
-    'Guarani - MG',
-    'Guidoval - MG',
-    'Guiricema - MG',
-    'Iapu - MG',
-    'Ibatiba - ES',
-    'Ibitirama - ES',
-    'Imbé de Minas - MG',
-    'Inhapim - MG',
-    'Ipanema - MG',
-    'Ipatinga - MG',
-    'Irupi - ES',
-    'Italva - RJ',
-    'Itamarati de Minas - MG',
-    'Itaocara - RJ',
-    'Itaperuna - RJ',
-    'Iúna - ES',
-    'Jequeri - MG',
-    'Jerônimo Monteiro - ES',
-    'Laje do Muriaé - RJ',
-    'Lajinha - MG',
-    'Laranja da Terra - ES',
-    'Laranjal - MG',
-    'Leopoldina - MG',
-    'Luisburgo - MG',
-    'Manhuaçu - MG',
-    'Manhumirim - MG',
-    'Marliéria - MG',
-    'Martins Soares - MG',
-    'Matipó - MG',
-    'Mercês - MG',
-    'Mimoso do Sul - ES',
-    'Miracema - RJ',
-    'Miradouro - MG',
-    'Miraí - MG',
-    'Muniz Freire - ES',
-    'Muqui - ES',
-    'Muriaé - MG',
-    'Mutum - MG',
-    'Natividade - RJ',
-    'Oratórios - MG',
-    'Orizânia - MG',
-    'Palma - MG',
-    'Patrocínio do Muriaé - MG',
-    'Paula Cândido - MG',
-    'Pedra Bonita - MG',
-    'Pedra do Anta - MG',
-    'Pedra Dourada - MG',
-    'Piedade de Caratinga - MG',
-    'Piedade de Ponte Nova - MG',
-    "Pingo-d'Água - MG",
-    'Piranga - MG',
-    'Pirapetinga - MG',
-    'Piraúba - MG',
-    'Pocrane - MG',
-    'Ponte Nova - MG',
-    'Porciúncula - RJ',
-    'Porto Firme - MG',
-    'Presidente Bernardes - MG',
-    'Raul Soares - MG',
-    'Recreio - MG',
-    'Reduto - MG',
-    'Rio Casca - MG',
-    'Rio Doce - MG',
-    'Rio Novo - MG',
-    'Rio Pomba - MG',
-    'Rochedo de Minas - MG',
-    'Rodeiro - MG',
-    'Rosário da Limeira - MG',
-    'Santa Bárbara do Leste - MG',
-    'Santa Cruz do Escalvado - MG',
-    'Santa Margarida - MG',
-    'Santa Rita de Minas - MG',
-    'Santana de Cataguases - MG',
-    'Santana do Manhuaçu - MG',
-    'Santo Antônio de Pádua - RJ',
-    'Santo Antônio do Aventureiro - MG',
-    'Santo Antônio do Grama - MG',
-    'São Domingos das Dores - MG',
-    'São Domingos do Prata - MG',
-    'São Fidélis - RJ',
-    'São Francisco do Glória - MG',
-    'São Geraldo - MG',
-    'São João do Manhuaçu - MG',
-    'São João do Oriente - MG',
-    'São João Nepomuceno - MG',
-    'São José de Ubá - RJ',
-    'São José do Calçado - ES',
-    'São José do Goiabal - MG',
-    'São José do Mantimento - MG',
-    'São Miguel do Anta - MG',
-    'São Pedro dos Ferros - MG',
-    'São Sebastião da Vargem Alegre - MG',
-    'São Sebastião do Anta - MG',
-    'Sem-Peixe - MG',
-    'Senador Firmino - MG',
-    'Senhora de Oliveira - MG',
-    'Sericita - MG',
-    'Silveirânia - MG',
-    'Simonésia - MG',
-    'Tabuleiro - MG',
-    'Taparuba - MG',
-    'Teixeiras - MG',
-    'Timóteo - MG',
-    'Tocantins - MG',
-    'Tombos - MG',
-    'Ubá - MG',
-    'Ubaporanga - MG',
-    'Urucânia - MG',
-    'Vargem Alegre - MG',
-    'Vargem Alta - ES',
-    'Varre-Sai - RJ',
-    'Venda Nova do Imigrante - ES',
-    'Vermelho Novo - MG',
-    'Viçosa - MG',
-    'Vieiras - MG',
-    'Visconde do Rio Branco - MG',
-    'Volta Grande - MG',
-]
-
-# ============================================================================
-# 10. ADMINISTRADORES MASTER, PARÂMETROS PADRÃO E AUTORIZAÇÕES (A–Z)
-#     HIERARQUIA DE SEGURANÇA:
-#       1) ADMIN MASTER (ADMIN_MASTER_EMAILS):
-#          - ÚNICO perfil que visualiza e pode alterar a Aba 7 (Configurações do Sistema)
-#          - ÚNICO perfil que pode criar/editar/remover usuários com perfil ADMIN
-#          - Protegido permanentemente contra desativação, rebaixamento ou exclusão
-#       2) ADMIN (Administrador Operacional):
-#          - Gerencia usuários da equipe (Atendente, Supervisor, Consulta, Personalizado)
-#          - NÃO acessa Configurações do Sistema nem altera contas ADMIN / ADMIN MASTER
-# ============================================================================
-ADMIN_MASTER_EMAILS = [
-    'regularizesulmg@gmail.com',
-]
-
-ADMIN_EMAILS_PADRAO = list(ADMIN_MASTER_EMAILS)
-
-# Parâmetros padrão do sistema (podem ser editados ao vivo pelo ADMIN MASTER na Aba 7)
-CONFIG_SISTEMA_PADRAO = {
-    'taxa_honorario_cheia': 0.0200,
-    'auto_save_padrao': True,
-    'modo_manutencao': False,
-    'mensagem_manutencao': 'Sistema em manutenção programada pela administração. Tente novamente em alguns minutos.',
-    'aviso_equipe': '',
-    'minutos_online': 10,
-    'restringir_dados_por_unidade': True,
-}
-
-PERMISSOES_DESCRICAO = {
-    'criar_editar_proposta': 'Criar e editar propostas / clientes / análise produtiva',
-    'aplicar_desconto_os': 'Conceder desconto na Ordem de Serviço (visível exclusivamente para Admin e Supervisor)',
-    'gerar_pdf': 'Gerar e baixar PDFs (pacotes bancários, documentos avulsos e checklist)',
-    'ver_historico_todos': 'Ver propostas de toda a equipe da sua unidade no Histórico (demais unidades: somente Admins)',
-    'editar_proposta_outros': 'Abrir e editar propostas criadas por outros atendentes',
-    'exportar_excel': 'Exportar histórico de propostas para Excel (.xlsx)',
-    'cadastrar_contabilidade': 'Cadastrar novas contabilidades parceiras',
-    'gerenciar_usuarios': 'Gerenciar usuários operacionais na Aba 6 (NÃO libera Configurações do Sistema)',
-}
-
-PERFIS_AUTORIZACAO = {
-    'ADMIN': {
-        'rotulo': 'Administrador Operacional (Acessa todas as unidades e gerencia equipe; NÃO altera Config. do Sistema)',
-        'permissoes': {
-            'criar_editar_proposta': True,
-            'aplicar_desconto_os': True,
-            'gerar_pdf': True,
-            'ver_historico_todos': True,
-            'editar_proposta_outros': True,
-            'exportar_excel': True,
-            'cadastrar_contabilidade': True,
-            'gerenciar_usuarios': True,
-        },
-    },
-    'ATENDENTE': {
-        'rotulo': 'Atendente Padrão (Cria propostas e PDFs; sem acesso a descontos na OS)',
-        'permissoes': {
-            'criar_editar_proposta': True,
-            'aplicar_desconto_os': False,
-            'gerar_pdf': True,
-            'ver_historico_todos': False,
-            'editar_proposta_outros': False,
-            'exportar_excel': False,
-            'cadastrar_contabilidade': True,
-            'gerenciar_usuarios': False,
-        },
-    },
-    'CONSULTA': {
-        'rotulo': 'Somente Consulta / Impressão (Não altera nem salva propostas)',
-        'permissoes': {
-            'criar_editar_proposta': False,
-            'aplicar_desconto_os': False,
-            'gerar_pdf': True,
-            'ver_historico_todos': True,
-            'editar_proposta_outros': False,
-            'exportar_excel': False,
-            'cadastrar_contabilidade': False,
-            'gerenciar_usuarios': False,
-        },
-    },
-    'PERSONALIZADO': {
-        'rotulo': 'Personalizado (Admin escolhe cada autorização operacional manualmente)',
-        'permissoes': {
-            'criar_editar_proposta': True,
-            'aplicar_desconto_os': False,
-            'gerar_pdf': True,
-            'ver_historico_todos': False,
-            'editar_proposta_outros': False,
-            'exportar_excel': False,
-            'cadastrar_contabilidade': False,
-            'gerenciar_usuarios': False,
-        },
-    },
-    'SUPERVISOR': {
-        'rotulo': 'Supervisor / Gerente da Unidade (Tudo operacional na sua unidade; sem acesso às demais unidades)',
-        'permissoes': {
-            'criar_editar_proposta': True,
-            'aplicar_desconto_os': True,
-            'gerar_pdf': True,
-            'ver_historico_todos': True,
-            'editar_proposta_outros': True,
-            'exportar_excel': True,
-            'cadastrar_contabilidade': True,
-            'gerenciar_usuarios': False,
-        },
-    },
-}
-
-
-# ============================================================================
-# 11. SEDES REGULARIZE + MUNICÍPIOS (RAIO 100 KM) E INSTITUIÇÕES FINANCEIRAS
-#     OBS.: A Matriz em Divino (MG) permanece 100% intacta usando
-#           MUNICIPIOS_BANCOS_150KM_DIVINO e BANCOS_PADRAO originais.
-# ============================================================================
-SEDES_REGULARIZE = {
-    'MATRIZ — DIVINO (MG)': {
-        'rotulo': 'Matriz — Divino (MG)',
-        'cidade_padrao': 'Divino',
-        'uf': 'MG',
-        'raio_km': 150,
-        'modo_matriz': True,
-    },
-    'POÇOS DE CALDAS (MG)': {
-        'rotulo': 'Poços de Caldas (MG)',
-        'cidade_padrao': 'Poços de Caldas',
-        'uf': 'MG',
-        'raio_km': 100,
-        'modo_matriz': False,
-    },
-    'VARGINHA (MG)': {
-        'rotulo': 'Varginha (MG)',
-        'cidade_padrao': 'Varginha',
-        'uf': 'MG',
-        'raio_km': 100,
-        'modo_matriz': False,
-    },
-}
-
-INSTITUICOES_POR_MUNICIPIO_100KM_POCOS_DE_CALDAS = {
-    'Aguaí - SP': ['BANCO DO BRASIL', 'BRADESCO', 'CAIXA', 'ITAÚ', 'SANTANDER', 'SICOOB (Credimogiana)', 'SICREDI'],
-    'Águas da Prata - SP': ['BANCO DO BRASIL', 'BRADESCO', 'SICOOB (Credimogiana)', 'SICREDI'],
-    'Águas de Lindóia - SP': ['BANCO DO BRASIL', 'BRADESCO', 'CAIXA', 'ITAÚ', 'SANTANDER', 'SICOOB (Credimogiana)', 'SICREDI'],
-    'Albertina - MG': ['BRADESCO', 'SICOOB (Agrocredi)'],
-    'Alfenas - MG': ['BANCO DO BRASIL', 'BRADESCO', 'CAIXA', 'CRESOL', 'ITAÚ', 'MERCANTIL DO BRASIL', 'SANTANDER', 'SICOOB (Credialfenas)', 'SICOOB (Sarom)', 'SICREDI'],
-    'Alterosa - MG': ['BANCO DO BRASIL', 'BRADESCO', 'SICOOB (Agrocredi)'],
-    'Andradas - MG': ['BANCO DO BRASIL', 'BRADESCO', 'CAIXA', 'ITAÚ', 'SANTANDER', 'SICOOB (Agrocredi)', 'SICREDI'],
-    'Arceburgo - MG': ['BANCO DO BRASIL', 'BRADESCO', 'SICOOB (Agrocredi)', 'SICREDI'],
-    'Areado - MG': ['BANCO DO BRASIL', 'BRADESCO', 'CAIXA', 'SICOOB (Agrocredi)', 'SICOOB (Credialfenas)'],
-    'Bandeira do Sul - MG': ['BRADESCO', 'SICOOB (Agrocredi)'],
-    'Bom Jesus da Penha - MG': ['BRADESCO', 'SICOOB (Agrocredi)'],
-    'Bom Repouso - MG': ['BANCO DO BRASIL', 'BRADESCO', 'SICOOB (Credisul)'],
-    'Borda da Mata - MG': ['BANCO DO BRASIL', 'BRADESCO', 'CAIXA', 'SICOOB (Credisul)', 'SICREDI'],
-    'Botelhos - MG': ['BANCO DO BRASIL', 'BRADESCO', 'SICOOB (Agrocredi)'],
-    'Bueno Brandão - MG': ['BANCO DO BRASIL', 'BRADESCO', 'SICOOB (Credisul)'],
-    'Cabo Verde - MG': ['BANCO DO BRASIL', 'BRADESCO', 'SICOOB (Agrocredi)'],
-    'Caconde - SP': ['BANCO DO BRASIL', 'BRADESCO', 'CAIXA', 'SICOOB (Agrocredi)', 'SICREDI'],
-    'Cajuru - SP': ['BANCO DO BRASIL', 'BRADESCO', 'CAIXA', 'ITAÚ', 'SICOOB (Credimogiana)', 'SICREDI'],
-    'Caldas - MG': ['BANCO DO BRASIL', 'BRADESCO', 'SICOOB (Agrocredi)'],
-    'Campestre - MG': ['BANCO DO BRASIL', 'BRADESCO', 'CAIXA', 'SICOOB (Agrocredi)', 'SICREDI'],
-    'Careaçu - MG': ['BANCO DO BRASIL', 'BRADESCO', 'SICOOB (Credisul)'],
-    'Carvalhópolis - MG': ['BRADESCO', 'SICOOB (Copersul)'],
-    'Casa Branca - SP': ['BANCO DO BRASIL', 'BRADESCO', 'CAIXA', 'ITAÚ', 'SANTANDER', 'SICOOB (Credimogiana)', 'SICREDI'],
-    'Conceição da Aparecida - MG': ['BANCO DO BRASIL', 'BRADESCO', 'SICOOB (Agrocredi)'],
-    'Conchal - SP': ['BANCO DO BRASIL', 'BRADESCO', 'CAIXA', 'ITAÚ', 'SANTANDER', 'SICOOB (Credimogiana)', 'SICREDI'],
-    'Congonhal - MG': ['BANCO DO BRASIL', 'BRADESCO', 'SICOOB (Credisul)'],
-    'Cordislândia - MG': ['BRADESCO', 'SICOOB (Credivar)'],
-    'Divinolândia - SP': ['BANCO DO BRASIL', 'BRADESCO', 'SICOOB (Agrocredi)', 'SICREDI'],
-    'Divisa Nova - MG': ['BANCO DO BRASIL', 'BRADESCO', 'SICOOB (Agrocredi)'],
-    'Espírito Santo do Dourado - MG': ['BRADESCO', 'SICOOB (Credisul)'],
-    'Espírito Santo do Pinhal - SP': ['BANCO DO BRASIL', 'BRADESCO', 'CAIXA', 'ITAÚ', 'SANTANDER', 'SICOOB (Credimogiana)', 'SICREDI'],
-    'Estiva - MG': ['BANCO DO BRASIL', 'BRADESCO', 'SICOOB (Credisul)'],
-    'Estiva Gerbi - SP': ['BRADESCO', 'SICOOB (Credimogiana)'],
-    'Fama - MG': ['BRADESCO', 'SICOOB (Credialfenas)'],
-    'Guaranésia - MG': ['BANCO DO BRASIL', 'BRADESCO', 'CAIXA', 'SICOOB (Agrocredi)', 'SICREDI'],
-    'Guaxupé - MG': ['BANCO DO BRASIL', 'BRADESCO', 'CAIXA', 'CRESOL', 'ITAÚ', 'SANTANDER', 'SICOOB (Agrocredi)', 'SICREDI'],
-    'Ibitiúra de Minas - MG': ['BRADESCO', 'SICOOB (Agrocredi)'],
-    'Inconfidentes - MG': ['BANCO DO BRASIL', 'BRADESCO', 'SICOOB (Credisul)'],
-    'Ipuiúna - MG': ['BANCO DO BRASIL', 'BRADESCO', 'SICOOB (Credisul)'],
-    'Itapira - SP': ['BANCO DO BRASIL', 'BRADESCO', 'CAIXA', 'ITAÚ', 'SANTANDER', 'SICOOB (Credimogiana)', 'SICREDI'],
-    'Itobi - SP': ['BANCO DO BRASIL', 'BRADESCO', 'SICOOB (Credimogiana)'],
-    'Jacutinga - MG': ['BANCO DO BRASIL', 'BRADESCO', 'CAIXA', 'ITAÚ', 'SANTANDER', 'SICOOB (Credimogiana)', 'SICREDI'],
-    'Juruaia - MG': ['BANCO DO BRASIL', 'BRADESCO', 'SICOOB (Agrocredi)', 'SICREDI'],
-    'Leme - SP': ['BANCO DO BRASIL', 'BRADESCO', 'CAIXA', 'ITAÚ', 'SANTANDER', 'SICOOB (Credimogiana)', 'SICREDI'],
-    'Lindóia - SP': ['BANCO DO BRASIL', 'BRADESCO', 'SICOOB (Credimogiana)'],
-    'Machado - MG': ['BANCO DO BRASIL', 'BRADESCO', 'CAIXA', 'ITAÚ', 'SANTANDER', 'SICOOB (Agrocredi)', 'SICOOB (Copersul)', 'SICREDI'],
-    'Mococa - SP': ['BANCO DO BRASIL', 'BRADESCO', 'CAIXA', 'ITAÚ', 'SANTANDER', 'SICOOB (Credimogiana)', 'SICREDI'],
-    'Mogi Guaçu - SP': ['BANCO DO BRASIL', 'BRADESCO', 'CAIXA', 'ITAÚ', 'SANTANDER', 'SICOOB (Credimogiana)', 'SICREDI'],
-    'Mogi Mirim - SP': ['BANCO DO BRASIL', 'BRADESCO', 'CAIXA', 'ITAÚ', 'SANTANDER', 'SICOOB (Credimogiana)', 'SICREDI'],
-    'Monte Belo - MG': ['BANCO DO BRASIL', 'BRADESCO', 'CAIXA', 'SICOOB (Agrocredi)'],
-    'Monte Santo de Minas - MG': ['BANCO DO BRASIL', 'BRADESCO', 'CAIXA', 'ITAÚ', 'SICOOB (Agrocredi)', 'SICREDI'],
-    'Monte Sião - MG': ['BANCO DO BRASIL', 'BRADESCO', 'CAIXA', 'ITAÚ', 'SANTANDER', 'SICOOB (Credimogiana)', 'SICREDI'],
-    'Munhoz - MG': ['BANCO DO BRASIL', 'BRADESCO', 'SICOOB (Credisul)'],
-    'Muzambinho - MG': ['BANCO DO BRASIL', 'BRADESCO', 'CAIXA', 'ITAÚ', 'SICOOB (Agrocredi)', 'SICREDI'],
-    'Nova Resende - MG': ['BANCO DO BRASIL', 'BRADESCO', 'CAIXA', 'SICOOB (Agrocredi)', 'SICOOB (Sarom)'],
-    'Ouro Fino - MG': ['BANCO DO BRASIL', 'BRADESCO', 'CAIXA', 'ITAÚ', 'SANTANDER', 'SICOOB (Credisul)', 'SICREDI'],
-    'Paraguaçu - MG': ['BANCO DO BRASIL', 'BRADESCO', 'CAIXA', 'ITAÚ', 'SICOOB (Copersul)', 'SICOOB (Credivar)', 'SICREDI'],
-    'Pirassununga - SP': ['BANCO DO BRASIL', 'BRADESCO', 'CAIXA', 'ITAÚ', 'SANTANDER', 'SICOOB (Credimogiana)', 'SICREDI'],
-    'Poço Fundo - MG': ['BANCO DO BRASIL', 'BRADESCO', 'CAIXA', 'SICOOB (Agrocredi)', 'SICOOB (Copersul)', 'SICREDI'],
-    'Poços de Caldas - MG': ['BANCO DO BRASIL', 'BRADESCO', 'CAIXA', 'CRESOL', 'ITAÚ', 'MERCANTIL DO BRASIL', 'SANTANDER', 'SICOOB (Agrocredi)', 'SICOOB (Coomp)', 'SICREDI'],
-    'Porto Ferreira - SP': ['BANCO DO BRASIL', 'BRADESCO', 'CAIXA', 'ITAÚ', 'SANTANDER', 'SICOOB (Credimogiana)', 'SICREDI'],
-    'Pouso Alegre - MG': ['BANCO DO BRASIL', 'BRADESCO', 'CAIXA', 'CRESOL', 'ITAÚ', 'MERCANTIL DO BRASIL', 'SANTANDER', 'SICOOB (Copersul)', 'SICOOB (Credisul)', 'SICREDI'],
-    'Santa Cruz das Palmeiras - SP': ['BANCO DO BRASIL', 'BRADESCO', 'CAIXA', 'ITAÚ', 'SANTANDER', 'SICOOB (Credimogiana)', 'SICREDI'],
-    'Santa Rita de Caldas - MG': ['BANCO DO BRASIL', 'BRADESCO', 'SICOOB (Agrocredi)'],
-    'Santa Rita do Passa Quatro - SP': ['BANCO DO BRASIL', 'BRADESCO', 'CAIXA', 'ITAÚ', 'SANTANDER', 'SICOOB (Credimogiana)', 'SICREDI'],
-    'Santo Antônio de Posse - SP': ['BANCO DO BRASIL', 'BRADESCO', 'ITAÚ', 'SANTANDER', 'SICOOB (Credimogiana)', 'SICREDI'],
-    'Santo Antônio do Jardim - SP': ['BANCO DO BRASIL', 'BRADESCO', 'SICOOB (Credimogiana)'],
-    'São Gonçalo do Sapucaí - MG': ['BANCO DO BRASIL', 'BRADESCO', 'CAIXA', 'ITAÚ', 'SICOOB (Credisul)', 'SICOOB (Credivar)', 'SICREDI'],
-    'São João da Boa Vista - SP': ['BANCO DO BRASIL', 'BRADESCO', 'CAIXA', 'ITAÚ', 'SANTANDER', 'SICOOB (Credimogiana)', 'SICREDI'],
-    'São João da Mata - MG': ['BRADESCO', 'SICOOB (Copersul)'],
-    'São José do Rio Pardo - SP': ['BANCO DO BRASIL', 'BRADESCO', 'CAIXA', 'ITAÚ', 'SANTANDER', 'SICOOB (Credimogiana)', 'SICREDI'],
-    'São Pedro da União - MG': ['BRADESCO', 'SICOOB (Agrocredi)'],
-    'São Sebastião da Bela Vista - MG': ['BRADESCO', 'SICOOB (Credisul)'],
-    'São Sebastião da Grama - SP': ['BANCO DO BRASIL', 'BRADESCO', 'SICOOB (Credimogiana)', 'SICREDI'],
-    'Senador Amaral - MG': ['BRADESCO', 'SICOOB (Credisul)'],
-    'Senador José Bento - MG': ['BRADESCO', 'SICOOB (Credisul)'],
-    'Serra Negra - SP': ['BANCO DO BRASIL', 'BRADESCO', 'CAIXA', 'ITAÚ', 'SANTANDER', 'SICOOB (Credimogiana)', 'SICREDI'],
-    'Serrania - MG': ['BANCO DO BRASIL', 'BRADESCO', 'SICOOB (Credialfenas)'],
-    'Silvianópolis - MG': ['BANCO DO BRASIL', 'BRADESCO', 'SICOOB (Credisul)'],
-    'Socorro - SP': ['BANCO DO BRASIL', 'BRADESCO', 'CAIXA', 'ITAÚ', 'SANTANDER', 'SICOOB (Credimogiana)', 'SICREDI'],
-    'Tambaú - SP': ['BANCO DO BRASIL', 'BRADESCO', 'CAIXA', 'ITAÚ', 'SANTANDER', 'SICOOB (Credimogiana)', 'SICREDI'],
-    'Tapiratiba - SP': ['BANCO DO BRASIL', 'BRADESCO', 'SICOOB (Agrocredi)', 'SICREDI'],
-    'Tocos do Moji - MG': ['BRADESCO', 'SICOOB (Credisul)'],
-    'Turvolândia - MG': ['BRADESCO', 'SICOOB (Copersul)'],
-    'Vargem Grande do Sul - SP': ['BANCO DO BRASIL', 'BRADESCO', 'CAIXA', 'ITAÚ', 'SANTANDER', 'SICOOB (Credimogiana)', 'SICREDI'],
-}
-
-INSTITUICOES_POR_MUNICIPIO_100KM_VARGINHA = {
-    'Aguanil - MG': ['BRADESCO', 'SICOOB (Credicampo)'],
-    'Aiuruoca - MG': ['BANCO DO BRASIL', 'BRADESCO', 'SICOOB (Credivar)'],
-    'Alfenas - MG': ['BANCO DO BRASIL', 'BRADESCO', 'CAIXA', 'CRESOL', 'ITAÚ', 'MERCANTIL DO BRASIL', 'SANTANDER', 'SICOOB (Credialfenas)', 'SICOOB (Sarom)', 'SICREDI'],
-    'Alterosa - MG': ['BANCO DO BRASIL', 'BRADESCO', 'SICOOB (Agrocredi)'],
-    'Areado - MG': ['BANCO DO BRASIL', 'BRADESCO', 'CAIXA', 'SICOOB (Agrocredi)', 'SICOOB (Credialfenas)'],
-    'Baependi - MG': ['BANCO DO BRASIL', 'BRADESCO', 'CAIXA', 'SICOOB (Credivar)'],
-    'Boa Esperança - MG': ['BANCO DO BRASIL', 'BRADESCO', 'CAIXA', 'CRESOL', 'ITAÚ', 'SANTANDER', 'SICOOB (Copersul)', 'SICOOB (Credivar)', 'SICREDI'],
-    'Bom Sucesso - MG': ['BANCO DO BRASIL', 'BRADESCO', 'CAIXA', 'SICOOB (Credicampo)'],
-    'Botelhos - MG': ['BANCO DO BRASIL', 'BRADESCO', 'SICOOB (Agrocredi)'],
-    'Cabo Verde - MG': ['BANCO DO BRASIL', 'BRADESCO', 'SICOOB (Agrocredi)'],
-    'Cachoeira de Minas - MG': ['BANCO DO BRASIL', 'BRADESCO', 'SICOOB (Credisul)'],
-    'Cambuquira - MG': ['BANCO DO BRASIL', 'BRADESCO', 'CAIXA', 'SICOOB (Credivar)'],
-    'Campanha - MG': ['BANCO DO BRASIL', 'BRADESCO', 'CAIXA', 'ITAÚ', 'SICOOB (Credivar)', 'SICREDI'],
-    'Campestre - MG': ['BANCO DO BRASIL', 'BRADESCO', 'CAIXA', 'SICOOB (Agrocredi)', 'SICREDI'],
-    'Campo Belo - MG': ['BANCO DO BRASIL', 'BRADESCO', 'CAIXA', 'CRESOL', 'ITAÚ', 'MERCANTIL DO BRASIL', 'SANTANDER', 'SICOOB (Credicampo)', 'SICOOB (Credivar)', 'SICREDI'],
-    'Campo do Meio - MG': ['BANCO DO BRASIL', 'BRADESCO', 'SICOOB (Copersul)', 'SICOOB (Credialfenas)'],
-    'Campos Gerais - MG': ['BANCO DO BRASIL', 'BRADESCO', 'CAIXA', 'ITAÚ', 'SICOOB (Copersul)', 'SICOOB (Credialfenas)', 'SICREDI'],
-    'Cana Verde - MG': ['BRADESCO', 'SICOOB (Credicampo)'],
-    'Careaçu - MG': ['BANCO DO BRASIL', 'BRADESCO', 'SICOOB (Credisul)'],
-    'Carmo da Cachoeira - MG': ['BANCO DO BRASIL', 'BRADESCO', 'SICOOB (Credivar)'],
-    'Carmo de Minas - MG': ['BANCO DO BRASIL', 'BRADESCO', 'SICOOB (Credivar)'],
-    'Carmo do Rio Claro - MG': ['BANCO DO BRASIL', 'BRADESCO', 'CAIXA', 'ITAÚ', 'SICOOB (Agrocredi)', 'SICOOB (Sarom)'],
-    'Carrancas - MG': ['BRADESCO', 'SICOOB (Credicampo)'],
-    'Carvalhópolis - MG': ['BRADESCO', 'SICOOB (Copersul)'],
-    'Caxambu - MG': ['BANCO DO BRASIL', 'BRADESCO', 'CAIXA', 'ITAÚ', 'SANTANDER', 'SICOOB (Credivar)', 'SICREDI'],
-    'Conceição da Aparecida - MG': ['BANCO DO BRASIL', 'BRADESCO', 'SICOOB (Agrocredi)'],
-    'Conceição das Pedras - MG': ['BRADESCO', 'SICOOB (Credisul)'],
-    'Conceição do Rio Verde - MG': ['BANCO DO BRASIL', 'BRADESCO', 'SICOOB (Credivar)'],
-    'Congonhal - MG': ['BANCO DO BRASIL', 'BRADESCO', 'SICOOB (Credisul)'],
-    'Coqueiral - MG': ['BANCO DO BRASIL', 'BRADESCO', 'SICOOB (Copersul)', 'SICOOB (Credivar)'],
-    'Cordislândia - MG': ['BRADESCO', 'SICOOB (Credivar)'],
-    'Cristais - MG': ['BANCO DO BRASIL', 'BRADESCO', 'SICOOB (Credicampo)', 'SICOOB (Sarom)'],
-    'Cristina - MG': ['BANCO DO BRASIL', 'BRADESCO', 'SICOOB (Credivar)'],
-    'Cruzília - MG': ['BANCO DO BRASIL', 'BRADESCO', 'CAIXA', 'SICOOB (Credivar)', 'SICREDI'],
-    'Divisa Nova - MG': ['BANCO DO BRASIL', 'BRADESCO', 'SICOOB (Agrocredi)'],
-    'Dom Viçoso - MG': ['BRADESCO', 'SICOOB (Credivar)'],
-    'Elói Mendes - MG': ['BANCO DO BRASIL', 'BRADESCO', 'CAIXA', 'ITAÚ', 'SICOOB (Credivar)', 'SICREDI'],
-    'Espírito Santo do Dourado - MG': ['BRADESCO', 'SICOOB (Credisul)'],
-    'Fama - MG': ['BRADESCO', 'SICOOB (Credialfenas)'],
-    'Heliodora - MG': ['BANCO DO BRASIL', 'BRADESCO', 'SICOOB (Credisul)'],
-    'Ibituruna - MG': ['BRADESCO', 'SICOOB (Credicampo)'],
-    'Ijaci - MG': ['BRADESCO', 'SICOOB (Credicampo)'],
-    'Ilicínea - MG': ['BANCO DO BRASIL', 'BRADESCO', 'SICOOB (Copersul)', 'SICOOB (Sarom)'],
-    'Ingaí - MG': ['BRADESCO', 'SICOOB (Credicampo)'],
-    'Ipuiúna - MG': ['BANCO DO BRASIL', 'BRADESCO', 'SICOOB (Credisul)'],
-    'Itajubá - MG': ['BANCO DO BRASIL', 'BRADESCO', 'CAIXA', 'ITAÚ', 'MERCANTIL DO BRASIL', 'SANTANDER', 'SICOOB (Credisul)', 'SICREDI'],
-    'Itanhandu - MG': ['BANCO DO BRASIL', 'BRADESCO', 'CAIXA', 'ITAÚ', 'SICOOB (Credivar)', 'SICREDI'],
-    'Itumirim - MG': ['BANCO DO BRASIL', 'BRADESCO', 'SICOOB (Credicampo)'],
-    'Itutinga - MG': ['BRADESCO', 'SICOOB (Credicampo)'],
-    'Jesuânia - MG': ['BRADESCO', 'SICOOB (Credivar)'],
-    'Lambari - MG': ['BANCO DO BRASIL', 'BRADESCO', 'CAIXA', 'ITAÚ', 'SICOOB (Credivar)', 'SICREDI'],
-    'Lavras - MG': ['BANCO DO BRASIL', 'BRADESCO', 'CAIXA', 'CRESOL', 'ITAÚ', 'MERCANTIL DO BRASIL', 'SANTANDER', 'SICOOB (Credicampo)', 'SICOOB (Credivar)', 'SICREDI'],
-    'Luminárias - MG': ['BANCO DO BRASIL', 'BRADESCO', 'SICOOB (Credicampo)'],
-    'Machado - MG': ['BANCO DO BRASIL', 'BRADESCO', 'CAIXA', 'ITAÚ', 'SANTANDER', 'SICOOB (Agrocredi)', 'SICOOB (Copersul)', 'SICREDI'],
-    'Maria da Fé - MG': ['BANCO DO BRASIL', 'BRADESCO', 'SICOOB (Credivar)'],
-    'Minduri - MG': ['BRADESCO', 'SICOOB (Credivar)'],
-    'Monsenhor Paulo - MG': ['BANCO DO BRASIL', 'BRADESCO', 'SICOOB (Credivar)'],
-    'Monte Belo - MG': ['BANCO DO BRASIL', 'BRADESCO', 'CAIXA', 'SICOOB (Agrocredi)'],
-    'Natércia - MG': ['BRADESCO', 'SICOOB (Credisul)'],
-    'Nazareno - MG': ['BANCO DO BRASIL', 'BRADESCO', 'SICOOB (Credicampo)'],
-    'Nepomuceno - MG': ['BANCO DO BRASIL', 'BRADESCO', 'CAIXA', 'ITAÚ', 'SICOOB (Copersul)', 'SICOOB (Credivar)', 'SICREDI'],
-    'Olímpio Noronha - MG': ['BRADESCO', 'SICOOB (Credivar)'],
-    'Paraguaçu - MG': ['BANCO DO BRASIL', 'BRADESCO', 'CAIXA', 'ITAÚ', 'SICOOB (Copersul)', 'SICOOB (Credivar)', 'SICREDI'],
-    'Pedralva - MG': ['BANCO DO BRASIL', 'BRADESCO', 'SICOOB (Credisul)'],
-    'Perdões - MG': ['BANCO DO BRASIL', 'BRADESCO', 'CAIXA', 'ITAÚ', 'SICOOB (Credicampo)', 'SICREDI'],
-    'Piranguinho - MG': ['BANCO DO BRASIL', 'BRADESCO', 'SICOOB (Credisul)'],
-    'Poço Fundo - MG': ['BANCO DO BRASIL', 'BRADESCO', 'CAIXA', 'SICOOB (Agrocredi)', 'SICOOB (Copersul)', 'SICREDI'],
-    'Pouso Alegre - MG': ['BANCO DO BRASIL', 'BRADESCO', 'CAIXA', 'CRESOL', 'ITAÚ', 'MERCANTIL DO BRASIL', 'SANTANDER', 'SICOOB (Copersul)', 'SICOOB (Credisul)', 'SICREDI'],
-    'Pouso Alto - MG': ['BANCO DO BRASIL', 'BRADESCO', 'SICOOB (Credivar)'],
-    'Ribeirão Vermelho - MG': ['BRADESCO', 'SICOOB (Credicampo)'],
-    'Santa Rita do Sapucaí - MG': ['BANCO DO BRASIL', 'BRADESCO', 'CAIXA', 'ITAÚ', 'SANTANDER', 'SICOOB (Credisul)', 'SICREDI'],
-    'Santana da Vargem - MG': ['BANCO DO BRASIL', 'BRADESCO', 'SICOOB (Copersul)', 'SICOOB (Credivar)'],
-    'Santo Antônio do Amparo - MG': ['BANCO DO BRASIL', 'BRADESCO', 'CAIXA', 'SICOOB (Credicampo)', 'SICREDI'],
-    'São Bento Abade - MG': ['BRADESCO', 'SICOOB (Credivar)'],
-    'São Gonçalo do Sapucaí - MG': ['BANCO DO BRASIL', 'BRADESCO', 'CAIXA', 'ITAÚ', 'SICOOB (Credisul)', 'SICOOB (Credivar)', 'SICREDI'],
-    'São João da Mata - MG': ['BRADESCO', 'SICOOB (Copersul)'],
-    'São José do Alegre - MG': ['BRADESCO', 'SICOOB (Credisul)'],
-    'São Lourenço - MG': ['BANCO DO BRASIL', 'BRADESCO', 'CAIXA', 'ITAÚ', 'SANTANDER', 'SICOOB (Credivar)', 'SICREDI'],
-    'São Sebastião da Bela Vista - MG': ['BRADESCO', 'SICOOB (Credisul)'],
-    'São Sebastião do Rio Verde - MG': ['BRADESCO', 'SICOOB (Credivar)'],
-    'São Thomé das Letras - MG': ['BRADESCO', 'SICOOB (Credivar)'],
-    'Serrania - MG': ['BANCO DO BRASIL', 'BRADESCO', 'SICOOB (Credialfenas)'],
-    'Silvianópolis - MG': ['BANCO DO BRASIL', 'BRADESCO', 'SICOOB (Credisul)'],
-    'Soledade de Minas - MG': ['BRADESCO', 'SICOOB (Credivar)'],
-    'Três Corações - MG': ['BANCO DO BRASIL', 'BRADESCO', 'CAIXA', 'CRESOL', 'ITAÚ', 'MERCANTIL DO BRASIL', 'SANTANDER', 'SICOOB (Credivar)', 'SICREDI'],
-    'Três Pontas - MG': ['BANCO DO BRASIL', 'BRADESCO', 'CAIXA', 'CRESOL', 'ITAÚ', 'SANTANDER', 'SICOOB (Copersul)', 'SICOOB (Credivar)', 'SICREDI'],
-    'Turvolândia - MG': ['BRADESCO', 'SICOOB (Copersul)'],
-    'Varginha - MG': ['BANCO DO BRASIL', 'BRADESCO', 'CAIXA', 'CRESOL', 'ITAÚ', 'MERCANTIL DO BRASIL', 'SANTANDER', 'SICOOB (Copersul)', 'SICOOB (Credivar)', 'SICREDI'],
-    'Virgínia - MG': ['BANCO DO BRASIL', 'BRADESCO', 'SICOOB (Credivar)'],
-}
-
-INSTITUICOES_POR_SEDE = {
-    'POÇOS DE CALDAS (MG)': INSTITUICOES_POR_MUNICIPIO_100KM_POCOS_DE_CALDAS,
-    'VARGINHA (MG)': INSTITUICOES_POR_MUNICIPIO_100KM_VARGINHA,
-}
-
-
-# ============================================================================
-# 12. CATÁLOGO DE DOCUMENTOS ANEXÁVEIS, REGRAS MCR (PLANO SAFRA 2026/2027)
-#     E EXIGÊNCIAS POR INSTITUIÇÃO FINANCEIRA
-# ============================================================================
-CATALOGO_DOCS_ANEXOS = {
-    # --- PROPONENTE ---
-    'Identidade ou CNH': {
-        'categoria': 'PROPONENTE',
-        'checklist_key': 'prop_Identidade ou CNH',
-        'validade_dias': None,
-        'dica': 'Documento oficial com foto, legível (frente e verso), CPF visível e dentro da validade.',
-    },
-    'Comp. de endereço (atual)': {
-        'categoria': 'PROPONENTE',
-        'checklist_key': 'prop_Comp. de endereço (atual)',
-        'validade_dias': 90,
-        'dica': 'Conta de luz (CEMIG), água, telefone ou declaração emitida há no máximo 90 dias.',
-    },
-    'Cartão do Produtor': {
-        'categoria': 'PROPONENTE',
-        'checklist_key': 'prop_Cartão do Produtor',
-        'validade_dias': None,
-        'dica': 'Inscrição Estadual de Produtor Rural ativa em MG (SEF/MG) com dados da propriedade.',
-    },
-    'IRPF': {
-        'categoria': 'PROPONENTE',
-        'checklist_key': 'prop_IRPF',
-        'validade_dias': 365,
-        'dica': 'Declaração completa do último exercício + Recibo de Entrega + Anexo da Atividade Rural.',
-    },
-    'Guias (NF da Cultura)': {
-        'categoria': 'PROPONENTE',
-        'checklist_key': 'prop_Guias (NF da Cultura)',
-        'validade_dias': 365,
-        'dica': 'Notas Fiscais de Produtor / Guias de comercialização da safra para comprovar Renda Bruta Agropecuária.',
-    },
-    'Orçamento do bem': {
-        'categoria': 'PROPONENTE',
-        'checklist_key': 'prop_Orçamento do bem',
-        'validade_dias': 60,
-        'dica': 'Orçamento formal (com CNPJ do fornecedor, descrição técnica, valor unitário/total e validade) — obrigatório em Investimento.',
-    },
-    'CAF/DAP (Pronaf)': {
-        'categoria': 'PROPONENTE',
-        'checklist_key': 'prop_CAF/DAP (Pronaf)',
-        'validade_dias': None,
-        'dica': 'Cadastro Nacional da Agricultura Familiar (CAF) ATIVO e dentro da validade — obrigatório para PRONAF.',
-    },
-    'Cert. Casamento': {
-        'categoria': 'PROPONENTE',
-        'checklist_key': 'prop_Cert. Casamento',
-        'validade_dias': None,
-        'dica': 'Certidão de Casamento ou Escritura de União Estável (regime de bens visível).',
-    },
-    'Identidade/CNH Cônjuge': {
-        'categoria': 'PROPONENTE',
-        'checklist_key': 'prop_Identidade/CNH Cônjuge',
-        'validade_dias': None,
-        'dica': 'RG ou CNH legível do cônjuge/companheiro(a), obrigatória quando casado ou em união estável.',
-    },
-    'Contrato (Arrendamento, Parceria ou Comodato)': {
-        'categoria': 'PROPONENTE',
-        'checklist_key': 'prop_Contrato (Arrendamento, Parceria ou Comodato)',
-        'validade_dias': None,
-        'dica': 'Contrato vigente com prazo superior ao vencimento da operação, área definida, matrícula e firmas reconhecidas/registro.',
-    },
-    # --- IMÓVEL ---
-    'CAR': {
-        'categoria': 'IMOVEL',
-        'checklist_key': 'imov_CAR',
-        'validade_dias': None,
-        'dica': 'Recibo de Inscrição no CAR (SICAR) ATIVO, sem embargos ambientais, sobreposição em TI/UC ou desmatamento irregular (Res. CMN 5.193/2024).',
-    },
-    'ITR': {
-        'categoria': 'IMOVEL',
-        'checklist_key': 'imov_ITR',
-        'validade_dias': 365,
-        'dica': 'DIAC/DIAT e Recibo de Entrega do último exercício + CIB/NIRF e situação regular.',
-    },
-    'CCIR': {
-        'categoria': 'IMOVEL',
-        'checklist_key': 'imov_CCIR',
-        'validade_dias': 365,
-        'dica': 'Certificado de Cadastro de Imóvel Rural (INCRA) do exercício vigente com taxa quitada.',
-    },
-    'Certidão de Inteiro Teor (atual)': {
-        'categoria': 'IMOVEL',
-        'checklist_key': 'imov_Certidão de Inteiro Teor (atual)',
-        'validade_dias': 30,
-        'dica': 'Matrícula atualizada do Cartório de Registro de Imóveis (emitida há no máximo 30 dias) com certidão de ônus reais.',
-    },
-    # --- COOBRIGADOS / AVALISTAS ---
-    'Avalista — Identidade ou CNH': {
-        'categoria': 'COOBRIGADOS',
-        'checklist_key': 'coob_Identidade ou CNH',
-        'validade_dias': None,
-        'dica': 'Documento oficial com foto e CPF legível do Avalista.',
-    },
-    'Avalista — Identidade/CNH Cônjuge': {
-        'categoria': 'COOBRIGADOS',
-        'checklist_key': 'coob_Identidade/CNH Cônjuge',
-        'validade_dias': None,
-        'dica': 'RG ou CNH legível do Cônjuge do Avalista (obrigatória para outorga uxória quando casado).',
-    },
-    'Avalista — Certidão de Casamento': {
-        'categoria': 'COOBRIGADOS',
-        'checklist_key': 'coob_Certidão de Casamento',
-        'validade_dias': None,
-        'dica': 'Certidão de Casamento do Avalista com regime de bens.',
-    },
-    'Avalista — Comp. Endereço (atual)': {
-        'categoria': 'COOBRIGADOS',
-        'checklist_key': 'coob_Comp. Endereço (atual)',
-        'validade_dias': 90,
-        'dica': 'Comprovante de residência recente (até 90 dias) do Avalista.',
-    },
-    # --- OPERAÇÃO / EXIGÊNCIAS COMPLEMENTARES DOS BANCOS ---
-    'CND Federal / ITR (Receita Federal)': {
-        'categoria': 'OPERACAO_BANCO',
-        'checklist_key': '',
-        'validade_dias': 180,
-        'dica': 'Certidão Negativa de Débitos Relativos a Tributos Federais ou CND do Imóvel Rural (ITR) válida.',
-    },
-    'Levantamento Patrimonial / Balanço': {
-        'categoria': 'OPERACAO_BANCO',
-        'checklist_key': '',
-        'validade_dias': 180,
-        'dica': 'Exigido especialmente pelo Banco do Brasil (PRONAMP / Empresarial) e cooperativas para operações de maior porte.',
-    },
-    'Análise de Solo / Recomendação Agronômica': {
-        'categoria': 'OPERACAO_BANCO',
-        'checklist_key': '',
-        'validade_dias': 730,
-        'dica': 'Laudo de análise de solo para justificar correção, adubação e custeio agrícola.',
-    },
-    'Projeto Técnico / Planilha de Custos': {
-        'categoria': 'OPERACAO_BANCO',
-        'checklist_key': '',
-        'validade_dias': 90,
-        'dica': 'Projeto técnico agronômico ou plano simples assinado por responsável técnico (exigido em investimento/reforma).',
-    },
-    'Licença ou Dispensa Ambiental / Outorga': {
-        'categoria': 'OPERACAO_BANCO',
-        'checklist_key': '',
-        'validade_dias': None,
-        'dica': 'Licença ambiental, dispensa (SEMAD/MG) ou outorga de uso de água quando exigida para irrigação/construção.',
-    },
-    'Declaração / Comprovante de Renda Agropecuária (80%)': {
-        'categoria': 'OPERACAO_BANCO',
-        'checklist_key': '',
-        'validade_dias': 180,
-        'dica': 'Declaração/comprovação de que no mínimo 80% da renda bruta anual advém da atividade agropecuária (exigência MCR para PRONAMP).',
-    },
-    'Formulários / Autorizações Bancárias Assinadas (SCR/SICOR)': {
-        'categoria': 'OPERACAO_BANCO',
-        'checklist_key': '',
-        'validade_dias': 60,
-        'dica': 'Autorizações de consulta ao BACEN/SCR, SICOR, Termo Sicoob/BNDES ou Invest Caixa assinados.',
-    },
-    'Outro Documento Complementar': {
-        'categoria': 'OUTROS',
-        'checklist_key': '',
-        'validade_dias': None,
-        'dica': 'Qualquer documento adicional solicitado pela agência ou cooperativa.',
-    },
-}
-
-# Regras oficiais de enquadramento — Plano Safra 2026/2027 (Manual de Crédito Rural — MCR)
-REGRAS_ENQUADRAMENTO_MCR_2026_2027 = {
-    'PRONAF': {
-        'nome': 'PRONAF — Agricultura Familiar',
-        'rba_max': 500000.00,
-        'pct_agro_min': 50.0,
-        'exige_caf_dap': True,
-        'taxas_ref': '0,5% a 7,5% a.a. (Plano Safra 2026/2027)',
-        'resumo_mcr': 'Renda Bruta Familiar Anual até R$ 500.000,00, CAF/DAP ativa, até 4 módulos fiscais e mão de obra predominantemente familiar (MCR 10-2).',
-    },
-    'PRONAMP': {
-        'nome': 'PRONAMP — Médio Produtor Rural',
-        'rba_max': 3500000.00,
-        'pct_agro_min': 80.0,
-        'exige_caf_dap': False,
-        'taxas_ref': 'Até 9,0% a.a. custeio/investimento; Moderfrota Pronamp 11,5% a.a. (Plano Safra 2026/2027)',
-        'resumo_mcr': 'Renda Bruta Agropecuária Anual até R$ 3.500.000,00 com mínimo de 80% da renda originária da atividade agropecuária (MCR 8-1).',
-    },
-    'DEMAIS PRODUTORES': {
-        'nome': 'Demais Produtores — Empresarial / Grande Porte',
-        'rba_max': None,
-        'pct_agro_min': 0.0,
-        'exige_caf_dap': False,
-        'taxas_ref': 'Custeio Empresarial 12,5% a.a.; PCA 8%–9,5%; RenovAgro 8,5%–9,5%; Moderfrota 12,5%; Inovagro/Proirriga 11,5% a.a.',
-        'resumo_mcr': 'Produtores com Renda Bruta Anual acima de R$ 3.500.000,00 ou que não atendem ao critério de 80% de renda agropecuária do PRONAMP.',
-    },
-}
-
-# Exigências documentais específicas por instituição financeira
-EXIGENCIAS_BANCOS_CREDITO_RURAL = {
-    'BANCO DO BRASIL': {
-        'nome_exib': 'Banco do Brasil',
-        'docs_base': [
-            'Identidade ou CNH',
-            'Comp. de endereço (atual)',
-            'Cartão do Produtor',
-            'IRPF',
-            'Guias (NF da Cultura)',
-            'CAR',
-            'ITR',
-            'CCIR',
-            'Certidão de Inteiro Teor (atual)',
-        ],
-        'docs_pronaf': ['CAF/DAP (Pronaf)'],
-        'docs_pronamp': ['Levantamento Patrimonial / Balanço', 'Declaração / Comprovante de Renda Agropecuária (80%)'],
-        'docs_investimento': ['Orçamento do bem', 'Projeto Técnico / Planilha de Custos'],
-        'docs_nao_proprietario': ['Contrato (Arrendamento, Parceria ou Comodato)'],
-        'docs_avalista': ['Avalista — Identidade ou CNH', 'Avalista — Comp. Endereço (atual)'],
-        'observacoes': [
-            'Exige Autorização SCR/BACEN e SICOR assinados para Proponente, Avalista e Cônjuge.',
-            'Matrícula (Certidão de Inteiro Teor) com validade máxima de 30 dias.',
-            'No PRONAMP e Demais Produtores, o BB costuma exigir Levantamento Patrimonial atualizado e comprovação de ≥ 80% de renda agropecuária.',
-            'CAR ativo e sem sobreposição/embargo obrigatório (Res. CMN 5.193/2024).',
-        ],
-    },
-    'SICOOB': {
-        'nome_exib': 'Sicoob (Cooperativas Regionais)',
-        'docs_base': [
-            'Identidade ou CNH',
-            'Comp. de endereço (atual)',
-            'Cartão do Produtor',
-            'IRPF',
-            'Guias (NF da Cultura)',
-            'CAR',
-            'ITR',
-            'CCIR',
-            'Certidão de Inteiro Teor (atual)',
-        ],
-        'docs_pronaf': ['CAF/DAP (Pronaf)'],
-        'docs_pronamp': ['Declaração / Comprovante de Renda Agropecuária (80%)'],
-        'docs_investimento': ['Orçamento do bem', 'Projeto Técnico / Planilha de Custos'],
-        'docs_nao_proprietario': ['Contrato (Arrendamento, Parceria ou Comodato)'],
-        'docs_avalista': ['Avalista — Identidade ou CNH', 'Avalista — Comp. Endereço (atual)'],
-        'observacoes': [
-            'Exige Consulta BACEN/SCR, Autorização de Compartilhamento e Termo Sicoob assinados.',
-            'Operações com recursos BNDES exigem Declaração de Inexistência de Impedimento BNDES (Sicoob BNDES).',
-            'Para PRONAMP ou Moderfrota PRONAMP, exige declaração formal de mínimo de 80% de renda agropecuária.',
-            'Matrícula atualizada (≤ 30 dias) e CAR/CCIR/ITR regulares.',
-        ],
-    },
-    'CRESOL': {
-        'nome_exib': 'Cresol',
-        'docs_base': [
-            'Identidade ou CNH',
-            'Comp. de endereço (atual)',
-            'Cartão do Produtor',
-            'Guias (NF da Cultura)',
-            'CAR',
-            'ITR',
-            'CCIR',
-            'Certidão de Inteiro Teor (atual)',
-        ],
-        'docs_pronaf': ['CAF/DAP (Pronaf)'],
-        'docs_pronamp': ['IRPF', 'Declaração / Comprovante de Renda Agropecuária (80%)'],
-        'docs_investimento': ['Orçamento do bem', 'Projeto Técnico / Planilha de Custos'],
-        'docs_nao_proprietario': ['Contrato (Arrendamento, Parceria ou Comodato)'],
-        'docs_avalista': ['Avalista — Identidade ou CNH', 'Avalista — Comp. Endereço (atual)'],
-        'observacoes': [
-            'Exige Autorização de Consulta BACEN/SCR e Compartilhamento Cresol assinados.',
-            'Forte conferência da CAF/DAP ativa no PRONAF (verificar validade e renda familiar declarada).',
-            'CAR regular, CCIR quitado e matrícula atualizada (≤ 30 dias).',
-        ],
-    },
-    'CAIXA': {
-        'nome_exib': 'Caixa Econômica Federal',
-        'docs_base': [
-            'Identidade ou CNH',
-            'Comp. de endereço (atual)',
-            'Cartão do Produtor',
-            'IRPF',
-            'Guias (NF da Cultura)',
-            'CAR',
-            'ITR',
-            'CCIR',
-            'Certidão de Inteiro Teor (atual)',
-            'CND Federal / ITR (Receita Federal)',
-        ],
-        'docs_pronaf': ['CAF/DAP (Pronaf)'],
-        'docs_pronamp': ['Declaração / Comprovante de Renda Agropecuária (80%)'],
-        'docs_investimento': ['Orçamento do bem', 'Projeto Técnico / Planilha de Custos'],
-        'docs_nao_proprietario': ['Contrato (Arrendamento, Parceria ou Comodato)'],
-        'docs_avalista': ['Avalista — Identidade ou CNH', 'Avalista — Comp. Endereço (atual)'],
-        'observacoes': [
-            'Exige Autorização Caixa, formulário Invest Caixa (para investimentos) e CND Federal / ITR regular.',
-            'Matrícula atualizada (≤ 30 dias) e comprovante de endereço recente (≤ 90 dias).',
-            'CAR ativo e regularidade ambiental obrigatória (Res. CMN 5.193/2024).',
-        ],
-    },
-    'BRADESCO': {
-        'nome_exib': 'Banco Bradesco',
-        'docs_base': [
-            'Identidade ou CNH',
-            'Comp. de endereço (atual)',
-            'Cartão do Produtor',
-            'IRPF',
-            'Guias (NF da Cultura)',
-            'CAR',
-            'ITR',
-            'CCIR',
-            'Certidão de Inteiro Teor (atual)',
-        ],
-        'docs_pronaf': ['CAF/DAP (Pronaf)'],
-        'docs_pronamp': ['Declaração / Comprovante de Renda Agropecuária (80%)'],
-        'docs_investimento': ['Orçamento do bem', 'Projeto Técnico / Planilha de Custos'],
-        'docs_nao_proprietario': ['Contrato (Arrendamento, Parceria ou Comodato)'],
-        'docs_avalista': ['Avalista — Identidade ou CNH', 'Avalista — Comp. Endereço (atual)'],
-        'observacoes': [
-            'Exige Termo Bradesco e Autorização de Compartilhamento assinados.',
-            'Matrícula atualizada (≤ 30 dias), IRPF completo com Anexo da Atividade Rural e CAR regular.',
-        ],
-    },
-    'SICREDI': {
-        'nome_exib': 'Sicredi',
-        'docs_base': [
-            'Identidade ou CNH',
-            'Comp. de endereço (atual)',
-            'Cartão do Produtor',
-            'IRPF',
-            'Guias (NF da Cultura)',
-            'CAR',
-            'ITR',
-            'CCIR',
-            'Certidão de Inteiro Teor (atual)',
-        ],
-        'docs_pronaf': ['CAF/DAP (Pronaf)'],
-        'docs_pronamp': ['Declaração / Comprovante de Renda Agropecuária (80%)'],
-        'docs_investimento': ['Orçamento do bem', 'Projeto Técnico / Planilha de Custos'],
-        'docs_nao_proprietario': ['Contrato (Arrendamento, Parceria ou Comodato)'],
-        'docs_avalista': ['Avalista — Identidade ou CNH', 'Avalista — Comp. Endereço (atual)'],
-        'observacoes': [
-            'Exige cadastro de associado atualizado, consulta SCR/SICOR, matrícula ≤ 30 dias e CAR ativo.',
-            'Comprovação de renda agropecuária via IRPF e Notas Fiscais de Produtor.',
-        ],
-    },
-    'PADRAO': {
-        'nome_exib': 'Instituição Financeira (Padrão MCR)',
-        'docs_base': [
-            'Identidade ou CNH',
-            'Comp. de endereço (atual)',
-            'Cartão do Produtor',
-            'IRPF',
-            'Guias (NF da Cultura)',
-            'CAR',
-            'ITR',
-            'CCIR',
-            'Certidão de Inteiro Teor (atual)',
-        ],
-        'docs_pronaf': ['CAF/DAP (Pronaf)'],
-        'docs_pronamp': ['Declaração / Comprovante de Renda Agropecuária (80%)'],
-        'docs_investimento': ['Orçamento do bem', 'Projeto Técnico / Planilha de Custos'],
-        'docs_nao_proprietario': ['Contrato (Arrendamento, Parceria ou Comodato)'],
-        'docs_avalista': ['Avalista — Identidade ou CNH', 'Avalista — Comp. Endereço (atual)'],
-        'observacoes': [
-            'Aplica os critérios padrão do Manual de Crédito Rural (MCR — Plano Safra 2026/2027) e Res. CMN 5.193/2024.',
-            'Matrícula atualizada (≤ 30 dias), comprovante de residência (≤ 90 dias), CAR ativo, CCIR e ITR em dia.',
-        ],
-    },
-}
-
-
-# ============================================================================
-# 13. STATUS DE ACOMPANHAMENTO POR BANCO (ENVIO MULTIBANCO)
-# ============================================================================
-STATUS_ENVIO_BANCO_OPCOES = [
-    'AGUARDANDO ENVIO',
-    'ENVIADA / EM ANÁLISE',
-    'APROVADA',
-    'RECUSADA',
-    'DESISTÊNCIA',
 ]
