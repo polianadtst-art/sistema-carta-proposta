@@ -1,5 +1,5 @@
 # ============================================================================
-# ARQUIVO: doc_analyzer.py (Versão 48.0 — Regularize Assessoria Rural)
+# ARQUIVO: doc_analyzer.py (Versão 50.0 — Regularize Assessoria Rural)
 # O QUE ESTE ARQUIVO FAZ:
 #   1. Prepara e valida uploads de documentos (PDF, JPG, PNG, WEBP) para o banco.
 #   2. Executa o Motor Técnico de Enquadramento no Crédito Rural (Plano Safra
@@ -30,6 +30,7 @@ from config import (
     EXIGENCIAS_BANCOS_CREDITO_RURAL,
     PALAVRAS_CHAVE_GLEBA_KML,
     REGRAS_ENQUADRAMENTO_MCR_2026_2027,
+    SEDES_REGULARIZE,
 )
 from pdf_generator import fmt_doc, fmt_moeda, parse_moeda_br
 
@@ -1205,3 +1206,97 @@ def gerar_mensagem_whatsapp_representante_abs(dados_proposta, cpf_rep="", nome_r
     ]
     return "\n".join(linhas)
 
+
+def _extrair_cidade_unidade_abs(dados_proposta):
+    """Retorna o nome limpo da unidade Regularize (ex.: 'Poços de Caldas') a partir da proposta."""
+    d = dados_proposta or {}
+    sede = str(d.get("sede_regularize") or "").strip()
+    if sede and sede in SEDES_REGULARIZE:
+        return str(SEDES_REGULARIZE[sede].get("cidade_padrao") or "").strip()
+    return ""
+
+
+def gerar_mensagem_whatsapp_senha_gov_abs(dados_proposta, nome_rep="", modelo="completa"):
+    """
+    Gera mensagem pronta para WhatsApp Business solicitando acesso ao Gov.br com foco em
+    segurança, sigilo profissional e LGPD, puxando automaticamente o nome do cliente da proposta,
+    o representante e a unidade da Regularize Assessoria Rural.
+    modelo: 'completa' (padrão) ou 'curta'.
+    """
+    d = dados_proposta or {}
+    nome_cli = str(d.get("cliente_nome") or "Produtor(a)").strip()
+    rep = str(nome_rep or "").strip()
+    cidade_unid = _extrair_cidade_unidade_abs(d)
+    sufixo_unid = f" ({cidade_unid})" if cidade_unid else ""
+
+    if rep:
+        apresentacao = f"Aqui é {rep}, da *Regularize Assessoria Rural*{sufixo_unid}."
+        assinatura = f"*{rep} — Regularize Assessoria Rural*"
+    else:
+        apresentacao = f"Aqui é da equipe *Regularize Assessoria Rural*{sufixo_unid}."
+        assinatura = "*Equipe Regularize Assessoria Rural*"
+
+    if str(modelo or "").strip().lower() == "curta":
+        linhas = [
+            f"Olá, *{nome_cli}*! Tudo bem? {apresentacao}",
+            "",
+            "Para agilizar a sua proposta de crédito rural e verificarmos o desconto na taxa de juros do Plano Safra no portal *Agro Brasil + Sustentável* (Ministério da Agricultura), podemos fazer toda a consulta e emitir o Relatório Socioambiental (RASOE) diretamente para você, sem te dar trabalho com o sistema.",
+            "",
+            "Se quiser que a nossa equipe resolva isso agora, basta me informar por aqui a sua *senha do Gov.br* (o seu CPF já consta na proposta).",
+            "",
+            "Pode ficar totalmente tranquilo(a) quanto à segurança:",
+            "• A *Regularize Assessoria Rural* atua com rigoroso sigilo profissional e em conformidade com a *LGPD*;",
+            "• O acesso é usado *exclusivamente* para emitir a documentação da sua proposta;",
+            "• Assim que finalizarmos a emissão, aviso na hora aqui no WhatsApp para você poder trocar a senha, se preferir.",
+            "",
+            "Qualquer dúvida, pode me chamar por mensagem ou ligação!",
+            "",
+            assinatura,
+        ]
+        return "\n".join(linhas)
+
+    linhas = [
+        f"Olá, *{nome_cli}*! Tudo bem? {apresentacao}",
+        "",
+        "Estamos avançando na montagem da sua proposta de crédito rural e o próximo passo é consultar a qualificação socioambiental da sua propriedade no portal *Agro Brasil + Sustentável* (Ministério da Agricultura), para emitir o Relatório Socioambiental (RASOE) e verificar o direito à *redução da taxa de juros no Plano Safra*.",
+        "",
+        "Para poupar o seu tempo com as telas do portal, a nossa equipe técnica pode fazer todo o procedimento e a emissão diretamente por aqui. Para isso, basta nos enviar a sua *senha de acesso ao Gov.br* (o seu CPF já está no cadastro da proposta) — e, caso o aplicativo peça código de verificação na hora, avisamos no momento exato.",
+        "",
+        "Sabemos que esse acesso é pessoal e tratamos seus dados com máxima seriedade:",
+        "🔒 *Finalidade exclusiva:* o acesso é utilizado única e exclusivamente para consultar o portal *Agro Brasil + Sustentável* e emitir os documentos necessários à sua proposta.",
+        "📄 *Sigilo e LGPD:* todas as informações são protegidas por sigilo profissional da *Regularize Assessoria Rural*, em total conformidade com a Lei Geral de Proteção de Dados (LGPD) e o termo da nossa prestação de serviços.",
+        "✅ *Transparência total:* assim que concluirmos a emissão do relatório, avisamos você imediatamente por aqui para que, se desejar, possa alterar a senha logo em seguida com total tranquilidade.",
+        "",
+        "*(E, caso prefira não passar a senha, também podemos fazer pelo cadastro de representante no portal — é só me dizer que envio o passo a passo).*",
+        "",
+        "Fico à disposição por aqui ou por ligação para qualquer dúvida. Conte sempre com a nossa equipe!",
+        "",
+        "Atenciosamente,",
+        assinatura,
+    ]
+    return "\n".join(linhas)
+
+
+def gerar_roteiro_audio_gov_abs(dados_proposta, nome_rep=""):
+    """
+    Gera roteiro curto de áudio (~15s) para enviar junto da mensagem no WhatsApp Business,
+    reforçando proximidade e confiança para o produtor rural.
+    """
+    d = dados_proposta or {}
+    nome_cli = str(d.get("cliente_nome") or "Produtor(a)").strip()
+    primeiro_nome_cli = nome_cli.split()[0].title() if nome_cli and nome_cli != "Produtor(a)" else "tudo bem"
+    rep = str(nome_rep or "").strip()
+    quem = f"{rep}, da Regularize" if rep else "da equipe da Regularize"
+
+    if primeiro_nome_cli == "tudo bem":
+        saud = "Olá, tudo bem?"
+    else:
+        saud = f"Oi, {primeiro_nome_cli}, tudo bem?"
+
+    return (
+        f"{saud} Aqui é {quem}. Te mandei a mensagem aí em cima certinha. "
+        f"Para facilitar para você e a gente já puxar o relatório do Agro Brasil + Sustentável "
+        f"para ver a redução de juros da sua proposta, se quiser me passar a senha do Gov.br "
+        f"a gente faz tudo aqui no escritório, com todo o sigilo, e assim que terminar já te aviso "
+        f"para você trocar a senha se quiser. Qualquer dúvida, pode me ligar!"
+    )

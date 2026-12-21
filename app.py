@@ -1,5 +1,5 @@
 # ============================================================================
-# ARQUIVO: app.py (Versão 49.0 — Regularize Assessoria Rural)
+# ARQUIVO: app.py (Versão 50.0 — Regularize Assessoria Rural)
 # O QUE ESTE ARQUIVO FAZ:
 #   Sistema web multiusuário em Português do Brasil (PT-BR) conectado ao
 #   PostgreSQL (Supabase), com:
@@ -88,7 +88,9 @@ from doc_analyzer import (
     avaliar_enquadramento_e_banco,
     avaliar_enquadramento_multibanco,
     gerar_mensagem_whatsapp_representante_abs,
+    gerar_mensagem_whatsapp_senha_gov_abs,
     gerar_parecer_consolidado_ia,
+    gerar_roteiro_audio_gov_abs,
     mapear_plano_correcao_abs,
     identificar_documento_automatico,
     preparar_arquivo_para_upload,
@@ -7798,30 +7800,57 @@ if aba_ativa == "📋 1. Nova Proposta & Cliente":
 
             # Passo a passo de cadastro de representantes + Gerador de mensagem WhatsApp para o produtor
             tab_abs_wpp, tab_abs_guia, tab_abs_corr = st.tabs([
-                "📲 Mensagem WhatsApp p/ Produtor Liberar Representante",
+                "📲 Mensagem WhatsApp p/ Produtor (Gov.br / Representante)",
                 "📋 Passo a Passo: Cadastrar Representantes",
                 "🛠️ Guia de Correções por Órgão (Se Reprovado)",
             ])
 
             with tab_abs_wpp:
-                rw1, rw2 = st.columns([1.2, 1.8])
-                cpf_rep_abs = rw1.text_input(
-                    "CPF do Representante Regularize (opcional):",
-                    key="txt_cpf_rep_regularize_abs",
-                    placeholder="000.000.000-00",
+                modelo_msg_abs = st.radio(
+                    "Modelo de mensagem para o cliente:",
+                    options=[
+                        "🔐 Solicitar Senha Gov.br (Completa — Segurança & LGPD)",
+                        "🔐 Solicitar Senha Gov.br (Curta — Direta p/ Celular)",
+                        "👤 Autorizar Representante (Sem Senha)",
+                    ],
+                    horizontal=True,
+                    key="rad_modelo_msg_wpp_abs",
                 )
-                nome_rep_abs = rw2.text_input(
-                    "Nome do Representante Regularize (opcional):",
-                    value=st.session_state.get("usuario_nome") or "",
-                    key="txt_nome_rep_regularize_abs",
-                )
-                msg_wpp_abs = gerar_mensagem_whatsapp_representante_abs(
-                    d_prop_analise,
-                    cpf_rep=cpf_rep_abs,
-                    nome_rep=nome_rep_abs,
-                )
+                if modelo_msg_abs == "👤 Autorizar Representante (Sem Senha)":
+                    rw1, rw2 = st.columns([1.2, 1.8])
+                    cpf_rep_abs = rw1.text_input(
+                        "CPF do Representante Regularize (opcional):",
+                        key="txt_cpf_rep_regularize_abs",
+                        placeholder="000.000.000-00",
+                    )
+                    nome_rep_abs = rw2.text_input(
+                        "Nome do Representante Regularize (opcional):",
+                        value=st.session_state.get("usuario_nome") or "",
+                        key="txt_nome_rep_regularize_abs",
+                    )
+                    msg_wpp_abs = gerar_mensagem_whatsapp_representante_abs(
+                        d_prop_analise,
+                        cpf_rep=cpf_rep_abs,
+                        nome_rep=nome_rep_abs,
+                    )
+                else:
+                    nome_rep_abs = st.text_input(
+                        "Nome do Atendente / Representante Regularize:",
+                        value=st.session_state.get("usuario_nome") or "",
+                        key="txt_nome_rep_regularize_abs",
+                    )
+                    tipo_mod_gov = "curta" if "Curta" in modelo_msg_abs else "completa"
+                    msg_wpp_abs = gerar_mensagem_whatsapp_senha_gov_abs(
+                        d_prop_analise,
+                        nome_rep=nome_rep_abs,
+                        modelo=tipo_mod_gov,
+                    )
                 st.caption("Clique no ícone de copiar no canto superior direito da caixa abaixo e envie no WhatsApp Business do cliente:")
                 st.code(msg_wpp_abs, language="text")
+                if modelo_msg_abs != "👤 Autorizar Representante (Sem Senha)":
+                    with st.expander("🎙️ Roteiro curto de áudio (~15s) para enviar junto no WhatsApp", expanded=False):
+                        st.caption("Ler/gravar este áudio rápido logo após o texto costuma aumentar a confiança do produtor:")
+                        st.code(gerar_roteiro_audio_gov_abs(d_prop_analise, nome_rep=nome_rep_abs), language="text")
 
             with tab_abs_guia:
                 st.markdown(
