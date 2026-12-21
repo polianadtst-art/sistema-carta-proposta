@@ -1,5 +1,5 @@
 # ============================================================================
-# ARQUIVO: app.py (Versão 48.0 — Regularize Assessoria Rural)
+# ARQUIVO: app.py (Versão 49.0 — Regularize Assessoria Rural)
 # O QUE ESTE ARQUIVO FAZ:
 #   Sistema web multiusuário em Português do Brasil (PT-BR) conectado ao
 #   PostgreSQL (Supabase), com:
@@ -1225,7 +1225,8 @@ def _testar_conexao_ativa():
 
 def verificar_login():
     """Autentica o usuário na tabela usuarios_sistema com diagnóstico prático de conexão."""
-    st.markdown(f"## 🌱 {EMPRESA['nome_fantasia']}") if not st.session_state.get("usuario_logado") else None
+    if not st.session_state.get("usuario_logado"):
+        st.markdown(f"## 🌱 {EMPRESA['nome_fantasia']}")
 
     if not st.session_state.get("_usuarios_sincronizados"):
         ok_db, exc_db = _testar_conexao_ativa()
