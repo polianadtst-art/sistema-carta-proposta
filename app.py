@@ -1,5 +1,5 @@
 # ============================================================================
-# ARQUIVO: app.py (Versão 47.0 — Regularize Assessoria Rural)
+# ARQUIVO: app.py (Versão 48.0 — Regularize Assessoria Rural)
 # O QUE ESTE ARQUIVO FAZ:
 #   Sistema web multiusuário em Português do Brasil (PT-BR) conectado ao
 #   PostgreSQL (Supabase), com:
@@ -45,6 +45,8 @@ import pandas as pd
 import streamlit as st
 import streamlit.components.v1 as components
 from sqlalchemy import create_engine, text
+from sqlalchemy.exc import OperationalError, SQLAlchemyError
+from sqlalchemy.pool import NullPool
 
 from config import (
     ADMIN_MASTER_EMAILS,
@@ -250,152 +252,292 @@ st.markdown(
 
 
 # ============================================================================
-# 2. CONEXÃO SEGURA COM O POSTGRESQL (SUPABASE) E ATUALIZAÇÃO AUTOMÁTICA
+# 2. CONEXÃO SEGURA COM O POSTGRESQL (SUPABASE) E DIAGNÓSTICO AUTOMÁTICO
 # ============================================================================
+def _mascarar_credenciais_erro(msg):
+    """Remove qualquer usuário/senha/URI completa antes de exibir erro técnico na tela."""
+    txt = str(msg or "")
+    # Mascara postgres(ql)://user:pass@host -> postgres://***:***@host
+    txt = re.sub(r"(postgres(?:ql)?(?:\+[a-z0-9_]+)?://)[^@\s]+@", r"\1***:***@", txt, flags=re.I)
+    txt = re.sub(r"(password\s*=\s*)['\"]?[^'\"\s]+['\"]?", r"\1***", txt, flags=re.I)
+    return txt.strip()
+
+
+def _normalizar_url_postgres(url_bruta):
+    """
+    Normaliza a string DATABASE_URL para SQLAlchemy + psycopg v3 e detecta modo Pooler.
+    Retorna (url_normalizada, usa_transaction_pooler, eh_psycopg2, aviso_formato).
+    """
+    url = str(url_bruta or "").strip().strip('"').strip("'")
+    if not url:
+        return "", False, False, "A variável DATABASE_URL está vazia nos Secrets."
+
+    eh_psycopg2 = "psycopg2" in url.lower()
+    if url.startswith("postgres://"):
+        url = url.replace("postgres://", "postgresql+psycopg://", 1)
+    elif url.startswith("postgresql://"):
+        url = url.replace("postgresql://", "postgresql+psycopg://", 1)
+
+    parsed = urllib.parse.urlsplit(url)
+    host_low = (parsed.hostname or "").lower()
+    porta = parsed.port
+    eh_local = host_low in ("localhost", "127.0.0.1", "::1")
+    usa_tx_pooler = (porta == 6543)
+
+    # Garante sslmode=require para bancos remotos (exigência do Supabase)
+    query_params = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+    if not eh_local and "sslmode" not in {k.lower() for k in query_params.keys()}:
+        query_params["sslmode"] = ["require"]
+        nova_query = urllib.parse.urlencode(query_params, doseq=True)
+        url = urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, parsed.path, nova_query, parsed.fragment))
+
+    aviso = ""
+    if host_low.startswith("db.") and host_low.endswith(".supabase.co"):
+        aviso = "Você está usando o endereço direto (IPv6). Se houver falha de rede, troque pela string 'Session pooler' (porta 5432, *.pooler.supabase.com) em Supabase → Connect."
+
+    return url, usa_tx_pooler, eh_psycopg2, aviso
+
+
+def _diagnosticar_erro_banco(exc, aviso_url=""):
+    """Traduz erros técnicos do PostgreSQL/Supabase em diagnóstico prático em Português."""
+    raw = str(exc or "")
+    low = raw.lower()
+    resumo_seguro = _mascarar_credenciais_erro(raw)
+
+    if any(k in low for k in ("password authentication failed", "auth failed", "authentication failed")):
+        return (
+            "Senha do banco de dados incorreta nos Secrets",
+            "A senha configurada em `DATABASE_URL` não confere com a senha atual do projeto no Supabase (ou contém símbolos especiais como `@`, `#`, `?` sem codificação).",
+            "Abra **Supabase → Project Settings → Database** (ou redefina a senha para apenas letras e números), depois atualize `DATABASE_URL` em **Manage app → ⋮ → Settings → Secrets** e clique em **Save**.",
+            resumo_seguro,
+        )
+    if any(k in low for k in ("tenant or user not found", "no such host", "could not translate host", "name or service not known", "nodename nor servname", "temporary failure in name resolution")):
+        return (
+            "Banco Supabase pausado ou endereço DATABASE_URL desatualizado",
+            "O servidor não localizou o projeto/usuário do Supabase. No plano Free, o Supabase pausa projetos após 1 semana sem uso (e o usuário do pooler precisa estar no formato `postgres.<REF>`).",
+            "1) Acesse o **Painel do Supabase** e, se o projeto estiver **Paused**, clique em **Resume project** (aguarde ~1 a 2 min).  \n2) Se já estiver ativo, clique em **Connect → Session pooler**, copie a string nova e atualize `DATABASE_URL` nos **Secrets**.",
+            resumo_seguro,
+        )
+    if any(k in low for k in ("network is unreachable", "cannot assign requested address", "address family", "ipv6")):
+        return (
+            "Conexão direta IPv6 incompatível com o Streamlit Cloud",
+            "A string atual aponta para o endereço direto (`db.<ref>.supabase.co`), que usa IPv6 e costuma falhar no Streamlit Cloud.",
+            "No **Supabase → Connect**, selecione **Session pooler** (porta `5432`, host `*.pooler.supabase.com` — IPv4), copie a URI e substitua `DATABASE_URL` em **Manage app → ⋮ → Settings → Secrets**.",
+            resumo_seguro,
+        )
+    if any(k in low for k in ("max clients", "too many connections", "emaxconn")):
+        return (
+            "Limite de conexões simultâneas do Supabase atingido",
+            "Muitas abas ou reinicializações abriram conexões ao mesmo tempo no plano Nano/Free.",
+            "Aguarde cerca de 20 segundos e clique em **🔄 Testar Conexão Novamente** abaixo (esta versão v48 já reduz o pool automaticamente para evitar esse problema).",
+            resumo_seguro,
+        )
+    if any(k in low for k in ("ssl", "certificate", "tls")):
+        return (
+            "Falha de SSL na conexão com o Supabase",
+            "A negociação segura TLS/SSL com o banco foi recusada ou está sem `sslmode=require`.",
+            "Confira em **Supabase → Connect → Session pooler** a string atualizada (certifique-se de que não há espaços extras em `DATABASE_URL`) e salve nos **Secrets**.",
+            resumo_seguro,
+        )
+    if any(k in low for k in ("timeout", "timed out", "connection refused", "server closed the connection")):
+        return (
+            "O banco de dados no Supabase não respondeu",
+            "Normalmente ocorre quando o projeto foi pausado por inatividade ou ainda está acordando após ser reativado.",
+            "Abra o **Painel do Supabase**, confirme se o status está **Active** (se estiver **Paused**, clique em **Resume project**), aguarde ~1 minuto e clique em **🔄 Testar Conexão Novamente**.",
+            resumo_seguro,
+        )
+    det_extra = f"\n\n💡 **Dica:** {aviso_url}" if aviso_url else ""
+    return (
+        "Não foi possível conectar ao banco de dados (Supabase)",
+        "O Streamlit Cloud não conseguiu abrir a conexão PostgreSQL usando a `DATABASE_URL` configurada." + det_extra,
+        "1) Abra o **Painel do Supabase** e clique em **Resume project** se estiver pausado.  \n2) Se continuar, em **Supabase → Connect → Session pooler**, copie a nova URI e cole em `DATABASE_URL` nos **Secrets** do Streamlit.",
+        resumo_seguro,
+    )
+
+
+def _exibir_painel_erro_banco(exc, aviso_url=""):
+    """Mostra diagnóstico limpo na tela (sem expor senha) com botões práticos para resolver."""
+    titulo, explicacao, acao, resumo_seguro = _diagnosticar_erro_banco(exc, aviso_url=aviso_url)
+    st.error(f"### 🔌 {titulo}\n\n{explicacao}\n\n**Como resolver agora:**\n{acao}")
+
+    c_btn1, c_btn2 = st.columns(2)
+    if c_btn1.button("🔄 Testar Conexão Novamente", type="primary", use_container_width=True, key="btn_retry_db_conn"):
+        st.cache_resource.clear()
+        st.session_state.pop("_usuarios_sincronizados", None)
+        st.session_state.pop("_db_erro_startup", None)
+        st.rerun()
+    c_btn2.link_button("🌐 Abrir Painel do Supabase", "https://supabase.com/dashboard/projects", use_container_width=True)
+
+    with st.expander("🔍 Ver detalhe técnico (sem senha)", expanded=False):
+        st.code(f"{type(exc).__name__}: {resumo_seguro[:600]}", language="text")
+
+
+def _executar_migracoes_schema(eng):
+    """Executa migrações idempotentes (ALTER/CREATE IF NOT EXISTS) ao abrir o sistema."""
+    with eng.begin() as conn:
+        conn.execute(text("ALTER TABLE propostas ADD COLUMN IF NOT EXISTS parecer_agencia TEXT DEFAULT ''"))
+        conn.execute(text("ALTER TABLE propostas ADD COLUMN IF NOT EXISTS banco_municipio VARCHAR(120) DEFAULT ''"))
+        conn.execute(text("ALTER TABLE propostas ADD COLUMN IF NOT EXISTS valor_cheio_os NUMERIC(15,2) DEFAULT 0"))
+        conn.execute(text("ALTER TABLE propostas ADD COLUMN IF NOT EXISTS desconto_faixa NUMERIC(15,2) DEFAULT 0"))
+        conn.execute(text("ALTER TABLE propostas ADD COLUMN IF NOT EXISTS desconto_extra NUMERIC(15,2) DEFAULT 0"))
+        conn.execute(text("ALTER TABLE propostas ADD COLUMN IF NOT EXISTS atualizado_em TIMESTAMP DEFAULT NOW()"))
+        conn.execute(text("ALTER TABLE propostas ADD COLUMN IF NOT EXISTS atualizado_por VARCHAR(180) DEFAULT ''"))
+        conn.execute(text("ALTER TABLE propostas ADD COLUMN IF NOT EXISTS status_proposta VARCHAR(30) DEFAULT 'EM ANDAMENTO'"))
+        conn.execute(text("ALTER TABLE propostas ADD COLUMN IF NOT EXISTS data_baixa DATE"))
+        conn.execute(text("ALTER TABLE propostas ADD COLUMN IF NOT EXISTS historico_pagamento JSONB DEFAULT '[]'::jsonb"))
+        conn.execute(text("ALTER TABLE propostas ADD COLUMN IF NOT EXISTS recibo_anexado JSONB DEFAULT '{}'::jsonb"))
+        conn.execute(text("ALTER TABLE propostas ADD COLUMN IF NOT EXISTS senha_gov_br VARCHAR(180) DEFAULT ''"))
+        conn.execute(text("ALTER TABLE propostas ADD COLUMN IF NOT EXISTS observacoes_internas TEXT DEFAULT ''"))
+        conn.execute(text("ALTER TABLE propostas ADD COLUMN IF NOT EXISTS garantia_real_tipo VARCHAR(150) DEFAULT ''"))
+        conn.execute(text("ALTER TABLE propostas ADD COLUMN IF NOT EXISTS garantia_real_imovel VARCHAR(200) DEFAULT ''"))
+        conn.execute(text("ALTER TABLE propostas ADD COLUMN IF NOT EXISTS garantia_real_matricula VARCHAR(120) DEFAULT ''"))
+        conn.execute(text("ALTER TABLE propostas ADD COLUMN IF NOT EXISTS descricao_acrescimos TEXT DEFAULT ''"))
+        conn.execute(text("ALTER TABLE propostas ADD COLUMN IF NOT EXISTS glebas_kml JSONB DEFAULT '[]'::jsonb"))
+        conn.execute(text("ALTER TABLE propostas ADD COLUMN IF NOT EXISTS geo_anexo JSONB DEFAULT '{}'::jsonb"))
+        conn.execute(text("ALTER TABLE propostas ADD COLUMN IF NOT EXISTS numero_car VARCHAR(80) DEFAULT ''"))
+        conn.execute(text("ALTER TABLE propostas ADD COLUMN IF NOT EXISTS bancos_adicionais JSONB DEFAULT '[]'::jsonb"))
+        conn.execute(text("ALTER TABLE propostas ADD COLUMN IF NOT EXISTS analise_enquadramento JSONB DEFAULT '{}'::jsonb"))
+        conn.execute(text("""
+            CREATE TABLE IF NOT EXISTS proposta_documentos (
+                id SERIAL PRIMARY KEY,
+                proposta_id INTEGER NOT NULL REFERENCES propostas(id) ON DELETE CASCADE,
+                categoria VARCHAR(40) NOT NULL DEFAULT 'OUTROS',
+                tipo_documento VARCHAR(140) NOT NULL,
+                nome_arquivo VARCHAR(255) NOT NULL,
+                mime_type VARCHAR(120) NOT NULL DEFAULT 'application/pdf',
+                tamanho_bytes INTEGER NOT NULL DEFAULT 0,
+                conteudo_bytes BYTEA NOT NULL,
+                data_emissao DATE,
+                data_validade DATE,
+                status_analise VARCHAR(30) NOT NULL DEFAULT 'PENDENTE',
+                analise_ia JSONB NOT NULL DEFAULT '{}'::jsonb,
+                observacao TEXT DEFAULT '',
+                enviado_por VARCHAR(180) DEFAULT '',
+                enviado_em TIMESTAMP DEFAULT NOW()
+            )
+        """))
+        conn.execute(text("CREATE INDEX IF NOT EXISTS idx_proposta_docs_pid ON proposta_documentos (proposta_id)"))
+        conn.execute(text("ALTER TABLE propostas ADD COLUMN IF NOT EXISTS sede_regularize VARCHAR(80) DEFAULT 'MATRIZ — DIVINO (MG)'"))
+        conn.execute(text("UPDATE propostas SET sede_regularize = 'MATRIZ — DIVINO (MG)' WHERE COALESCE(sede_regularize, '') = ''"))
+        conn.execute(text("UPDATE propostas SET status_proposta = 'EM ANDAMENTO' WHERE COALESCE(status_proposta, '') = ''"))
+        conn.execute(text("UPDATE propostas SET atualizado_em = COALESCE(atualizado_em, criado_em, NOW()) WHERE atualizado_em IS NULL"))
+        conn.execute(text("UPDATE propostas SET atualizado_por = COALESCE(NULLIF(atualizado_por, ''), criado_por, '') WHERE COALESCE(atualizado_por, '') = ''"))
+        conn.execute(text(
+            "INSERT INTO aux_listas_gerais (categoria, valor) VALUES ('CARENCIA', 'SIM (1 ano)') "
+            "ON CONFLICT (categoria, valor) DO NOTHING"
+        ))
+        conn.execute(text("""
+            CREATE TABLE IF NOT EXISTS usuarios_sistema (
+                email VARCHAR(180) PRIMARY KEY,
+                nome VARCHAR(180) NOT NULL DEFAULT '',
+                senha_hash VARCHAR(255) NOT NULL,
+                perfil VARCHAR(40) NOT NULL DEFAULT 'ATENDENTE',
+                ativo BOOLEAN NOT NULL DEFAULT TRUE,
+                permissoes JSONB NOT NULL DEFAULT '{}'::jsonb,
+                criado_por VARCHAR(180) DEFAULT 'sistema',
+                criado_em TIMESTAMP DEFAULT NOW(),
+                atualizado_em TIMESTAMP DEFAULT NOW(),
+                ultimo_acesso TIMESTAMP
+            )
+        """))
+        conn.execute(text("ALTER TABLE usuarios_sistema ADD COLUMN IF NOT EXISTS ultimo_acesso TIMESTAMP"))
+        conn.execute(text("ALTER TABLE usuarios_sistema ADD COLUMN IF NOT EXISTS sede_unidade VARCHAR(80) DEFAULT 'MATRIZ — DIVINO (MG)'"))
+        conn.execute(text("UPDATE usuarios_sistema SET sede_unidade = 'MATRIZ — DIVINO (MG)' WHERE COALESCE(sede_unidade, '') = ''"))
+        conn.execute(text("ALTER TABLE clientes ADD COLUMN IF NOT EXISTS sede_unidade VARCHAR(80) DEFAULT 'MATRIZ — DIVINO (MG)'"))
+        conn.execute(text("""
+            UPDATE clientes c
+            SET sede_unidade = COALESCE(
+                (
+                    SELECT COALESCE(NULLIF(p.sede_regularize, ''), 'MATRIZ — DIVINO (MG)')
+                    FROM propostas p
+                    WHERE p.cliente_cpf_cnpj = c.cpf_cnpj
+                    ORDER BY p.id DESC
+                    LIMIT 1
+                ),
+                'MATRIZ — DIVINO (MG)'
+            )
+            WHERE COALESCE(c.sede_unidade, '') = ''
+        """))
+        conn.execute(text("""
+            CREATE TABLE IF NOT EXISTS configuracoes_sistema (
+                chave VARCHAR(100) PRIMARY KEY,
+                valor JSONB NOT NULL DEFAULT '{}'::jsonb,
+                atualizado_por VARCHAR(180) DEFAULT 'sistema',
+                atualizado_em TIMESTAMP DEFAULT NOW()
+            )
+        """))
+        conn.execute(text("ALTER TABLE usuarios_sistema ADD COLUMN IF NOT EXISTS senha_cofre TEXT DEFAULT ''"))
+        conn.execute(text("ALTER TABLE usuarios_sistema ADD COLUMN IF NOT EXISTS senha_alterada_em TIMESTAMP"))
+        conn.execute(text("ALTER TABLE usuarios_sistema ADD COLUMN IF NOT EXISTS senha_alterada_por VARCHAR(180) DEFAULT ''"))
+        conn.execute(text("""
+            CREATE TABLE IF NOT EXISTS historico_senhas_cofre (
+                id SERIAL PRIMARY KEY,
+                usuario_email VARCHAR(180) NOT NULL,
+                usuario_nome VARCHAR(180) DEFAULT '',
+                senha_cofre TEXT NOT NULL,
+                alterado_por VARCHAR(180) NOT NULL,
+                origem VARCHAR(80) DEFAULT 'Alteração de senha',
+                alterado_em TIMESTAMP DEFAULT NOW()
+            )
+        """))
+        conn.execute(text("""
+            CREATE TABLE IF NOT EXISTS auditoria_sistema (
+                id SERIAL PRIMARY KEY,
+                data_hora TIMESTAMP DEFAULT NOW(),
+                usuario_email VARCHAR(180) NOT NULL,
+                acao VARCHAR(120) NOT NULL,
+                detalhes TEXT DEFAULT ''
+            )
+        """))
+
+
 @st.cache_resource
 def conectar_banco():
     """Conecta ao PostgreSQL usando a variável DATABASE_URL salva nos Secrets."""
     if "DATABASE_URL" not in st.secrets:
-        st.error(
-            "❌ Configuração pendente: 'DATABASE_URL' não foi encontrada nos Segredos (Secrets).\n"
-            "Acesse Gerenciar aplicativo -> Configurações -> Segredos e cole o link do Supabase."
-        )
-        st.stop()
+        return None, "MISSING_SECRET", ""
 
-    url = st.secrets["DATABASE_URL"]
-    if url.startswith("postgresql://"):
-        url = url.replace("postgresql://", "postgresql+psycopg://", 1)
+    url, usa_tx_pooler, eh_psycopg2, aviso_url = _normalizar_url_postgres(st.secrets["DATABASE_URL"])
+    if not url:
+        return None, ValueError(aviso_url or "DATABASE_URL vazia."), aviso_url
 
-    eng = create_engine(
-        url,
-        pool_pre_ping=True,
-        pool_size=5,
-        max_overflow=10,
-    )
+    connect_args = {"connect_timeout": 15}
+    if not eh_psycopg2:
+        # Evita erros de prepared statements com Supabase Transaction Pooler (Supavisor) e psycopg v3
+        connect_args["prepare_threshold"] = None
 
     try:
-        with eng.begin() as conn:
-            conn.execute(text("ALTER TABLE propostas ADD COLUMN IF NOT EXISTS parecer_agencia TEXT DEFAULT ''"))
-            conn.execute(text("ALTER TABLE propostas ADD COLUMN IF NOT EXISTS banco_municipio VARCHAR(120) DEFAULT ''"))
-            conn.execute(text("ALTER TABLE propostas ADD COLUMN IF NOT EXISTS valor_cheio_os NUMERIC(15,2) DEFAULT 0"))
-            conn.execute(text("ALTER TABLE propostas ADD COLUMN IF NOT EXISTS desconto_faixa NUMERIC(15,2) DEFAULT 0"))
-            conn.execute(text("ALTER TABLE propostas ADD COLUMN IF NOT EXISTS desconto_extra NUMERIC(15,2) DEFAULT 0"))
-            conn.execute(text("ALTER TABLE propostas ADD COLUMN IF NOT EXISTS atualizado_em TIMESTAMP DEFAULT NOW()"))
-            conn.execute(text("ALTER TABLE propostas ADD COLUMN IF NOT EXISTS atualizado_por VARCHAR(180) DEFAULT ''"))
-            conn.execute(text("ALTER TABLE propostas ADD COLUMN IF NOT EXISTS status_proposta VARCHAR(30) DEFAULT 'EM ANDAMENTO'"))
-            conn.execute(text("ALTER TABLE propostas ADD COLUMN IF NOT EXISTS data_baixa DATE"))
-            conn.execute(text("ALTER TABLE propostas ADD COLUMN IF NOT EXISTS historico_pagamento JSONB DEFAULT '[]'::jsonb"))
-            conn.execute(text("ALTER TABLE propostas ADD COLUMN IF NOT EXISTS recibo_anexado JSONB DEFAULT '{}'::jsonb"))
-            conn.execute(text("ALTER TABLE propostas ADD COLUMN IF NOT EXISTS senha_gov_br VARCHAR(180) DEFAULT ''"))
-            conn.execute(text("ALTER TABLE propostas ADD COLUMN IF NOT EXISTS observacoes_internas TEXT DEFAULT ''"))
-            conn.execute(text("ALTER TABLE propostas ADD COLUMN IF NOT EXISTS garantia_real_tipo VARCHAR(150) DEFAULT ''"))
-            conn.execute(text("ALTER TABLE propostas ADD COLUMN IF NOT EXISTS garantia_real_imovel VARCHAR(200) DEFAULT ''"))
-            conn.execute(text("ALTER TABLE propostas ADD COLUMN IF NOT EXISTS garantia_real_matricula VARCHAR(120) DEFAULT ''"))
-            conn.execute(text("ALTER TABLE propostas ADD COLUMN IF NOT EXISTS descricao_acrescimos TEXT DEFAULT ''"))
-            conn.execute(text("ALTER TABLE propostas ADD COLUMN IF NOT EXISTS glebas_kml JSONB DEFAULT '[]'::jsonb"))
-            conn.execute(text("ALTER TABLE propostas ADD COLUMN IF NOT EXISTS geo_anexo JSONB DEFAULT '{}'::jsonb"))
-            conn.execute(text("ALTER TABLE propostas ADD COLUMN IF NOT EXISTS numero_car VARCHAR(80) DEFAULT ''"))
-            conn.execute(text("ALTER TABLE propostas ADD COLUMN IF NOT EXISTS bancos_adicionais JSONB DEFAULT '[]'::jsonb"))
-            conn.execute(text("ALTER TABLE propostas ADD COLUMN IF NOT EXISTS analise_enquadramento JSONB DEFAULT '{}'::jsonb"))
-            conn.execute(text("""
-                CREATE TABLE IF NOT EXISTS proposta_documentos (
-                    id SERIAL PRIMARY KEY,
-                    proposta_id INTEGER NOT NULL REFERENCES propostas(id) ON DELETE CASCADE,
-                    categoria VARCHAR(40) NOT NULL DEFAULT 'OUTROS',
-                    tipo_documento VARCHAR(140) NOT NULL,
-                    nome_arquivo VARCHAR(255) NOT NULL,
-                    mime_type VARCHAR(120) NOT NULL DEFAULT 'application/pdf',
-                    tamanho_bytes INTEGER NOT NULL DEFAULT 0,
-                    conteudo_bytes BYTEA NOT NULL,
-                    data_emissao DATE,
-                    data_validade DATE,
-                    status_analise VARCHAR(30) NOT NULL DEFAULT 'PENDENTE',
-                    analise_ia JSONB NOT NULL DEFAULT '{}'::jsonb,
-                    observacao TEXT DEFAULT '',
-                    enviado_por VARCHAR(180) DEFAULT '',
-                    enviado_em TIMESTAMP DEFAULT NOW()
-                )
-            """))
-            conn.execute(text("CREATE INDEX IF NOT EXISTS idx_proposta_docs_pid ON proposta_documentos (proposta_id)"))
-            conn.execute(text("ALTER TABLE propostas ADD COLUMN IF NOT EXISTS sede_regularize VARCHAR(80) DEFAULT 'MATRIZ — DIVINO (MG)'"))
-            conn.execute(text("UPDATE propostas SET sede_regularize = 'MATRIZ — DIVINO (MG)' WHERE COALESCE(sede_regularize, '') = ''"))
-            conn.execute(text("UPDATE propostas SET status_proposta = 'EM ANDAMENTO' WHERE COALESCE(status_proposta, '') = ''"))
-            conn.execute(text("UPDATE propostas SET atualizado_em = COALESCE(atualizado_em, criado_em, NOW()) WHERE atualizado_em IS NULL"))
-            conn.execute(text("UPDATE propostas SET atualizado_por = COALESCE(NULLIF(atualizado_por, ''), criado_por, '') WHERE COALESCE(atualizado_por, '') = ''"))
-            conn.execute(text(
-                "INSERT INTO aux_listas_gerais (categoria, valor) VALUES ('CARENCIA', 'SIM (1 ano)') "
-                "ON CONFLICT (categoria, valor) DO NOTHING"
-            ))
-            conn.execute(text("""
-                CREATE TABLE IF NOT EXISTS usuarios_sistema (
-                    email VARCHAR(180) PRIMARY KEY,
-                    nome VARCHAR(180) NOT NULL DEFAULT '',
-                    senha_hash VARCHAR(255) NOT NULL,
-                    perfil VARCHAR(40) NOT NULL DEFAULT 'ATENDENTE',
-                    ativo BOOLEAN NOT NULL DEFAULT TRUE,
-                    permissoes JSONB NOT NULL DEFAULT '{}'::jsonb,
-                    criado_por VARCHAR(180) DEFAULT 'sistema',
-                    criado_em TIMESTAMP DEFAULT NOW(),
-                    atualizado_em TIMESTAMP DEFAULT NOW(),
-                    ultimo_acesso TIMESTAMP
-                )
-            """))
-            conn.execute(text("ALTER TABLE usuarios_sistema ADD COLUMN IF NOT EXISTS ultimo_acesso TIMESTAMP"))
-            conn.execute(text("ALTER TABLE usuarios_sistema ADD COLUMN IF NOT EXISTS sede_unidade VARCHAR(80) DEFAULT 'MATRIZ — DIVINO (MG)'"))
-            conn.execute(text("UPDATE usuarios_sistema SET sede_unidade = 'MATRIZ — DIVINO (MG)' WHERE COALESCE(sede_unidade, '') = ''"))
-            conn.execute(text("ALTER TABLE clientes ADD COLUMN IF NOT EXISTS sede_unidade VARCHAR(80) DEFAULT 'MATRIZ — DIVINO (MG)'"))
-            conn.execute(text("""
-                UPDATE clientes c
-                SET sede_unidade = COALESCE(
-                    (
-                        SELECT COALESCE(NULLIF(p.sede_regularize, ''), 'MATRIZ — DIVINO (MG)')
-                        FROM propostas p
-                        WHERE p.cliente_cpf_cnpj = c.cpf_cnpj
-                        ORDER BY p.id DESC
-                        LIMIT 1
-                    ),
-                    'MATRIZ — DIVINO (MG)'
-                )
-                WHERE COALESCE(c.sede_unidade, '') = ''
-            """))
-            conn.execute(text("""
-                CREATE TABLE IF NOT EXISTS configuracoes_sistema (
-                    chave VARCHAR(100) PRIMARY KEY,
-                    valor JSONB NOT NULL DEFAULT '{}'::jsonb,
-                    atualizado_por VARCHAR(180) DEFAULT 'sistema',
-                    atualizado_em TIMESTAMP DEFAULT NOW()
-                )
-            """))
-            conn.execute(text("ALTER TABLE usuarios_sistema ADD COLUMN IF NOT EXISTS senha_cofre TEXT DEFAULT ''"))
-            conn.execute(text("ALTER TABLE usuarios_sistema ADD COLUMN IF NOT EXISTS senha_alterada_em TIMESTAMP"))
-            conn.execute(text("ALTER TABLE usuarios_sistema ADD COLUMN IF NOT EXISTS senha_alterada_por VARCHAR(180) DEFAULT ''"))
-            conn.execute(text("""
-                CREATE TABLE IF NOT EXISTS historico_senhas_cofre (
-                    id SERIAL PRIMARY KEY,
-                    usuario_email VARCHAR(180) NOT NULL,
-                    usuario_nome VARCHAR(180) DEFAULT '',
-                    senha_cofre TEXT NOT NULL,
-                    alterado_por VARCHAR(180) NOT NULL,
-                    origem VARCHAR(80) DEFAULT 'Alteração de senha',
-                    alterado_em TIMESTAMP DEFAULT NOW()
-                )
-            """))
-            conn.execute(text("""
-                CREATE TABLE IF NOT EXISTS auditoria_sistema (
-                    id SERIAL PRIMARY KEY,
-                    data_hora TIMESTAMP DEFAULT NOW(),
-                    usuario_email VARCHAR(180) NOT NULL,
-                    acao VARCHAR(120) NOT NULL,
-                    detalhes TEXT DEFAULT ''
-                )
-            """))
-    except Exception:
-        pass
+        if usa_tx_pooler:
+            eng = create_engine(
+                url,
+                poolclass=NullPool,
+                connect_args=connect_args,
+            )
+        else:
+            eng = create_engine(
+                url,
+                pool_pre_ping=True,
+                pool_size=2,
+                max_overflow=3,
+                pool_recycle=300,
+                connect_args=connect_args,
+            )
+    except Exception as exc_eng:
+        return None, exc_eng, aviso_url
 
-    return eng
+    return eng, None, aviso_url
 
 
-engine = conectar_banco()
+engine, _erro_init_engine, _aviso_url_banco = conectar_banco()
+if _erro_init_engine == "MISSING_SECRET":
+    st.error(
+        "❌ Configuração pendente: 'DATABASE_URL' não foi encontrada nos Segredos (Secrets).\n"
+        "Acesse **Manage app → ⋮ → Settings → Secrets** e cole o link do Supabase."
+    )
+    st.stop()
+if engine is None:
+    _exibir_painel_erro_banco(_erro_init_engine, aviso_url=_aviso_url_banco)
+    st.stop()
 
 
 # ============================================================================
@@ -1064,14 +1206,42 @@ def excluir_propostas_historico_db(lista_ids, apagar_clientes_orfaos=False):
     return qtd_propostas_apagadas, qtd_clientes_apagados
 
 
+def _testar_conexao_ativa():
+    """Executa SELECT 1 rápido e, na primeira vez da sessão, roda as migrações idempotentes."""
+    try:
+        with engine.connect() as conn:
+            conn.execute(text("SELECT 1"))
+    except Exception as exc_conn:
+        return False, exc_conn
+
+    if not st.session_state.get("_schema_verificado"):
+        try:
+            _executar_migracoes_schema(engine)
+        except Exception:
+            pass
+        st.session_state["_schema_verificado"] = True
+    return True, None
+
+
 def verificar_login():
-    """Autentica o usuário na tabela usuarios_sistema (sincronizando Secrets e promovendo Admins Master)."""
+    """Autentica o usuário na tabela usuarios_sistema com diagnóstico prático de conexão."""
+    st.markdown(f"## 🌱 {EMPRESA['nome_fantasia']}") if not st.session_state.get("usuario_logado") else None
+
     if not st.session_state.get("_usuarios_sincronizados"):
+        ok_db, exc_db = _testar_conexao_ativa()
+        if not ok_db:
+            st.caption("Sistema Web de Carta-Proposta, Análise Produtiva e Ordem de Serviço")
+            _exibir_painel_erro_banco(exc_db, aviso_url=_aviso_url_banco)
+            st.stop()
         sincronizar_usuarios_iniciais()
         st.session_state["_usuarios_sincronizados"] = True
 
     if st.session_state.get("usuario_logado"):
-        u_live = carregar_usuario_db(st.session_state["usuario_logado"])
+        try:
+            u_live = carregar_usuario_db(st.session_state["usuario_logado"])
+        except SQLAlchemyError as exc_live:
+            _exibir_painel_erro_banco(exc_live, aviso_url=_aviso_url_banco)
+            st.stop()
         if u_live:
             if not u_live["ativo"]:
                 st.session_state.clear()
@@ -1084,7 +1254,6 @@ def verificar_login():
         registrar_atividade_usuario(st.session_state["usuario_logado"], forcar=False)
         return st.session_state["usuario_logado"]
 
-    st.markdown(f"## 🌱 {EMPRESA['nome_fantasia']}")
     st.caption("Sistema Web de Carta-Proposta, Análise Produtiva e Ordem de Serviço")
 
     col_e, col_m, col_d = st.columns([1, 1.5, 1])
@@ -1096,8 +1265,15 @@ def verificar_login():
             entrar = st.form_submit_button("Entrar no Sistema", use_container_width=True)
 
             if entrar:
-                u_db = carregar_usuario_db(email)
-                if u_db is not None:
+                try:
+                    u_db = carregar_usuario_db(email)
+                except SQLAlchemyError as exc_login:
+                    st.session_state["_erro_login_db"] = exc_login
+                    u_db = "ERRO_DB"
+
+                if u_db == "ERRO_DB":
+                    pass
+                elif u_db is not None:
                     if not u_db["ativo"]:
                         st.error("⛔ Usuário desativado. Solicite a liberação ao Administrador.")
                     elif verificar_senha_hash(senha, u_db["senha_hash"]):
@@ -1123,6 +1299,10 @@ def verificar_login():
                         st.rerun()
                     else:
                         st.error("E-mail ou senha incorretos. Verifique com a administração.")
+
+        exc_pend_login = st.session_state.pop("_erro_login_db", None)
+        if exc_pend_login is not None:
+            _exibir_painel_erro_banco(exc_pend_login, aviso_url=_aviso_url_banco)
     st.stop()
 
 

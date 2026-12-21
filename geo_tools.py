@@ -1,5 +1,5 @@
 # ============================================================================
-# ARQUIVO: geo_tools.py (Versão 47.0 — Regularize Assessoria Rural)
+# ARQUIVO: geo_tools.py (Versão 48.0 — Regularize Assessoria Rural)
 # O QUE ESTE ARQUIVO FAZ:
 #   Motor georreferenciado completo para Crédito Rural (SICOR / Res. CMN 5.193):
 #   1. Conversões precisas WGS84/SIRGAS 2000 <-> UTM (Este, Norte, Fuso) e GMS.
