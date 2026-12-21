@@ -1,5 +1,5 @@
 # ============================================================================
-# ARQUIVO: app.py (Versão 50.0 — Regularize Assessoria Rural)
+# ARQUIVO: app.py (Versão 51.0 — Regularize Assessoria Rural)
 # O QUE ESTE ARQUIVO FAZ:
 #   Sistema web multiusuário em Português do Brasil (PT-BR) conectado ao
 #   PostgreSQL (Supabase), com:
@@ -564,14 +564,143 @@ def verificar_senha_hash(senha_plana, hash_salvo):
     return hmac.compare_digest(dk.hex(), hex_esperado)
 
 
+def _derivar_chave_cofre_de_segredo(segredo):
+    """Deriva chave AES/HMAC de 256 bits a partir de uma string de segredo."""
+    return hashlib.sha256(f"REGULARIZE_COFRE_V20::{segredo}".encode("utf-8")).digest()
+
+
+def _gerar_variacoes_database_url(url_bruta):
+    """
+    Gera variações equivalentes da mesma DATABASE_URL (porta 5432/6543, com/sem sslmode=require,
+    esquemas postgresql/postgresql+psycopg2/postgresql+psycopg/postgres e aws-0/aws-1)
+    para que o Cofre de Senhas continue legível mesmo após ajustes de conexão do Supabase.
+    """
+    raw = str(url_bruta or "")
+    if not raw.strip():
+        return []
+    candidatas = []
+    vistas = set()
+
+    def _add(v):
+        if v and v not in vistas:
+            vistas.add(v)
+            candidatas.append(v)
+
+    limpa = raw.strip().strip('"').strip("'")
+    _add(raw)
+    _add(raw.strip())
+    _add(limpa)
+
+    try:
+        p = urllib.parse.urlsplit(limpa)
+        if not p.hostname:
+            return candidatas
+        esquemas = []
+        for sq in (p.scheme, "postgresql", "postgresql+psycopg2", "postgresql+psycopg", "postgres"):
+            if sq and sq not in esquemas:
+                esquemas.append(sq)
+
+        hosts = [p.hostname]
+        if p.hostname.startswith("aws-1-") and p.hostname.endswith(".pooler.supabase.com"):
+            hosts.append("aws-0-" + p.hostname[len("aws-1-"):])
+        elif p.hostname.startswith("aws-0-") and p.hostname.endswith(".pooler.supabase.com"):
+            hosts.append("aws-1-" + p.hostname[len("aws-0-"):])
+        if p.username and p.username.startswith("postgres.") and "." in p.username:
+            ref_proj = p.username.split(".", 1)[1]
+            if ref_proj:
+                hosts.append(f"db.{ref_proj}.supabase.co")
+
+        portas = []
+        for pt in (p.port, 6543, 5432):
+            if pt and pt not in portas:
+                portas.append(pt)
+
+        queries = []
+        for qs in (p.query, "", "sslmode=require"):
+            if qs not in queries:
+                queries.append(qs)
+
+        userinfo = ""
+        if p.username is not None:
+            userinfo = p.username
+            if p.password is not None:
+                userinfo += f":{p.password}"
+            userinfo += "@"
+
+        caminho = p.path or "/postgres"
+        for sq in esquemas:
+            for h in hosts:
+                # Para o endereço direto db.<ref>.supabase.co o usuário costuma ser apenas "postgres"
+                userinfos_h = [userinfo]
+                if h.startswith("db.") and p.username and p.username.startswith("postgres.") and p.password is not None:
+                    userinfos_h.append(f"postgres:{p.password}@")
+                for ui in userinfos_h:
+                    for pt in portas:
+                        netloc = f"{ui}{h}:{pt}"
+                        for qs in queries:
+                            _add(urllib.parse.urlunsplit((sq, netloc, caminho, qs, "")))
+    except Exception:
+        pass
+    return candidatas
+
+
 def _obter_chave_cofre():
-    """Deriva chave de 256 bits para o Cofre de Senhas a partir dos Secrets (nunca fica no banco)."""
+    """Deriva chave principal de 256 bits para o Cofre de Senhas a partir dos Secrets (nunca fica no banco)."""
     segredo = (
         st.secrets.get("CHAVE_COFRE_SENHAS")
         or st.secrets.get("DATABASE_URL")
         or "regularize_cofre_padrao"
     )
-    return hashlib.sha256(f"REGULARIZE_COFRE_V20::{segredo}".encode("utf-8")).digest()
+    return _derivar_chave_cofre_de_segredo(segredo)
+
+
+def _obter_chaves_cofre_candidatas(segredos_extras=None):
+    """
+    Retorna lista de chaves candidatas (chave atual primeiro, depois variações de porta/protocolo
+    da DATABASE_URL e eventuais chaves antigas) para recuperar automaticamente senhas gravadas
+    antes de ajustes na string de conexão do Supabase.
+    """
+    chaves = []
+    vistas = set()
+
+    def _add_seg(seg):
+        if not seg:
+            return
+        k = _derivar_chave_cofre_de_segredo(seg)
+        if k not in vistas:
+            vistas.add(k)
+            chaves.append(k)
+
+    # 1. Chave principal atual (sempre primeiro)
+    mk_atual = _obter_chave_cofre()
+    vistas.add(mk_atual)
+    chaves.append(mk_atual)
+
+    # 2. Segredos explícitos extras (ex.: tela de recuperação do Admin Master)
+    for ex in (segredos_extras or []):
+        ex_s = str(ex or "").strip()
+        if ex_s:
+            _add_seg(ex_s)
+            for v_ex in _gerar_variacoes_database_url(ex_s):
+                _add_seg(v_ex)
+
+    # 3. Chaves antigas opcionais configuradas nos Secrets
+    for nome_sec in ("CHAVE_COFRE_ANTIGA", "DATABASE_URL_ANTIGA", "CHAVE_COFRE_SENHAS"):
+        val_s = st.secrets.get(nome_sec)
+        if val_s:
+            _add_seg(val_s)
+            for v_s in _gerar_variacoes_database_url(val_s):
+                _add_seg(v_s)
+
+    # 4. Todas as variações equivalentes da DATABASE_URL atual (6543/5432, psycopg2, sslmode, etc.)
+    db_url_sec = st.secrets.get("DATABASE_URL")
+    if db_url_sec:
+        for v_db in _gerar_variacoes_database_url(db_url_sec):
+            _add_seg(v_db)
+
+    # 5. Fallback padrão
+    _add_seg("regularize_cofre_padrao")
+    return chaves
 
 
 def _keystream_sha256(enc_key, tamanho):
@@ -604,12 +733,11 @@ def criptografar_senha_cofre(senha_plana, chave_mestra=None):
     return f"cofre_v1${token}"
 
 
-def descriptografar_senha_cofre(token_cofre, chave_mestra=None):
-    """Descriptografa uma senha do Cofre validando integridade HMAC-SHA256 antes de decodificar."""
+def _descriptografar_token_com_chave(token_cofre, mk):
+    """Tenta descriptografar um token cofre_v1 com uma única chave de 256 bits."""
     if not token_cofre or not str(token_cofre).startswith("cofre_v1$"):
         return None
     try:
-        mk = chave_mestra if chave_mestra is not None else _obter_chave_cofre()
         raw = base64.urlsafe_b64decode(str(token_cofre)[len("cofre_v1$"):].encode("ascii"))
         if len(raw) < 48:
             return None
@@ -628,7 +756,31 @@ def descriptografar_senha_cofre(token_cofre, chave_mestra=None):
         return None
 
 
-def descriptografar_senha_cofre_master(token_cofre):
+def descriptografar_senha_cofre(token_cofre, chave_mestra=None, segredos_extras=None):
+    """
+    Descriptografa uma senha do Cofre validando integridade HMAC-SHA256.
+    Se a chave principal falhar (ex.: ajuste na porta 6543->5432 ou sslmode da DATABASE_URL),
+    testa automaticamente as variações compatíveis da DATABASE_URL dos Secrets.
+    """
+    if not token_cofre or not str(token_cofre).startswith("cofre_v1$"):
+        return None
+    if chave_mestra is not None:
+        return _descriptografar_token_com_chave(token_cofre, chave_mestra)
+    for mk in _obter_chaves_cofre_candidatas(segredos_extras=segredos_extras):
+        res = _descriptografar_token_com_chave(token_cofre, mk)
+        if res is not None:
+            return res
+    return None
+
+
+def _token_cofre_usa_chave_atual(token_cofre):
+    """Retorna True se o token já está criptografado com a chave principal atual."""
+    if not token_cofre or not str(token_cofre).startswith("cofre_v1$"):
+        return False
+    return _descriptografar_token_com_chave(token_cofre, _obter_chave_cofre()) is not None
+
+
+def descriptografar_senha_cofre_master(token_cofre, segredos_extras=None):
     """
     TRAVA DE SEGURANÇA: somente o ADMIN MASTER logado (regularizesulmg@gmail.com)
     consegue descriptografar senhas do cofre.
@@ -636,7 +788,72 @@ def descriptografar_senha_cofre_master(token_cofre):
     email_logado = str(st.session_state.get("usuario_logado") or "").strip().lower()
     if not eh_admin_master(email_logado):
         return None
-    return descriptografar_senha_cofre(token_cofre)
+    return descriptografar_senha_cofre(token_cofre, segredos_extras=segredos_extras)
+
+
+def recriptografar_cofre_banco(segredos_extras=None):
+    """
+    Re-criptografa todos os registros recuperáveis do Cofre (usuários, histórico e API Gemini)
+    usando a chave principal atual, corrigindo registros gravados sob versões anteriores da DATABASE_URL.
+    """
+    qtd_u = 0
+    qtd_h = 0
+    qtd_g = 0
+    mk_atual = _obter_chave_cofre()
+    with engine.begin() as conn:
+        rows_u = conn.execute(
+            text("SELECT email, COALESCE(senha_cofre, '') AS senha_cofre FROM usuarios_sistema WHERE COALESCE(senha_cofre, '') <> ''")
+        ).mappings().all()
+        for ru in rows_u:
+            tok = ru["senha_cofre"]
+            if _descriptografar_token_com_chave(tok, mk_atual) is not None:
+                continue
+            dec = descriptografar_senha_cofre(tok, segredos_extras=segredos_extras)
+            if dec is not None:
+                novo_tok = criptografar_senha_cofre(dec, chave_mestra=mk_atual)
+                conn.execute(
+                    text("UPDATE usuarios_sistema SET senha_cofre = :sc WHERE LOWER(email) = :e"),
+                    {"sc": novo_tok, "e": str(ru["email"]).strip().lower()},
+                )
+                qtd_u += 1
+
+        rows_h = conn.execute(
+            text("SELECT id, COALESCE(senha_cofre, '') AS senha_cofre FROM historico_senhas_cofre WHERE COALESCE(senha_cofre, '') <> ''")
+        ).mappings().all()
+        for rh in rows_h:
+            tok = rh["senha_cofre"]
+            if _descriptografar_token_com_chave(tok, mk_atual) is not None:
+                continue
+            dec = descriptografar_senha_cofre(tok, segredos_extras=segredos_extras)
+            if dec is not None:
+                novo_tok = criptografar_senha_cofre(dec, chave_mestra=mk_atual)
+                conn.execute(
+                    text("UPDATE historico_senhas_cofre SET senha_cofre = :sc WHERE id = :id"),
+                    {"sc": novo_tok, "id": int(rh["id"])},
+                )
+                qtd_h += 1
+
+        row_g = conn.execute(
+            text("SELECT valor FROM configuracoes_sistema WHERE chave = 'gemini_api_key_cofre'")
+        ).mappings().first()
+        if row_g and isinstance(row_g["valor"], dict):
+            tok_g = str(row_g["valor"].get("token") or "").strip()
+            if tok_g and _descriptografar_token_com_chave(tok_g, mk_atual) is None:
+                dec_g = descriptografar_senha_cofre(tok_g, segredos_extras=segredos_extras)
+                if dec_g is not None:
+                    novo_tok_g = criptografar_senha_cofre(dec_g, chave_mestra=mk_atual)
+                    conn.execute(
+                        text("""
+                            UPDATE configuracoes_sistema
+                            SET valor = CAST(:v AS jsonb), atualizado_em = NOW()
+                            WHERE chave = 'gemini_api_key_cofre'
+                        """),
+                        {"v": json.dumps({"token": novo_tok_g}, ensure_ascii=False)},
+                    )
+                    qtd_g += 1
+    if qtd_g:
+        carregar_configuracoes_sistema.clear()
+    return qtd_u, qtd_h, qtd_g
 
 
 def registrar_senha_no_cofre(conn, email_usuario, nome_usuario, senha_plana, alterado_por, origem="Alteração de senha"):
@@ -802,7 +1019,8 @@ def carregar_usuario_db(email):
     with engine.connect() as conn:
         row = conn.execute(
             text("""
-                SELECT email, nome, senha_hash, perfil, ativo, permissoes,
+                SELECT email, nome, senha_hash, COALESCE(senha_cofre, '') AS senha_cofre,
+                       perfil, ativo, permissoes,
                        COALESCE(NULLIF(sede_unidade, ''), 'MATRIZ — DIVINO (MG)') AS sede_unidade
                 FROM usuarios_sistema
                 WHERE LOWER(email) = :e
@@ -823,6 +1041,7 @@ def carregar_usuario_db(email):
         "email": row["email"].strip().lower(),
         "nome": row["nome"] or row["email"].split("@")[0].title(),
         "senha_hash": row["senha_hash"],
+        "senha_cofre": row.get("senha_cofre") or "",
         "perfil": perfil_efetivo,
         "eh_master": eh_master,
         "ativo": True if eh_master else bool(row["ativo"]),
@@ -1280,6 +1499,34 @@ def verificar_login():
                     if not u_db["ativo"]:
                         st.error("⛔ Usuário desativado. Solicite a liberação ao Administrador.")
                     elif verificar_senha_hash(senha, u_db["senha_hash"]):
+                        # Se o cofre ainda não tiver a senha atual legível (ex.: usuário antigo ou troca de chave),
+                        # sincroniza automaticamente no login para o Admin Master nunca perder o acesso.
+                        try:
+                            tok_u_atual = u_db.get("senha_cofre") or ""
+                            if (not tok_u_atual) or (descriptografar_senha_cofre(tok_u_atual) != senha) or (not _token_cofre_usa_chave_atual(tok_u_atual)):
+                                with engine.begin() as conn_sc:
+                                    novo_tok_sc = criptografar_senha_cofre(senha)
+                                    conn_sc.execute(
+                                        text("""
+                                            UPDATE usuarios_sistema
+                                            SET senha_cofre = :sc,
+                                                senha_alterada_em = COALESCE(senha_alterada_em, NOW()),
+                                                senha_alterada_por = CASE WHEN COALESCE(senha_alterada_por, '') = '' THEN :e ELSE senha_alterada_por END
+                                            WHERE LOWER(email) = :e
+                                        """),
+                                        {"sc": novo_tok_sc, "e": u_db["email"].lower()},
+                                    )
+                                    if not tok_u_atual:
+                                        conn_sc.execute(
+                                            text("""
+                                                INSERT INTO historico_senhas_cofre (
+                                                    usuario_email, usuario_nome, senha_cofre, alterado_por, origem, alterado_em
+                                                ) VALUES (:e, :n, :sc, :e, 'Sincronização automática no login', NOW())
+                                            """),
+                                            {"e": u_db["email"].lower(), "n": u_db["nome"], "sc": novo_tok_sc},
+                                        )
+                        except Exception:
+                            pass
                         st.session_state["usuario_logado"] = u_db["email"]
                         st.session_state["usuario_nome"] = u_db["nome"]
                         st.session_state["usuario_perfil"] = u_db["perfil"]
@@ -10658,6 +10905,32 @@ elif aba_ativa == "⚙️ 7. Configurações do Sistema":
                         conn,
                     )
 
+                qtd_legado_rec = 0
+                qtd_ilegivel = 0
+                for tok_chk in list(df_cofre_u["senha_cofre"].dropna()) + list(df_hist_s["senha_cofre"].dropna()):
+                    tok_s = str(tok_chk or "").strip()
+                    if not tok_s:
+                        continue
+                    if not _token_cofre_usa_chave_atual(tok_s):
+                        if descriptografar_senha_cofre_master(tok_s) is not None:
+                            qtd_legado_rec += 1
+                        else:
+                            qtd_ilegivel += 1
+
+                if qtd_legado_rec > 0:
+                    st.info(
+                        f"🔄 **{qtd_legado_rec} registro(s) do cofre foram recuperados automaticamente** a partir de um formato anterior da `DATABASE_URL` "
+                        "(ex.: troca de porta `6543` → `5432` ou `?sslmode=require`). Clique abaixo para atualizar definitivamente no banco com a chave atual:"
+                    )
+                    if st.button("🔄 Atualizar Cofre para a Chave Atual (1 clique)", type="primary", key="btn_migrar_cofre_v51"):
+                        qu, qh, qg = recriptografar_cofre_banco()
+                        registrar_auditoria("MIGRAR_COFRE_SENHAS", f"Re-criptografados: {qu} usuário(s), {qh} histórico(s), {qg} chave(s) API")
+                        st.session_state["_msg_cfg_master"] = (
+                            "ok",
+                            f"✅ Cofre atualizado com sucesso! ({qu} senha(s) atual(is), {qh} registro(s) de histórico e {qg} chave(s) API re-criptografados).",
+                        )
+                        st.rerun()
+
                 if not df_cofre_u.empty:
                     # Consulta rápida com botão de copiar (1 clique)
                     emails_cofre = ordenar_alfabetico_ptbr(df_cofre_u["email"].tolist())
@@ -10676,8 +10949,8 @@ elif aba_ativa == "⚙️ 7. Configurações do Sistema":
                             st.info(f"🔐 Senha registrada no cofre para `{sel_u_cofre}`. Ative **👁️ Revelar senhas na tela** acima para visualizar ou copiar.")
                     else:
                         st.caption(
-                            f"ℹ️ A senha de `{sel_u_cofre}` ainda não foi registrada no cofre (usuário criado antes da v20). "
-                            "Ela aparecerá aqui automaticamente assim que for alterada pelo usuário ou redefinida na Aba 6."
+                            f"ℹ️ A senha de `{sel_u_cofre}` ainda não pôde ser exibida (usuário antigo ou gravado com outra chave de banco). "
+                            "Ela aparecerá aqui automaticamente assim que o usuário fizer login, alterar a senha ou você usar a recuperação abaixo."
                         )
 
                     st.divider()
@@ -10688,7 +10961,7 @@ elif aba_ativa == "⚙️ 7. Configurações do Sistema":
                         if s_dec:
                             senha_exib = s_dec if revelar_senhas else "••••••••"
                         else:
-                            senha_exib = "Disponível após próxima alteração"
+                            senha_exib = "Disponível no próximo login ou alteração"
 
                         dt_alt = rc.get("senha_alterada_em")
                         if pd.notna(dt_alt):
@@ -10737,6 +11010,34 @@ elif aba_ativa == "⚙️ 7. Configurações do Sistema":
                     st.dataframe(pd.DataFrame(linhas_hs), use_container_width=True, hide_index=True)
                 else:
                     st.info("Ainda não há alterações de senha registradas no histórico. Toda nova criação ou troca de senha aparecerá aqui automaticamente.")
+
+                if qtd_ilegivel > 0:
+                    st.divider()
+                    with st.expander(f"🛠️ Recuperar {qtd_ilegivel} registro(s) criptografado(s) com DATABASE_URL / senha de banco antiga", expanded=True):
+                        st.caption(
+                            "Se você trocou a senha do banco no Supabase ou usava outra `DATABASE_URL` quando essas senhas foram salvas, "
+                            "cole a `DATABASE_URL` antiga abaixo uma única vez para descriptografar e migrar tudo para a chave atual."
+                        )
+                        with st.form("form_recuperar_cofre_antigo", clear_on_submit=True):
+                            url_ant_in = st.text_input(
+                                "DATABASE_URL antiga (ou CHAVE_COFRE_SENHAS antiga):",
+                                type="password",
+                                placeholder="postgresql://postgres....",
+                            )
+                            if st.form_submit_button("🔓 Recuperar e Migrar Cofre Agora", type="primary"):
+                                if not url_ant_in.strip():
+                                    st.error("Cole a DATABASE_URL antiga acima.")
+                                else:
+                                    qu, qh, qg = recriptografar_cofre_banco(segredos_extras=[url_ant_in.strip()])
+                                    if (qu + qh + qg) > 0:
+                                        registrar_auditoria("RECUPERAR_COFRE_ANTIGO", f"Migrados: {qu} usuário(s), {qh} histórico(s), {qg} API key")
+                                        st.session_state["_msg_cfg_master"] = (
+                                            "ok",
+                                            f"✅ Recuperação concluída! {qu} senha(s) atual(is) e {qh} histórico(s) foram recuperados e migrados.",
+                                        )
+                                        st.rerun()
+                                    else:
+                                        st.warning("Nenhum registro pôde ser aberto com essa string. Confira se é exatamente a DATABASE_URL usada na época.")
             except Exception as exc_cofre:
                 st.warning(f"Erro ao carregar o cofre de senhas: {exc_cofre}")
 
@@ -10778,26 +11079,34 @@ elif aba_ativa == "⚙️ 7. Configurações do Sistema":
         st.divider()
         st.markdown("#### 🤖 Chave da API Gemini (Análise Inteligente de PDFs e Fotos)")
         tem_key_sec = bool(str(st.secrets.get("GEMINI_API_KEY") or "").strip())
-        tem_key_db = bool(str((SISTEMA_ATUAL or {}).get("gemini_api_key_cofre") or "").strip())
+        tok_key_db = str((SISTEMA_ATUAL or {}).get("gemini_api_key_cofre") or "").strip()
+        key_db_dec = descriptografar_senha_cofre(tok_key_db) if tok_key_db else None
+        tem_key_db_valida = bool(key_db_dec)
         if tem_key_sec:
             st.success("✅ **API Gemini ativa via Streamlit Secrets (`GEMINI_API_KEY`).** A equipe já pode usar a análise por IA na Aba 1.")
-        elif tem_key_db:
+        elif tem_key_db_valida:
             st.success("✅ **API Gemini ativa (chave salva criptografada no banco pelo Admin Master).** A equipe já pode usar a análise por IA na Aba 1.")
+        elif tok_key_db:
+            st.warning(
+                "⚠️ Existe uma chave Gemini salva anteriormente no banco, mas ela não pôde ser descriptografada com a chave atual. "
+                "Cole sua chave do Google AI Studio abaixo e clique em **💾 Salvar Chave Criptografada** para reativar."
+            )
         else:
             st.info(
                 "ℹ️ A verificação por regras oficiais MCR 2026/2027 funciona sem chave. Para ativar a **leitura de PDFs e fotos com IA Gemini**, "
-                "salve sua chave do Google AI Studio abaixo (armazenada criptografada) ou adicione `GEMINI_API_KEY` nos Secrets do Streamlit."
+                'crie uma chave gratuita no Google AI Studio (começa com `AIza...`) e cole abaixo — ou adicione `GEMINI_API_KEY = "AIza..."` nos Secrets do Streamlit.'
             )
+        st.link_button("🔑 Abrir Google AI Studio para criar/copiar chave (aistudio.google.com/apikey)", "https://aistudio.google.com/apikey")
         with st.form("form_cfg_gemini_key_master", clear_on_submit=True):
             gk_in = st.text_input(
                 "Chave da API Gemini (Google AI Studio — começa com AIza...)",
                 type="password",
                 disabled=not master_liberado,
-                placeholder="Cole a chave da API Gemini aqui",
+                placeholder="Cole a chave da API Gemini aqui (começa com AIza...)",
             )
             cg1, cg2 = st.columns(2)
             btn_save_gk = cg1.form_submit_button("💾 Salvar Chave Criptografada", type="primary", disabled=not master_liberado, use_container_width=True)
-            btn_rem_gk = cg2.form_submit_button("🗑️ Remover Chave Salva", disabled=(not master_liberado) or (not tem_key_db), use_container_width=True)
+            btn_rem_gk = cg2.form_submit_button("🗑️ Remover Chave Salva", disabled=(not master_liberado) or (not bool(tok_key_db)), use_container_width=True)
             if btn_save_gk:
                 if len(gk_in.strip()) < 15:
                     st.error("❌ Informe uma chave de API Gemini válida.")
