@@ -1,5 +1,5 @@
 # ============================================================================
-# ARQUIVO: config.py (Versão 50.0 — Regularize Assessoria Rural)
+# ARQUIVO: config.py (Versão 55.0 — Regularize Assessoria Rural)
 # O QUE ESTE ARQUIVO FAZ:
 #   Centraliza TODAS as configurações da Regularize Assessoria Rural com
 #   todas as listas selecionáveis organizadas em ORDEM ALFABÉTICA (A–Z, PT-BR):
@@ -764,7 +764,7 @@ PERMISSOES_DESCRICAO = {
     'criar_editar_proposta': 'Criar e editar propostas / clientes / análise produtiva',
     'aplicar_desconto_os': 'Conceder desconto na Ordem de Serviço (visível exclusivamente para Admin e Supervisor)',
     'gerar_pdf': 'Gerar e baixar PDFs (pacotes bancários, documentos avulsos e checklist)',
-    'ver_historico_todos': 'Ver propostas de toda a equipe da sua unidade no Histórico (demais unidades: somente Admins)',
+    'ver_historico_todos': 'Ver propostas de toda a equipe no Histórico (demais unidades: Admins e Supervisores)',
     'editar_proposta_outros': 'Abrir e editar propostas criadas por outros atendentes',
     'exportar_excel': 'Exportar histórico de propostas para Excel (.xlsx)',
     'cadastrar_contabilidade': 'Cadastrar novas contabilidades parceiras',
@@ -825,7 +825,7 @@ PERFIS_AUTORIZACAO = {
         },
     },
     'SUPERVISOR': {
-        'rotulo': 'Supervisor / Gerente da Unidade (Tudo operacional na sua unidade; sem acesso às demais unidades)',
+        'rotulo': 'Supervisor / Gerente (Acessa todas as unidades, descontos, histórico e baixas; sem gestão de usuários/sistema)',
         'permissoes': {
             'criar_editar_proposta': True,
             'aplicar_desconto_os': True,

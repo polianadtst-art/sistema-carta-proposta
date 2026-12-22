@@ -1,5 +1,5 @@
 # ============================================================================
-# ARQUIVO: app.py (Versão 54.0 — Regularize Assessoria Rural)
+# ARQUIVO: app.py (Versão 55.0 — Regularize Assessoria Rural)
 # O QUE ESTE ARQUIVO FAZ:
 #   Sistema web multiusuário em Português do Brasil (PT-BR) conectado ao
 #   PostgreSQL (Supabase), com:
@@ -1793,11 +1793,11 @@ def unidade_usuario_logado():
 def pode_acessar_todas_unidades():
     """
     Regra de isolamento entre unidades do escritório:
-    - ADMIN MASTER e ADMIN sempre têm acesso aos dados de TODAS as unidades.
-    - Demais perfis (Supervisor, Atendente, Consulta, Personalizado) só acessam os dados
+    - ADMIN MASTER, ADMIN e SUPERVISOR sempre têm acesso aos dados de TODAS as unidades.
+    - Demais perfis (Atendente, Consulta, Personalizado) só acessam os dados
       da própria unidade quando 'restringir_dados_por_unidade' estiver ativo (padrão: True).
     """
-    if eh_admin_sistema():
+    if eh_admin_ou_supervisor():
         return True
     cfg_atual_sis = globals().get("SISTEMA_ATUAL") or CONFIG_SISTEMA_PADRAO
     if not bool(cfg_atual_sis.get("restringir_dados_por_unidade", True)):
@@ -5138,7 +5138,7 @@ def salvar_tudo_no_banco(silencioso=False):
             if res_c:
                 cont_id = res_c[0]
 
-        # Garante que usuários não-Admin gravem exclusivamente na própria unidade
+        # Garante que usuários restritos gravem exclusivamente na própria unidade (Admins e Supervisores acessam todas)
         if not pode_acessar_todas_unidades():
             d["sede_regularize"] = unidade_usuario_logado()
             st.session_state["sede_regularize"] = d["sede_regularize"]
@@ -6487,7 +6487,7 @@ with st.sidebar:
     if eh_master_atual:
         st.caption("👑 Perfil: **ADMIN MASTER**")
         st.caption("🌐 Acesso: **Todas as Unidades**")
-    elif eh_admin_sistema():
+    elif pode_acessar_todas_unidades():
         st.caption(f"🛡️ Perfil: **{perfil_exib_user}**")
         st.caption("🌐 Acesso: **Todas as Unidades**")
     else:
@@ -6778,7 +6778,7 @@ if aba_ativa == "📋 1. Nova Proposta & Cliente":
             help=(
                 "Escolha a Sede responsável pelo atendimento. A Matriz (Divino) mantém seus dados originais; Poços de Caldas e Varginha listam os municípios no raio de 100 km e suas instituições financeiras."
                 if acesso_todas_sedes
-                else "🔒 Seu usuário está vinculado exclusivamente a esta unidade. Somente Administradores podem alternar ou acessar dados das demais unidades."
+                else "🔒 Seu usuário está vinculado exclusivamente a esta unidade. Somente Administradores e Supervisores podem alternar ou acessar dados das demais unidades."
             ),
         )
         c1.text_input("Local de Emissão", key=preparar_widget("local_emissao"), on_change=cb_sync_campo, args=("local_emissao",))
@@ -9964,7 +9964,7 @@ elif aba_ativa == "🗂️ 5. Histórico & Cadastros":
             "Unidade / Sede:",
             [sede_u_hist],
             disabled=True,
-            help="🔒 Somente Administradores podem visualizar dados das demais unidades do escritório.",
+            help="🔒 Somente Administradores e Supervisores podem visualizar dados das demais unidades do escritório.",
         )
 
     todas_insts_filtro = set(listas_cat["BANCO"])
@@ -9979,7 +9979,7 @@ elif aba_ativa == "🗂️ 5. Histórico & Cadastros":
     if not ver_todas_sedes:
         rot_u_h = (SEDES_REGULARIZE.get(sede_u_hist) or {}).get("rotulo", sede_u_hist)
         if ver_todos:
-            st.caption(f"🏢 Exibindo propostas da unidade **{rot_u_h}**. O acesso às demais unidades do escritório é exclusivo para Administradores.")
+            st.caption(f"🏢 Exibindo propostas da unidade **{rot_u_h}**. O acesso às demais unidades do escritório é liberado para Administradores e Supervisores.")
         else:
             st.caption(f"🔒 Exibindo apenas as suas propostas na unidade **{rot_u_h}**.")
     elif not ver_todos:
@@ -10821,7 +10821,7 @@ elif aba_ativa == "🔐 6. Administração (Usuários)" and eh_admin_painel:
                 # 3. Perfil + Unidade / Escopo de Acesso
                 rot_p = "👑 ADMIN MASTER" if r["eh_master"] else f"🛡️ {r['perfil']}"
                 rot_sede_r = (SEDES_REGULARIZE.get(r["sede_unidade"]) or {}).get("rotulo", r["sede_unidade"])
-                if r["eh_master"] or r["perfil"] == "ADMIN":
+                if r["eh_master"] or r["perfil"] in ("ADMIN", "SUPERVISOR"):
                     badge_unid = f"🌐 Todas as unidades  \n*(Base: {rot_sede_r})*"
                 else:
                     badge_unid = f"🏢 {rot_sede_r}"
@@ -10871,7 +10871,7 @@ elif aba_ativa == "🔐 6. Administração (Usuários)" and eh_admin_painel:
                 "🏢 Unidade / Sede do Usuário *",
                 options=list(SEDES_REGULARIZE.keys()),
                 format_func=lambda k: SEDES_REGULARIZE[k]["rotulo"],
-                help="Define qual unidade este colaborador pode acessar. Perfis ADMIN têm acesso a todas as unidades automaticamente.",
+                help="Define a unidade base do colaborador. Perfis ADMIN e SUPERVISOR têm acesso a todas as unidades automaticamente.",
             )
             nova_senha_u = st.text_input("Senha inicial do usuário *", type="password")
             nova_senha_u2 = st.text_input("Confirmar senha inicial *", type="password")
@@ -11017,7 +11017,7 @@ elif aba_ativa == "🔐 6. Administração (Usuários)" and eh_admin_painel:
                         format_func=lambda k: SEDES_REGULARIZE[k]["rotulo"],
                         disabled=eh_sel_admin_restrito,
                         key=f"adm_ed_sede_{email_sel}_{u_edit['sede_unidade']}",
-                        help="Usuários comuns (Atendente, Supervisor, Consulta, Personalizado) visualizam somente os dados da unidade escolhida. Admins acessam todas as unidades.",
+                        help="Usuários comuns (Atendente, Consulta, Personalizado) visualizam somente os dados da unidade escolhida. Admins e Supervisores acessam todas as unidades.",
                     )
                     edit_ativo = st.checkbox(
                         "Usuário ATIVO (desmarque para bloquear o login)",
@@ -11315,10 +11315,10 @@ elif aba_ativa == "⚙️ 7. Configurações do Sistema":
                 disabled=not master_liberado,
             )
             restringir_unid_cfg = st.checkbox(
-                "🏢 Isolamento de Unidades: somente Admins (Master e Operacional) têm acesso aos dados das demais unidades do escritório",
+                "🏢 Isolamento de Unidades: somente Admins e Supervisores têm acesso aos dados das demais unidades do escritório",
                 value=bool(SISTEMA_ATUAL.get("restringir_dados_por_unidade", True)),
                 disabled=not master_liberado,
-                help="Ativado por padrão: cada usuário não-Admin visualiza e edita apenas os clientes, propostas, histórico e recibos da sua própria unidade/sede.",
+                help="Ativado por padrão: atendentes e demais perfis visualizam e editam apenas os clientes, propostas, histórico e recibos da sua própria unidade/sede. Admins e Supervisores acessam todas as unidades.",
             )
 
             st.divider()
