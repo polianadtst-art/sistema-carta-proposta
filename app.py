@@ -1,5 +1,5 @@
 # ============================================================================
-# ARQUIVO: app.py (Versão 53.0 — Regularize Assessoria Rural)
+# ARQUIVO: app.py (Versão 54.0 — Regularize Assessoria Rural)
 # O QUE ESTE ARQUIVO FAZ:
 #   Sistema web multiusuário em Português do Brasil (PT-BR) conectado ao
 #   PostgreSQL (Supabase), com:
@@ -273,6 +273,25 @@ st.markdown(
         border-radius: 10px !important;
         min-height: 2.75rem !important;
         font-weight: 600 !important;
+    }
+
+    /* 5B. Lista clicável de arquivos (abre o visualizador automaticamente ao clicar) */
+    div[class*="st-key-btn_abrir_doc_"] button,
+    div[class*="st-key-btn_arq_a4_"] button {
+        justify-content: flex-start !important;
+        text-align: left !important;
+        border-radius: 9px !important;
+        padding: 0.55rem 0.85rem !important;
+        min-height: 2.7rem !important;
+        font-size: 0.88rem !important;
+        line-height: 1.25 !important;
+        white-space: normal !important;
+    }
+    div[class*="st-key-btn_abrir_doc_"] button p,
+    div[class*="st-key-btn_arq_a4_"] button p {
+        text-align: left !important;
+        white-space: normal !important;
+        margin: 0 !important;
     }
 
     /* 6. ANDROID / CELULAR E TABLETS PEQUENOS (<= 900px): Layout 100% responsivo e leve */
@@ -6375,6 +6394,20 @@ def cb_ir_para_aba_via_widget(chave_widget):
         cb_ir_para_aba(nova_aba)
 
 
+def cb_a4_selecionar_preview(alvo):
+    """Ativa automaticamente a visualização na tela assim que o usuário escolhe um pacote/documento na Aba 4."""
+    st.session_state["_aba4_preview_alvo"] = alvo
+
+
+def cb_alternar_doc_aberto(doc_id):
+    """Abre (ou fecha, se já aberto) a visualização automática ao clicar diretamente no arquivo anexado."""
+    st.session_state["_subaba_a1"] = "docs"
+    if st.session_state.get("_doc_aberto_id") == doc_id:
+        st.session_state["_doc_aberto_id"] = None
+    else:
+        st.session_state["_doc_aberto_id"] = doc_id
+
+
 def renderizar_rodape_navegacao(aba_anterior=None, rotulo_ant="", aba_proxima=None, rotulo_prox=""):
     """Exibe botões práticos de Voltar / Próxima Etapa no final da página (sem precisar rolar para cima)."""
     st.divider()
@@ -8920,13 +8953,14 @@ if aba_ativa == "📋 1. Nova Proposta & Cliente":
             st.code(resultado_regras["mensagem_whatsapp"], language="text")
 
         # --------------------------------------------------------------------
-        # C. LISTA DETALHADA DOS DOCUMENTOS ANEXADOS (LEVE — SEM BAIXAR BYTES NO RERUN!)
+        # C. LISTA CLICÁVEL DOS DOCUMENTOS ANEXADOS (CLICA NO ARQUIVO -> ABRE O PDF/FOTO NA HORA!)
         # --------------------------------------------------------------------
         st.divider()
         st.markdown(f"#### 📁 Documentos Anexados nesta Proposta ({len(docs_anexados_atual)})")
         if not docs_anexados_atual:
             st.info("Nenhum arquivo anexado ainda nesta proposta. Use o envio rápido em lote ou por categoria acima.")
         else:
+            st.caption("👆 **Clique diretamente em qualquer arquivo abaixo** para abrir a visualização automática na tela (sem baixar).")
             if qtd_pendentes_ia > 0:
                 st.info(
                     f"⚪ Há **{qtd_pendentes_ia} documento(s) aguardando análise da IA**. "
@@ -8939,7 +8973,11 @@ if aba_ativa == "📋 1. Nova Proposta & Cliente":
                 "REPROVADO": "🔴 REPROVADO",
                 "PENDENTE": "⚪ PENDENTE",
             }
-            doc_dl_ativo = st.session_state.get("_doc_individual_dl_ativo") or {}
+            doc_aberto_id = st.session_state.get("_doc_aberto_id")
+            ids_validos_docs = {d["id"] for d in docs_anexados_atual}
+            if doc_aberto_id not in ids_validos_docs:
+                doc_aberto_id = None
+                st.session_state["_doc_aberto_id"] = None
 
             for doc_item in docs_anexados_atual:
                 did = doc_item["id"]
@@ -8950,77 +8988,52 @@ if aba_ativa == "📋 1. Nova Proposta & Cliente":
                 tam_kb = max(1, int(round((doc_item.get("tamanho_bytes") or 0) / 1024.0)))
                 dt_env_txt = fmt_dt_brasilia(doc_item.get("enviado_em"))
                 cat_rot = ROTULOS_CATEGORIAS_DOCS.get(doc_item.get("categoria"), doc_item.get("categoria", "OUTROS"))
-                titulo_doc_exp = f"{bdg}{val_badge} — **{doc_item['tipo_documento']}** ({doc_item['nome_arquivo']} • {tam_kb} KB)"
+                mime_doc_item = str(doc_item.get("mime_type") or "").lower()
+                nome_doc_low = str(doc_item.get("nome_arquivo") or "").lower()
+                eh_img_doc = mime_doc_item.startswith("image/")
+                eh_pdf_doc = (mime_doc_item == "application/pdf") or nome_doc_low.endswith(".pdf")
+                icone_arq = "📄" if eh_pdf_doc else ("🖼️" if eh_img_doc else "📎")
+                esta_aberto = (doc_aberto_id == did)
+                seta_ab = "▼" if esta_aberto else "▶"
 
-                with st.expander(titulo_doc_exp, expanded=(st_d in ("ALERTA", "REPROVADO") or val_cod == "VENCIDO")):
-                    st.caption(
-                        f"Categoria: **{cat_rot}** | Enviado em: **{dt_env_txt}** por `{doc_item.get('enviado_por', '')}` | "
-                        f"Validade: {val_msg}"
-                    )
+                rotulo_btn_doc = f"{seta_ab}  {icone_arq} {doc_item['tipo_documento']} — {doc_item['nome_arquivo']} ({tam_kb} KB)  •  {bdg}{val_badge}"
+                st.button(
+                    rotulo_btn_doc,
+                    key=f"btn_abrir_doc_{did}",
+                    type="primary" if esta_aberto else "secondary",
+                    on_click=cb_alternar_doc_aberto,
+                    args=(did,),
+                    use_container_width=True,
+                )
 
-                    ia_info = doc_item.get("analise_ia") if isinstance(doc_item.get("analise_ia"), dict) else {}
-                    if ia_info and (ia_info.get("resumo") or ia_info.get("documento_identificado")):
-                        st.markdown(
-                            f"**🤖 Análise IA (`{ia_info.get('modelo_ia', 'Gemini')}` em {ia_info.get('analisado_em', '')}):**  \n"
-                            f"- **Documento lido:** {ia_info.get('documento_identificado', '—')} "
-                            f"({'✅ Confere com o tipo' if ia_info.get('corresponde_tipo_selecionado', True) else '⚠️ Tipo divergente!'})  \n"
-                            f"- **Legibilidade:** `{ia_info.get('legibilidade', '—')}` | **Titular confere:** `{ia_info.get('titular_confere', '—')}`"
+                if esta_aberto:
+                    with st.container(border=True):
+                        st.caption(
+                            f"Categoria: **{cat_rot}** | Enviado em: **{dt_env_txt}** por `{doc_item.get('enviado_por', '')}` | "
+                            f"Validade: {val_msg}"
                         )
-                        if ia_info.get("resumo"):
-                            st.info(ia_info["resumo"])
-                        if ia_info.get("enquadramento_credito_rural"):
-                            st.markdown(f"**🌾 Impacto no Enquadramento Rural:** {ia_info['enquadramento_credito_rural']}")
-                        if ia_info.get("conformidade_bancaria"):
-                            st.markdown(f"**🏦 Conformidade Bancária:** {ia_info['conformidade_bancaria']}")
-                        if ia_info.get("dados_extraidos"):
-                            itens_ext = " | ".join(f"**{k}:** {v}" for k, v in ia_info["dados_extraidos"].items() if str(v).strip())
-                            if itens_ext:
-                                st.caption(f"📌 **Dados extraídos:** {itens_ext}")
-                        if ia_info.get("pendencias"):
-                            st.warning("**Pendências apontadas na análise:**\n" + "\n".join(f"- {p}" for p in ia_info["pendencias"]))
+                        df_prev_doc = obter_documento_completo_db(did)
 
-                    db1, db2, db3, db4 = st.columns([1.2, 1.3, 1.2, 0.9])
-                    if doc_dl_ativo.get("id") == did:
-                        db1.download_button(
-                            "⬇️ Salvar no PC",
-                            data=doc_dl_ativo["bytes"],
-                            file_name=doc_item["nome_arquivo"],
-                            mime=doc_item.get("mime_type") or "application/octet-stream",
-                            key=f"dl_doc_pronto_{did}",
-                            use_container_width=True,
-                        )
-                    else:
-                        if db1.button("📥 Preparar Download", key=f"prep_dl_doc_{did}", use_container_width=True):
-                            st.session_state["_subaba_a1"] = "docs"
-                            df_one = obter_documento_completo_db(did)
-                            if df_one:
-                                st.session_state["_doc_individual_dl_ativo"] = {
-                                    "id": did,
-                                    "bytes": df_one["conteudo_bytes"],
-                                }
-                                st.rerun()
+                        # Barra de ações rápidas no topo do arquivo aberto
+                        db1, db2, db3, db4 = st.columns([1.3, 1.3, 0.9, 0.9])
+                        if df_prev_doc:
+                            db1.download_button(
+                                "⬇️ Baixar Arquivo",
+                                data=df_prev_doc["conteudo_bytes"],
+                                file_name=doc_item["nome_arquivo"],
+                                mime=doc_item.get("mime_type") or "application/octet-stream",
+                                key=f"dl_doc_pronto_{did}",
+                                use_container_width=True,
+                            )
 
-                    mime_doc_item = str(doc_item.get("mime_type") or "").lower()
-                    nome_doc_low = str(doc_item.get("nome_arquivo") or "").lower()
-                    eh_img_doc = mime_doc_item.startswith("image/")
-                    eh_pdf_doc = (mime_doc_item == "application/pdf") or nome_doc_low.endswith(".pdf")
-
-                    ver_anexo_inline = False
-                    if eh_pdf_doc:
-                        ver_anexo_inline = db3.toggle("👁️ Visualizar PDF", key=f"chk_prev_pdf_{did}")
-                    elif eh_img_doc:
-                        ver_anexo_inline = db3.toggle("👁️ Visualizar Foto", key=f"chk_prev_img_{did}")
-
-                    if tem_permissao("criar_editar_proposta"):
-                        if db2.button("🤖 Analisar com IA", key=f"btn_ia_doc_{did}_{st_d}", use_container_width=True):
-                            st.session_state["_subaba_a1"] = "docs"
-                            if not api_key_gem:
-                                st.error("🔑 Configure `GEMINI_API_KEY` nos Secrets do Streamlit ou na Aba 7 (Admin Master).")
-                            else:
-                                df_ia = obter_documento_completo_db(did)
-                                if df_ia:
+                        if tem_permissao("criar_editar_proposta"):
+                            if db2.button("🤖 Analisar com IA", key=f"btn_ia_doc_{did}_{st_d}", use_container_width=True):
+                                st.session_state["_subaba_a1"] = "docs"
+                                if not api_key_gem:
+                                    st.error("🔑 Configure `GEMINI_API_KEY` nos Secrets do Streamlit ou na Aba 7 (Admin Master).")
+                                elif df_prev_doc:
                                     with st.spinner(f"Analisando '{doc_item['nome_arquivo']}' com Gemini..."):
-                                        ok_i, res_i, err_i = analisar_documento_gemini(df_ia, d_prop_analise, api_key_gem)
+                                        ok_i, res_i, err_i = analisar_documento_gemini(df_prev_doc, d_prop_analise, api_key_gem)
                                     if ok_i and res_i:
                                         atualizar_analise_documento_db(did, res_i["status"], analise_ia_dict=res_i)
                                         st.session_state["_subaba_a1"] = "docs"
@@ -9029,61 +9042,90 @@ if aba_ativa == "📋 1. Nova Proposta & Cliente":
                                     else:
                                         st.error(f"❌ {err_i}")
 
-                        if db4.button("🗑️ Excluir", key=f"btn_del_doc_{did}", use_container_width=True):
+                            if db3.button("🗑️ Excluir", key=f"btn_del_doc_{did}", use_container_width=True):
+                                st.session_state["_subaba_a1"] = "docs"
+                                st.session_state["_doc_aberto_id"] = None
+                                excluir_documento_proposta_db(did)
+                                st.session_state["_subaba_a1"] = "docs"
+                                st.session_state["_msg_doc_acao"] = ("ok", f"🗑️ Documento '{doc_item['nome_arquivo']}' removido.")
+                                st.rerun()
+
+                        if db4.button("✖️ Fechar", key=f"btn_fechar_doc_{did}", use_container_width=True):
                             st.session_state["_subaba_a1"] = "docs"
-                            excluir_documento_proposta_db(did)
-                            st.session_state["_subaba_a1"] = "docs"
-                            st.session_state["_msg_doc_acao"] = ("ok", f"🗑️ Documento '{doc_item['nome_arquivo']}' removido.")
+                            st.session_state["_doc_aberto_id"] = None
                             st.rerun()
 
-                    if ver_anexo_inline:
-                        df_prev_doc = obter_documento_completo_db(did)
+                        # VISUALIZAÇÃO AUTOMÁTICA NA TELA (sem precisar clicar em nenhum botão extra!)
                         if df_prev_doc:
                             if eh_pdf_doc:
                                 renderizar_visualizador_pdf(
                                     df_prev_doc["conteudo_bytes"],
                                     titulo=f"{doc_item['tipo_documento']} — {doc_item['nome_arquivo']}",
-                                    altura=600,
+                                    altura=620,
                                 )
                             elif eh_img_doc:
                                 st.image(df_prev_doc["conteudo_bytes"], caption=doc_item["nome_arquivo"], use_container_width=True)
+                            else:
+                                st.info("Visualização na tela disponível para arquivos PDF e imagens. Use **⬇️ Baixar Arquivo** acima para abrir este formato.")
 
-                    if tem_permissao("criar_editar_proposta"):
-                        with st.form(f"form_rev_doc_{did}_{st_d}"):
-                            rv1, rv2, rv3, rv4 = st.columns([1.4, 1.0, 1.8, 0.8])
-                            idx_tp_m = todos_tipos_ord.index(doc_item["tipo_documento"]) if doc_item["tipo_documento"] in todos_tipos_ord else 0
-                            novo_tp_m = rv1.selectbox(
-                                "Tipo de documento",
-                                todos_tipos_ord,
-                                index=idx_tp_m,
-                                key=f"sel_tp_doc_{did}_{doc_item['tipo_documento']}",
+                        ia_info = doc_item.get("analise_ia") if isinstance(doc_item.get("analise_ia"), dict) else {}
+                        if ia_info and (ia_info.get("resumo") or ia_info.get("documento_identificado")):
+                            st.divider()
+                            st.markdown(
+                                f"**🤖 Análise IA (`{ia_info.get('modelo_ia', 'Gemini')}` em {ia_info.get('analisado_em', '')}):**  \n"
+                                f"- **Documento lido:** {ia_info.get('documento_identificado', '—')} "
+                                f"({'✅ Confere com o tipo' if ia_info.get('corresponde_tipo_selecionado', True) else '⚠️ Tipo divergente!'})  \n"
+                                f"- **Legibilidade:** `{ia_info.get('legibilidade', '—')}` | **Titular confere:** `{ia_info.get('titular_confere', '—')}`"
                             )
-                            op_st_m = ["PENDENTE", "APROVADO", "ALERTA", "REPROVADO"]
-                            idx_st_m = op_st_m.index(st_d) if st_d in op_st_m else 0
-                            novo_st_m = rv2.selectbox(
-                                "Status",
-                                op_st_m,
-                                index=idx_st_m,
-                                key=f"sel_st_doc_{did}_{st_d}",
-                            )
-                            nova_obs_m = rv3.text_input(
-                                "Observação",
-                                value=doc_item.get("observacao") or "",
-                                key=f"txt_obs_doc_{did}_{st_d}",
-                            )
-                            rv4.write("")
-                            rv4.write("")
-                            if rv4.form_submit_button("💾 Salvar", use_container_width=True):
-                                st.session_state["_subaba_a1"] = "docs"
-                                atualizar_analise_documento_db(
-                                    did,
-                                    novo_st_m,
-                                    observacao=nova_obs_m,
-                                    novo_tipo_documento=novo_tp_m,
+                            if ia_info.get("resumo"):
+                                st.info(ia_info["resumo"])
+                            if ia_info.get("enquadramento_credito_rural"):
+                                st.markdown(f"**🌾 Impacto no Enquadramento Rural:** {ia_info['enquadramento_credito_rural']}")
+                            if ia_info.get("conformidade_bancaria"):
+                                st.markdown(f"**🏦 Conformidade Bancária:** {ia_info['conformidade_bancaria']}")
+                            if ia_info.get("dados_extraidos"):
+                                itens_ext = " | ".join(f"**{k}:** {v}" for k, v in ia_info["dados_extraidos"].items() if str(v).strip())
+                                if itens_ext:
+                                    st.caption(f"📌 **Dados extraídos:** {itens_ext}")
+                            if ia_info.get("pendencias"):
+                                st.warning("**Pendências apontadas na análise:**\n" + "\n".join(f"- {p}" for p in ia_info["pendencias"]))
+
+                        if tem_permissao("criar_editar_proposta"):
+                            with st.form(f"form_rev_doc_{did}_{st_d}"):
+                                rv1, rv2, rv3, rv4 = st.columns([1.4, 1.0, 1.8, 0.8])
+                                idx_tp_m = todos_tipos_ord.index(doc_item["tipo_documento"]) if doc_item["tipo_documento"] in todos_tipos_ord else 0
+                                novo_tp_m = rv1.selectbox(
+                                    "Tipo de documento",
+                                    todos_tipos_ord,
+                                    index=idx_tp_m,
+                                    key=f"sel_tp_doc_{did}_{doc_item['tipo_documento']}",
                                 )
-                                st.session_state["_subaba_a1"] = "docs"
-                                st.session_state["_msg_doc_acao"] = ("ok", f"✅ Documento '{doc_item['nome_arquivo']}' atualizado!")
-                                st.rerun()
+                                op_st_m = ["PENDENTE", "APROVADO", "ALERTA", "REPROVADO"]
+                                idx_st_m = op_st_m.index(st_d) if st_d in op_st_m else 0
+                                novo_st_m = rv2.selectbox(
+                                    "Status",
+                                    op_st_m,
+                                    index=idx_st_m,
+                                    key=f"sel_st_doc_{did}_{st_d}",
+                                )
+                                nova_obs_m = rv3.text_input(
+                                    "Observação",
+                                    value=doc_item.get("observacao") or "",
+                                    key=f"txt_obs_doc_{did}_{st_d}",
+                                )
+                                rv4.write("")
+                                rv4.write("")
+                                if rv4.form_submit_button("💾 Salvar", use_container_width=True):
+                                    st.session_state["_subaba_a1"] = "docs"
+                                    atualizar_analise_documento_db(
+                                        did,
+                                        novo_st_m,
+                                        observacao=nova_obs_m,
+                                        novo_tipo_documento=novo_tp_m,
+                                    )
+                                    st.session_state["_subaba_a1"] = "docs"
+                                    st.session_state["_msg_doc_acao"] = ("ok", f"✅ Documento '{doc_item['nome_arquivo']}' atualizado!")
+                                    st.rerun()
 
 
     executar_salvamento_automatico(origem="edicao")
@@ -9547,6 +9589,9 @@ elif aba_ativa == "🖨️ 4. Imprimir / PDFs (P&B)":
         d_pdf = montar_dicionario_proposta()
         nome_arquivo_base = re.sub(r"[^A-Za-z0-9_-]+", "_", d_pdf["cliente_nome"] or "PROPOSTA").strip("_")
 
+        if "_aba4_preview_alvo" not in st.session_state:
+            st.session_state["_aba4_preview_alvo"] = "pacote"
+
         col_pac, col_ind = st.columns(2)
 
         with col_pac:
@@ -9559,16 +9604,29 @@ elif aba_ativa == "🖨️ 4. Imprimir / PDFs (P&B)":
                 if pk != "PACOTE CLIENTE (SEM BANCO)" and (banco_prop_up == pk or banco_prop_up.startswith(pk)):
                     idx_pac_default = i_pk
                     break
-            banco_pacote = st.selectbox("Escolha o Pacote Bancário:", opcoes_pacotes_ord, index=idx_pac_default)
+            banco_pacote = st.selectbox(
+                "Escolha o Pacote Bancário (visualização automática):",
+                opcoes_pacotes_ord,
+                index=idx_pac_default,
+                key="sel_pacote_a4",
+                on_change=cb_a4_selecionar_preview,
+                args=("pacote",),
+            )
             opcoes_docs_cli_ord = ordenar_alfabetico_ptbr(DOCUMENTOS_CLIENTE_PADRAO + ["GALPÃO DE GRÃOS", "CHECKLIST DE DOCUMENTOS"])
             incluir_abas_cliente = st.multiselect(
                 "Quais documentos do cliente incluir no início do pacote?",
                 options=opcoes_docs_cli_ord,
                 default=DOCUMENTOS_CLIENTE_PADRAO,
+                key="msel_docs_cli_a4",
+                on_change=cb_a4_selecionar_preview,
+                args=("pacote",),
             )
             incluir_aval = st.checkbox(
                 "Incluir folhas de Avalista e Cônjuge (quando preenchidos no Banco do Brasil)",
                 value=True,
+                key="chk_aval_a4",
+                on_change=cb_a4_selecionar_preview,
+                args=("pacote",),
             )
             tem_glebas_pdf = bool(d_pdf.get("glebas_kml"))
             incluir_geo_no_pacote = False
@@ -9576,6 +9634,9 @@ elif aba_ativa == "🖨️ 4. Imprimir / PDFs (P&B)":
                 incluir_geo_no_pacote = st.checkbox(
                     "Incluir anexo 'Croqui & Memorial Georreferenciado' junto neste pacote",
                     value=False,
+                    key="chk_geo_pac_a4",
+                    on_change=cb_a4_selecionar_preview,
+                    args=("pacote",),
                     help="Desmarcado por padrão — o croqui georreferenciado só é impresso quando você solicitar.",
                 )
 
@@ -9593,17 +9654,23 @@ elif aba_ativa == "🖨️ 4. Imprimir / PDFs (P&B)":
             pdfs_multibanco_map = {}
             if docs_do_pacote:
                 pdf_pacote = gerar_pdf_bytes(d_pdf, docs_do_pacote, empresa_cfg=EMPRESA_ATUAL, taxa_cheia_cfg=TAXA_CHEIA_ATUAL)
-                bp_dl, bp_vis = st.columns([1.7, 1.1])
+                eh_pac_vis = st.session_state.get("_aba4_preview_alvo") == "pacote"
+                bp_vis, bp_dl = st.columns([1.8, 1.0])
+                bp_vis.button(
+                    f"📄 {'👁️ ' if eh_pac_vis else ''}Pacote {banco_pacote} ({len(docs_do_pacote)} fls)",
+                    key="btn_arq_a4_pacote",
+                    type="primary" if eh_pac_vis else "secondary",
+                    on_click=cb_a4_selecionar_preview,
+                    args=("pacote",),
+                    use_container_width=True,
+                )
                 bp_dl.download_button(
-                    label=f"📥 Baixar Pacote — {banco_pacote}",
+                    label="📥 Baixar",
                     data=pdf_pacote,
                     file_name=f"PACOTE_{banco_pacote.replace(' ', '_')}_{nome_arquivo_base}.pdf",
                     mime="application/pdf",
-                    type="primary",
                     use_container_width=True,
                 )
-                if bp_vis.button("👁️ Visualizar", key="btn_vis_pacote_a4", use_container_width=True, help="Abrir o Pacote PDF completo direto na tela sem baixar"):
-                    st.session_state["_aba4_preview_alvo"] = "pacote"
 
             # Painel Multibanco: aparece automaticamente quando a proposta tem 2 ou mais bancos!
             todos_bancos_a4 = obter_todos_bancos_proposta(d_pdf)
@@ -9612,8 +9679,7 @@ elif aba_ativa == "🖨️ 4. Imprimir / PDFs (P&B)":
                 with st.container(border=True):
                     st.markdown(f"#### 🏦 Pacotes Individuais Multibanco ({len(todos_bancos_a4)} Bancos)")
                     st.caption(
-                        "Cada PDF abaixo sai endereçado **exclusivamente** àquela instituição (sem mencionar os outros bancos) "
-                        "e já inclui os formulários oficiais daquele banco."
+                        "Clique no pacote de qualquer banco abaixo para visualizar na hora — ou use **📥** para baixar."
                     )
                     for idx_mb4, b4 in enumerate(todos_bancos_a4, start=1):
                         nm_b4 = b4["banco"]
@@ -9635,17 +9701,25 @@ elif aba_ativa == "🖨️ 4. Imprimir / PDFs (P&B)":
                             rot_tag = "⭐ Principal" if b4.get("principal") else b4.get("status", "Adicional")
                             chave_mb_prev = f"mb_{idx_mb4}_{slug_b4}"
                             pdfs_multibanco_map[chave_mb_prev] = (f"{idx_mb4}º Pacote — {nm_b4} ({len(docs_b4)} folhas)", pdf_b4)
-                            mb_c1, mb_c2 = st.columns([2.2, 0.9])
-                            mb_c1.download_button(
-                                label=f"📥 {idx_mb4}º Pacote — {nm_b4} ({rot_tag} • {len(docs_b4)} fls)",
+                            eh_mb_vis = st.session_state.get("_aba4_preview_alvo") == chave_mb_prev
+                            mb_c1, mb_c2 = st.columns([2.3, 0.8])
+                            mb_c1.button(
+                                label=f"📄 {idx_mb4}º Pacote — {nm_b4} ({rot_tag} • {len(docs_b4)} fls)",
+                                key=f"btn_arq_a4_{chave_mb_prev}",
+                                type="primary" if eh_mb_vis else "secondary",
+                                on_click=cb_a4_selecionar_preview,
+                                args=(chave_mb_prev,),
+                                use_container_width=True,
+                            )
+                            mb_c2.download_button(
+                                label="📥",
                                 data=pdf_b4,
                                 file_name=f"{idx_mb4:02d}_PACOTE_{slug_b4}_{nome_arquivo_base}.pdf",
                                 mime="application/pdf",
                                 key=f"dl_pdf_multibanco_{idx_mb4}_{slug_b4}",
+                                help=f"Baixar Pacote {nm_b4}",
                                 use_container_width=True,
                             )
-                            if mb_c2.button("👁️ Ver", key=f"btn_vis_mb_{chave_mb_prev}", use_container_width=True):
-                                st.session_state["_aba4_preview_alvo"] = chave_mb_prev
 
                     zip_mb_bytes = gerar_zip_pacotes_multibanco(
                         d_pdf,
@@ -9666,20 +9740,33 @@ elif aba_ativa == "🖨️ 4. Imprimir / PDFs (P&B)":
 
         with col_ind:
             st.markdown("### 📄 Documento Individual (1 Folha A4)")
-            doc_avulso = st.selectbox(f"Escolha qualquer um dos {len(TODOS_OS_DOCUMENTOS)} documentos:", ordenar_alfabetico_ptbr(TODOS_OS_DOCUMENTOS))
+            doc_avulso = st.selectbox(
+                f"Escolha qualquer um dos {len(TODOS_OS_DOCUMENTOS)} documentos (abre automaticamente):",
+                ordenar_alfabetico_ptbr(TODOS_OS_DOCUMENTOS),
+                key="sel_doc_avulso_a4",
+                on_change=cb_a4_selecionar_preview,
+                args=("individual",),
+            )
             pdf_avulso = gerar_pdf_bytes(d_pdf, [doc_avulso], empresa_cfg=EMPRESA_ATUAL, taxa_cheia_cfg=TAXA_CHEIA_ATUAL)
-            bi_dl, bi_vis = st.columns([1.7, 1.1])
+            eh_ind_vis = st.session_state.get("_aba4_preview_alvo") == "individual"
+            bi_vis, bi_dl = st.columns([1.8, 1.0])
+            bi_vis.button(
+                f"📄 {'👁️ ' if eh_ind_vis else ''}{doc_avulso} (1 folha)",
+                key="btn_arq_a4_individual",
+                type="primary" if eh_ind_vis else "secondary",
+                on_click=cb_a4_selecionar_preview,
+                args=("individual",),
+                use_container_width=True,
+            )
             bi_dl.download_button(
-                label=f"📥 Baixar — {doc_avulso}",
+                label="📥 Baixar",
                 data=pdf_avulso,
                 file_name=f"{doc_avulso.replace(' ', '_')}_{nome_arquivo_base}.pdf",
                 mime="application/pdf",
                 use_container_width=True,
             )
-            if bi_vis.button("👁️ Visualizar", key="btn_vis_ind_a4", use_container_width=True, help="Visualizar este documento A4 direto na tela sem baixar"):
-                st.session_state["_aba4_preview_alvo"] = "individual"
 
-        # Visualizador Integrado em Largura Total (Pacote, Multibanco ou Documento Individual)
+        # Visualizador Automático em Largura Total (abre automaticamente ao escolher ou clicar no arquivo!)
         alvo_prev_a4 = st.session_state.get("_aba4_preview_alvo")
         if alvo_prev_a4:
             bytes_prev_a4 = None
@@ -9696,8 +9783,8 @@ elif aba_ativa == "🖨️ 4. Imprimir / PDFs (P&B)":
             if bytes_prev_a4:
                 st.divider()
                 pv_t1, pv_t2 = st.columns([3.2, 0.9])
-                pv_t1.markdown(f"#### 👁️ Visualização na Tela (sem baixar): **{tit_prev_a4}**")
-                if pv_t2.button("✖️ Fechar Visualizador", key="btn_fechar_vis_a4", use_container_width=True):
+                pv_t1.markdown(f"#### 👁️ Visualização Automática na Tela: **{tit_prev_a4}**")
+                if pv_t2.button("✖️ Ocultar", key="btn_fechar_vis_a4", use_container_width=True):
                     st.session_state["_aba4_preview_alvo"] = None
                     st.rerun()
                 renderizar_visualizador_pdf(bytes_prev_a4, titulo=tit_prev_a4, altura=680)
@@ -10184,7 +10271,7 @@ elif aba_ativa == "🗂️ 5. Histórico & Cadastros":
                         type="primary",
                         use_container_width=True,
                     )
-                    ver_rec_hist = col_vis_rec.toggle("👁️ Visualizar PDF", key=f"tog_prev_rec_hist_{pid_rec_sel}")
+                    ver_rec_hist = col_vis_rec.toggle("👁️ Visualizar PDF", value=True, key=f"tog_prev_rec_hist_{pid_rec_sel}")
                 else:
                     col_imp_rec.caption("🔒 Seu usuário não tem autorização para gerar PDFs.")
 
@@ -10377,7 +10464,7 @@ elif aba_ativa == "🗂️ 5. Histórico & Cadastros":
                             type="primary",
                             use_container_width=True,
                         )
-                        if st.toggle(f"👁️ Visualizar Croqui & Memorial ({cod_h}) na Tela (sem baixar)", key=f"tog_prev_geo_hist_{pid_geo_h}"):
+                        if st.toggle(f"👁️ Visualizar Croqui & Memorial ({cod_h}) na Tela (sem baixar)", value=True, key=f"tog_prev_geo_hist_{pid_geo_h}"):
                             renderizar_visualizador_pdf(pdf_geo_h, titulo=f"Croqui & Memorial UTM ({cod_h})", altura=620)
                     else:
                         cg_h2.caption("🔒 Impressão de PDF restrita.")
