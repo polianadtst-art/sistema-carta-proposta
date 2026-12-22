@@ -1,5 +1,5 @@
 # ============================================================================
-# ARQUIVO: app.py (Versão 52.0 — Regularize Assessoria Rural)
+# ARQUIVO: app.py (Versão 53.0 — Regularize Assessoria Rural)
 # O QUE ESTE ARQUIVO FAZ:
 #   Sistema web multiusuário em Português do Brasil (PT-BR) conectado ao
 #   PostgreSQL (Supabase), com:
@@ -384,6 +384,338 @@ st.markdown(
     """,
     unsafe_allow_html=True,
 )
+
+
+def renderizar_visualizador_pdf(pdf_bytes, titulo="Visualizador de PDF", altura=640):
+    """
+    Visualizador de PDF integrado na tela (SEM precisar baixar o arquivo).
+    Usa PDF.js em HTML5 <canvas> com renderização sob demanda (IntersectionObserver):
+    - Funciona 100% no Android (Chrome/Samsung Internet), iOS Safari e Computador;
+    - Carrega pdf.worker.min.js inline como script para evitar erro CORS em iframes sandbox;
+    - Inclui navegação de páginas, zoom (+/-), ajustar à largura e botão Imprimir.
+    """
+    if not pdf_bytes:
+        st.warning("PDF vazio ou indisponível para visualização.")
+        return
+
+    b64_pdf = base64.b64encode(bytes(pdf_bytes)).decode("ascii")
+    titulo_esc = (
+        str(titulo or "Documento PDF")
+        .replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace('"', "&quot;")
+    )
+    tam_kb = max(1, int(round(len(pdf_bytes) / 1024.0)))
+    tam_txt = f"{tam_kb / 1024.0:.2f} MB" if tam_kb >= 1024 else f"{tam_kb} KB"
+
+    html_viewer = f"""<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<style>
+  * {{ box-sizing: border-box; }}
+  html, body {{
+    margin: 0; padding: 0; width: 100%; height: 100%;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
+    background: #1E293B; color: #F8FAFC; overflow: hidden;
+    display: flex; flex-direction: column;
+  }}
+  .toolbar {{
+    display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap;
+    gap: 6px; padding: 7px 10px; background: #14532D; border-bottom: 1px solid #0F3D21;
+    box-shadow: 0 2px 6px rgba(0,0,0,0.25); z-index: 10; flex-shrink: 0;
+  }}
+  .tb-title {{
+    font-size: 13px; font-weight: 700; color: #FFFFFF;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    max-width: 42%;
+  }}
+  .tb-sub {{
+    font-size: 11px; font-weight: 400; color: #BBF7D0; margin-left: 5px;
+  }}
+  .tb-controls {{
+    display: flex; align-items: center; gap: 4px; flex-wrap: wrap;
+  }}
+  .tb-btn {{
+    background: #166534; color: #FFFFFF; border: 1px solid rgba(255,255,255,0.28);
+    border-radius: 6px; padding: 4px 8px; font-size: 12px; font-weight: 600;
+    cursor: pointer; line-height: 1.2; transition: background 0.15s;
+  }}
+  .tb-btn:hover {{ background: #15803D; }}
+  .tb-btn:active {{ transform: scale(0.97); }}
+  .tb-badge {{
+    background: rgba(15, 23, 42, 0.45); color: #F8FAFC; border-radius: 6px;
+    padding: 4px 8px; font-size: 12px; font-weight: 600; min-width: 58px; text-align: center;
+  }}
+  #viewer-scroll {{
+    flex: 1; overflow-y: auto; overflow-x: auto; padding: 12px 8px 20px 8px;
+    -webkit-overflow-scrolling: touch; text-align: center; background: #334155;
+  }}
+  .page-wrap {{
+    position: relative; margin: 0 auto 12px auto; background: #FFFFFF;
+    box-shadow: 0 4px 14px rgba(0,0,0,0.35); border-radius: 3px; overflow: hidden;
+    display: inline-block; vertical-align: top;
+  }}
+  .page-wrap canvas {{ display: block; }}
+  .page-label {{
+    position: absolute; top: 6px; right: 8px;
+    background: rgba(15, 23, 42, 0.72); color: #F8FAFC;
+    font-size: 10px; font-weight: 600; padding: 2px 6px; border-radius: 4px;
+    pointer-events: none;
+  }}
+  .status-msg {{
+    padding: 28px 14px; font-size: 14px; color: #E2E8F0; text-align: center;
+  }}
+  @media (max-width: 640px) {{
+    .toolbar {{ padding: 6px 8px; gap: 5px; }}
+    .tb-title {{ max-width: 100%; width: 100%; font-size: 12px; }}
+    .tb-btn {{ padding: 5px 7px; font-size: 11px; }}
+    .tb-badge {{ padding: 4px 6px; font-size: 11px; min-width: 48px; }}
+    #viewer-scroll {{ padding: 8px 4px 16px 4px; }}
+  }}
+  @media print {{
+    html, body {{ background: #FFFFFF !important; overflow: visible !important; height: auto !important; }}
+    .toolbar, .page-label {{ display: none !important; }}
+    #viewer-scroll {{ overflow: visible !important; padding: 0 !important; background: #FFFFFF !important; }}
+    .page-wrap {{ box-shadow: none !important; margin: 0 0 8px 0 !important; page-break-after: always; }}
+  }}
+</style>
+</head>
+<body>
+  <div class="toolbar">
+    <div class="tb-title" title="{titulo_esc}">📄 {titulo_esc} <span class="tb-sub">({tam_txt})</span></div>
+    <div class="tb-controls">
+      <button class="tb-btn" id="btn-prev" title="Página anterior">◀</button>
+      <span class="tb-badge" id="page-ind">— / —</span>
+      <button class="tb-btn" id="btn-next" title="Próxima página">▶</button>
+      <button class="tb-btn" id="btn-zout" title="Diminuir zoom">➖</button>
+      <span class="tb-badge" id="zoom-ind">Auto</span>
+      <button class="tb-btn" id="btn-zin" title="Aumentar zoom">➕</button>
+      <button class="tb-btn" id="btn-fit" title="Ajustar à largura da tela">↔️</button>
+      <button class="tb-btn" id="btn-print" title="Imprimir documento">🖨️</button>
+    </div>
+  </div>
+  <div id="viewer-scroll">
+    <div class="status-msg" id="status-msg">⏳ Carregando visualizador de PDF...</div>
+  </div>
+
+<script>
+(function() {{
+  const PDF_B64 = "{b64_pdf}";
+  const scrollEl = document.getElementById("viewer-scroll");
+  const pageInd = document.getElementById("page-ind");
+  const zoomInd = document.getElementById("zoom-ind");
+
+  function base64ToUint8(b64) {{
+    const raw = atob(b64);
+    const arr = new Uint8Array(raw.length);
+    for (let i = 0; i < raw.length; i++) arr[i] = raw.charCodeAt(i);
+    return arr;
+  }}
+
+  function loadScript(url) {{
+    return new Promise(function(resolve, reject) {{
+      const s = document.createElement("script");
+      s.src = url;
+      s.async = false;
+      s.onload = resolve;
+      s.onerror = reject;
+      document.head.appendChild(s);
+    }});
+  }}
+
+  async function ensurePdfJs() {{
+    const cdns = [
+      "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174",
+      "https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build"
+    ];
+    for (let i = 0; i < cdns.length; i++) {{
+      try {{
+        await loadScript(cdns[i] + "/pdf.min.js");
+        try {{
+          await loadScript(cdns[i] + "/pdf.worker.min.js");
+        }} catch (ew) {{
+          // fallback: define workerSrc se o script inline falhar
+          if (window.pdfjsLib) {{
+            window.pdfjsLib.GlobalWorkerOptions.workerSrc = cdns[i] + "/pdf.worker.min.js";
+          }}
+        }}
+        if (window.pdfjsLib) return true;
+      }} catch (e) {{}}
+    }}
+    return false;
+  }}
+
+  function showBlobFallback(bytes) {{
+    const blob = new Blob([bytes], {{ type: "application/pdf" }});
+    const url = URL.createObjectURL(blob);
+    scrollEl.innerHTML = '<embed src="' + url + '" type="application/pdf" style="width:100%;height:100%;min-height:540px;border:none;border-radius:4px;" />';
+    pageInd.textContent = "PDF";
+  }}
+
+  let pdfDoc = null;
+  let totalPages = 0;
+  let currentPage = 1;
+  let zoomFactor = 1.0; // 1.0 = ajustado à largura disponível
+  let pageContainers = [];
+  let renderedSet = new Set();
+  let observer = null;
+  let basePageWidth = 595;
+
+  function calcTargetScale(page) {{
+    const vp1 = page.getViewport({{ scale: 1.0 }});
+    basePageWidth = vp1.width || 595;
+    const availW = Math.max(260, scrollEl.clientWidth - 24);
+    const fitScale = Math.min(2.2, availW / basePageWidth);
+    return Math.max(0.45, Math.min(3.0, fitScale * zoomFactor));
+  }}
+
+  async function renderPage(num) {{
+    if (!pdfDoc || renderedSet.has(num)) return;
+    renderedSet.add(num);
+    const wrap = pageContainers[num - 1];
+    if (!wrap) return;
+    try {{
+      const page = await pdfDoc.getPage(num);
+      const scale = calcTargetScale(page);
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const vpCss = page.getViewport({{ scale: scale }});
+      const vpHi = page.getViewport({{ scale: scale * dpr }});
+
+      wrap.style.width = Math.floor(vpCss.width) + "px";
+      wrap.style.height = Math.floor(vpCss.height) + "px";
+
+      let canvas = wrap.querySelector("canvas");
+      if (!canvas) {{
+        canvas = document.createElement("canvas");
+        wrap.insertBefore(canvas, wrap.firstChild);
+      }}
+      canvas.width = Math.floor(vpHi.width);
+      canvas.height = Math.floor(vpHi.height);
+      canvas.style.width = Math.floor(vpCss.width) + "px";
+      canvas.style.height = Math.floor(vpCss.height) + "px";
+
+      const ctx = canvas.getContext("2d", {{ alpha: false }});
+      await page.render({{ canvasContext: ctx, viewport: vpHi }}).promise;
+    }} catch (err) {{
+      renderedSet.delete(num);
+    }}
+  }}
+
+  function updateZoomLabel() {{
+    zoomInd.textContent = Math.abs(zoomFactor - 1.0) < 0.02 ? "Auto" : Math.round(zoomFactor * 100) + "%";
+  }}
+
+  async function buildPagesLayout() {{
+    if (!pdfDoc) return;
+    renderedSet.clear();
+    if (observer) observer.disconnect();
+    scrollEl.innerHTML = "";
+    pageContainers = [];
+
+    const firstPage = await pdfDoc.getPage(1);
+    const sc1 = calcTargetScale(firstPage);
+    const vp1 = firstPage.getViewport({{ scale: sc1 }});
+    const estW = Math.floor(vp1.width);
+    const estH = Math.floor(vp1.height);
+
+    for (let p = 1; p <= totalPages; p++) {{
+      const wrap = document.createElement("div");
+      wrap.className = "page-wrap";
+      wrap.dataset.page = String(p);
+      wrap.style.width = estW + "px";
+      wrap.style.height = estH + "px";
+      const lbl = document.createElement("div");
+      lbl.className = "page-label";
+      lbl.textContent = p + " / " + totalPages;
+      wrap.appendChild(lbl);
+      scrollEl.appendChild(wrap);
+      pageContainers.push(wrap);
+    }}
+
+    observer = new IntersectionObserver(function(entries) {{
+      entries.forEach(function(en) {{
+        if (en.isIntersecting) {{
+          const pn = parseInt(en.target.dataset.page, 10);
+          renderPage(pn);
+          if (pn + 1 <= totalPages) renderPage(pn + 1);
+          currentPage = pn;
+          pageInd.textContent = currentPage + " / " + totalPages;
+        }}
+      }});
+    }}, {{ root: scrollEl, rootMargin: "240px 0px", threshold: 0.05 }});
+
+    pageContainers.forEach(function(w) {{ observer.observe(w); }});
+    updateZoomLabel();
+    pageInd.textContent = "1 / " + totalPages;
+    await renderPage(1);
+    if (totalPages >= 2) renderPage(2);
+  }}
+
+  function scrollToPage(p) {{
+    if (!totalPages) return;
+    const target = Math.max(1, Math.min(totalPages, p));
+    currentPage = target;
+    pageInd.textContent = currentPage + " / " + totalPages;
+    const el = pageContainers[target - 1];
+    if (el) {{
+      el.scrollIntoView({{ behavior: "smooth", block: "start" }});
+      renderPage(target);
+    }}
+  }}
+
+  document.getElementById("btn-prev").onclick = function() {{ scrollToPage(currentPage - 1); }};
+  document.getElementById("btn-next").onclick = function() {{ scrollToPage(currentPage + 1); }};
+  document.getElementById("btn-zin").onclick = function() {{
+    zoomFactor = Math.min(2.5, Math.round((zoomFactor + 0.25) * 100) / 100);
+    buildPagesLayout();
+  }};
+  document.getElementById("btn-zout").onclick = function() {{
+    zoomFactor = Math.max(0.5, Math.round((zoomFactor - 0.25) * 100) / 100);
+    buildPagesLayout();
+  }};
+  document.getElementById("btn-fit").onclick = function() {{
+    zoomFactor = 1.0;
+    buildPagesLayout();
+  }};
+  document.getElementById("btn-print").onclick = async function() {{
+    if (!pdfDoc) return;
+    for (let p = 1; p <= totalPages; p++) {{
+      await renderPage(p);
+    }}
+    window.print();
+  }};
+
+  let resizeTimer = null;
+  window.addEventListener("resize", function() {{
+    if (Math.abs(zoomFactor - 1.0) < 0.02 && pdfDoc) {{
+      clearTimeout(resizeTimer);
+      resizeTimer = setTimeout(buildPagesLayout, 250);
+    }}
+  }});
+
+  (async function init() {{
+    const bytes = base64ToUint8(PDF_B64);
+    const okLib = await ensurePdfJs();
+    if (!okLib) {{
+      showBlobFallback(bytes);
+      return;
+    }}
+    try {{
+      pdfDoc = await window.pdfjsLib.getDocument({{ data: bytes }}).promise;
+      totalPages = pdfDoc.numPages || 1;
+      await buildPagesLayout();
+    }} catch (e) {{
+      showBlobFallback(bytes);
+    }}
+  }})();
+}})();
+</script>
+</body>
+</html>"""
+    components.html(html_viewer, height=int(altura), scrolling=False)
 
 
 # ============================================================================
@@ -7618,6 +7950,7 @@ if aba_ativa == "📋 1. Nova Proposta & Cliente":
                     )
 
                     ex_r1 = st.columns(3)
+                    pdf_croqui_bytes = None
                     if tem_permissao("gerar_pdf"):
                         pdf_croqui_bytes = gerar_pdf_bytes(
                             d_geo_pdf,
@@ -7677,6 +8010,9 @@ if aba_ativa == "📋 1. Nova Proposta & Cliente":
                         mime="application/geo+json",
                         use_container_width=True,
                     )
+                    if pdf_croqui_bytes:
+                        if st.toggle(f"👁️ Visualizar Croqui & Memorial ({cod_geo_atual}) na Tela (sem baixar)", key=f"tog_prev_croqui_a1_{cod_geo_atual}"):
+                            renderizar_visualizador_pdf(pdf_croqui_bytes, titulo=f"Croqui & Memorial UTM ({cod_geo_atual})", altura=620)
 
                 ga2, ga3 = st.columns([2.2, 1.3])
                 op_rem_g = [f"{i + 1} — {g.get('nome', 'Gleba')}" for i, g in enumerate(glebas_salvas)]
@@ -7749,18 +8085,20 @@ if aba_ativa == "📋 1. Nova Proposta & Cliente":
             d_chk_pdf = montar_dicionario_proposta()
             nome_arq_chk = re.sub(r"[^A-Za-z0-9_-]+", "_", d_chk_pdf["cliente_nome"] or "CLIENTE").strip("_")
             pdf_chk_bytes = gerar_pdf_bytes(d_chk_pdf, ["CHECKLIST DE DOCUMENTOS"], empresa_cfg=EMPRESA_ATUAL, taxa_cheia_cfg=TAXA_CHEIA_ATUAL)
-            c_chk_btn, c_chk_info = st.columns([1.6, 2.4])
+            c_chk_btn, c_chk_vis, c_chk_info = st.columns([1.5, 1.1, 1.6])
             c_chk_btn.download_button(
-                label="🖨️ Baixar / Imprimir Checklist de Documentos (PDF)",
+                label="🖨️ Baixar Checklist (PDF)",
                 data=pdf_chk_bytes,
                 file_name=f"CHECKLIST_DOCUMENTOS_{nome_arq_chk}.pdf",
                 mime="application/pdf",
                 use_container_width=True,
             )
+            ver_chk_pdf = c_chk_vis.toggle("👁️ Visualizar PDF", key="tog_prev_checklist_a1")
             c_chk_info.caption(
-                "💡 Dica: gera uma folha A4 em Preto e Branco pronta para imprimir e entregar ao cliente "
-                "(funciona mesmo em branco ou já com os itens marcados acima)."
+                "💡 Folha A4 P&B pronta para conferir na tela ou imprimir (mesmo em branco)."
             )
+            if ver_chk_pdf:
+                renderizar_visualizador_pdf(pdf_chk_bytes, titulo=f"Checklist de Documentos — {d_chk_pdf.get('cliente_nome') or 'Cliente'}", altura=620)
 
         # MARGEM CRÉDITO PESSOAL E AVALISTAS SEPARADOS
         st.divider()
@@ -8535,7 +8873,8 @@ if aba_ativa == "📋 1. Nova Proposta & Cliente":
 
         if st.session_state.get("_parecer_pdf_pronto"):
             fn_par_dl, b_par_dl = st.session_state["_parecer_pdf_pronto"]
-            st.download_button(
+            cp_d1, cp_d2 = st.columns([2.2, 1.2])
+            cp_d1.download_button(
                 f"⬇️ Baixar PDF Pronto: {fn_par_dl}",
                 data=b_par_dl,
                 file_name=fn_par_dl,
@@ -8543,6 +8882,8 @@ if aba_ativa == "📋 1. Nova Proposta & Cliente":
                 use_container_width=True,
                 key="dl_parecer_pdf_pronto",
             )
+            if cp_d2.toggle("👁️ Visualizar Parecer PDF", value=True, key="tog_prev_parecer_a1"):
+                renderizar_visualizador_pdf(b_par_dl, titulo=fn_par_dl, altura=620)
         if st.session_state.get("_dossie_zip_pronto"):
             fn_zip_dl, b_zip_dl = st.session_state["_dossie_zip_pronto"]
             st.download_button(
@@ -8659,6 +9000,17 @@ if aba_ativa == "📋 1. Nova Proposta & Cliente":
                                 }
                                 st.rerun()
 
+                    mime_doc_item = str(doc_item.get("mime_type") or "").lower()
+                    nome_doc_low = str(doc_item.get("nome_arquivo") or "").lower()
+                    eh_img_doc = mime_doc_item.startswith("image/")
+                    eh_pdf_doc = (mime_doc_item == "application/pdf") or nome_doc_low.endswith(".pdf")
+
+                    ver_anexo_inline = False
+                    if eh_pdf_doc:
+                        ver_anexo_inline = db3.toggle("👁️ Visualizar PDF", key=f"chk_prev_pdf_{did}")
+                    elif eh_img_doc:
+                        ver_anexo_inline = db3.toggle("👁️ Visualizar Foto", key=f"chk_prev_img_{did}")
+
                     if tem_permissao("criar_editar_proposta"):
                         if db2.button("🤖 Analisar com IA", key=f"btn_ia_doc_{did}_{st_d}", use_container_width=True):
                             st.session_state["_subaba_a1"] = "docs"
@@ -8677,12 +9029,6 @@ if aba_ativa == "📋 1. Nova Proposta & Cliente":
                                     else:
                                         st.error(f"❌ {err_i}")
 
-                        if str(doc_item.get("mime_type") or "").startswith("image/"):
-                            if db3.checkbox("👁️ Visualizar Foto", key=f"chk_prev_img_{did}"):
-                                df_img = obter_documento_completo_db(did)
-                                if df_img:
-                                    st.image(df_img["conteudo_bytes"], caption=doc_item["nome_arquivo"], use_container_width=True)
-
                         if db4.button("🗑️ Excluir", key=f"btn_del_doc_{did}", use_container_width=True):
                             st.session_state["_subaba_a1"] = "docs"
                             excluir_documento_proposta_db(did)
@@ -8690,6 +9036,19 @@ if aba_ativa == "📋 1. Nova Proposta & Cliente":
                             st.session_state["_msg_doc_acao"] = ("ok", f"🗑️ Documento '{doc_item['nome_arquivo']}' removido.")
                             st.rerun()
 
+                    if ver_anexo_inline:
+                        df_prev_doc = obter_documento_completo_db(did)
+                        if df_prev_doc:
+                            if eh_pdf_doc:
+                                renderizar_visualizador_pdf(
+                                    df_prev_doc["conteudo_bytes"],
+                                    titulo=f"{doc_item['tipo_documento']} — {doc_item['nome_arquivo']}",
+                                    altura=600,
+                                )
+                            elif eh_img_doc:
+                                st.image(df_prev_doc["conteudo_bytes"], caption=doc_item["nome_arquivo"], use_container_width=True)
+
+                    if tem_permissao("criar_editar_proposta"):
                         with st.form(f"form_rev_doc_{did}_{st_d}"):
                             rv1, rv2, rv3, rv4 = st.columns([1.4, 1.0, 1.8, 0.8])
                             idx_tp_m = todos_tipos_ord.index(doc_item["tipo_documento"]) if doc_item["tipo_documento"] in todos_tipos_ord else 0
@@ -9230,16 +9589,21 @@ elif aba_ativa == "🖨️ 4. Imprimir / PDFs (P&B)":
                 docs_do_pacote.append("CROQUI GEORREFERENCIADO")
 
             st.caption(f"Total de folhas A4 neste PDF: **{len(docs_do_pacote)}** (" + ", ".join(docs_do_pacote) + ")")
+            pdf_pacote = None
+            pdfs_multibanco_map = {}
             if docs_do_pacote:
                 pdf_pacote = gerar_pdf_bytes(d_pdf, docs_do_pacote, empresa_cfg=EMPRESA_ATUAL, taxa_cheia_cfg=TAXA_CHEIA_ATUAL)
-                st.download_button(
-                    label=f"📥 Baixar Pacote PDF (P&B) — {banco_pacote}",
+                bp_dl, bp_vis = st.columns([1.7, 1.1])
+                bp_dl.download_button(
+                    label=f"📥 Baixar Pacote — {banco_pacote}",
                     data=pdf_pacote,
                     file_name=f"PACOTE_{banco_pacote.replace(' ', '_')}_{nome_arquivo_base}.pdf",
                     mime="application/pdf",
                     type="primary",
                     use_container_width=True,
                 )
+                if bp_vis.button("👁️ Visualizar", key="btn_vis_pacote_a4", use_container_width=True, help="Abrir o Pacote PDF completo direto na tela sem baixar"):
+                    st.session_state["_aba4_preview_alvo"] = "pacote"
 
             # Painel Multibanco: aparece automaticamente quando a proposta tem 2 ou mais bancos!
             todos_bancos_a4 = obter_todos_bancos_proposta(d_pdf)
@@ -9269,14 +9633,19 @@ elif aba_ativa == "🖨️ 4. Imprimir / PDFs (P&B)":
                             pdf_b4 = gerar_pdf_bytes(d_b4, docs_b4, empresa_cfg=EMPRESA_ATUAL, taxa_cheia_cfg=TAXA_CHEIA_ATUAL)
                             slug_b4 = re.sub(r"[^A-Za-z0-9_-]+", "_", nm_b4).strip("_")[:35]
                             rot_tag = "⭐ Principal" if b4.get("principal") else b4.get("status", "Adicional")
-                            st.download_button(
-                                label=f"📥 {idx_mb4}º Pacote — {nm_b4} ({rot_tag} • {len(docs_b4)} folhas)",
+                            chave_mb_prev = f"mb_{idx_mb4}_{slug_b4}"
+                            pdfs_multibanco_map[chave_mb_prev] = (f"{idx_mb4}º Pacote — {nm_b4} ({len(docs_b4)} folhas)", pdf_b4)
+                            mb_c1, mb_c2 = st.columns([2.2, 0.9])
+                            mb_c1.download_button(
+                                label=f"📥 {idx_mb4}º Pacote — {nm_b4} ({rot_tag} • {len(docs_b4)} fls)",
                                 data=pdf_b4,
                                 file_name=f"{idx_mb4:02d}_PACOTE_{slug_b4}_{nome_arquivo_base}.pdf",
                                 mime="application/pdf",
                                 key=f"dl_pdf_multibanco_{idx_mb4}_{slug_b4}",
                                 use_container_width=True,
                             )
+                            if mb_c2.button("👁️ Ver", key=f"btn_vis_mb_{chave_mb_prev}", use_container_width=True):
+                                st.session_state["_aba4_preview_alvo"] = chave_mb_prev
 
                     zip_mb_bytes = gerar_zip_pacotes_multibanco(
                         d_pdf,
@@ -9299,13 +9668,39 @@ elif aba_ativa == "🖨️ 4. Imprimir / PDFs (P&B)":
             st.markdown("### 📄 Documento Individual (1 Folha A4)")
             doc_avulso = st.selectbox(f"Escolha qualquer um dos {len(TODOS_OS_DOCUMENTOS)} documentos:", ordenar_alfabetico_ptbr(TODOS_OS_DOCUMENTOS))
             pdf_avulso = gerar_pdf_bytes(d_pdf, [doc_avulso], empresa_cfg=EMPRESA_ATUAL, taxa_cheia_cfg=TAXA_CHEIA_ATUAL)
-            st.download_button(
-                label=f"📥 Baixar PDF Individual (P&B) — {doc_avulso}",
+            bi_dl, bi_vis = st.columns([1.7, 1.1])
+            bi_dl.download_button(
+                label=f"📥 Baixar — {doc_avulso}",
                 data=pdf_avulso,
                 file_name=f"{doc_avulso.replace(' ', '_')}_{nome_arquivo_base}.pdf",
                 mime="application/pdf",
                 use_container_width=True,
             )
+            if bi_vis.button("👁️ Visualizar", key="btn_vis_ind_a4", use_container_width=True, help="Visualizar este documento A4 direto na tela sem baixar"):
+                st.session_state["_aba4_preview_alvo"] = "individual"
+
+        # Visualizador Integrado em Largura Total (Pacote, Multibanco ou Documento Individual)
+        alvo_prev_a4 = st.session_state.get("_aba4_preview_alvo")
+        if alvo_prev_a4:
+            bytes_prev_a4 = None
+            tit_prev_a4 = ""
+            if alvo_prev_a4 == "pacote" and pdf_pacote:
+                bytes_prev_a4 = pdf_pacote
+                tit_prev_a4 = f"Pacote {banco_pacote} ({len(docs_do_pacote)} folhas) — {d_pdf.get('cliente_nome') or 'Proposta'}"
+            elif alvo_prev_a4 == "individual" and pdf_avulso:
+                bytes_prev_a4 = pdf_avulso
+                tit_prev_a4 = f"{doc_avulso} — {d_pdf.get('cliente_nome') or 'Proposta'}"
+            elif alvo_prev_a4 in pdfs_multibanco_map:
+                tit_prev_a4, bytes_prev_a4 = pdfs_multibanco_map[alvo_prev_a4]
+
+            if bytes_prev_a4:
+                st.divider()
+                pv_t1, pv_t2 = st.columns([3.2, 0.9])
+                pv_t1.markdown(f"#### 👁️ Visualização na Tela (sem baixar): **{tit_prev_a4}**")
+                if pv_t2.button("✖️ Fechar Visualizador", key="btn_fechar_vis_a4", use_container_width=True):
+                    st.session_state["_aba4_preview_alvo"] = None
+                    st.rerun()
+                renderizar_visualizador_pdf(bytes_prev_a4, titulo=tit_prev_a4, altura=680)
 
         # Parecer de Enquadramento (MCR 2026/2027) e Conformidade Bancária — impressão sob demanda!
         docs_a4 = listar_documentos_proposta_db(d_pdf.get("proposta_id"), incluir_bytes=False) if d_pdf.get("proposta_id") else []
@@ -9324,15 +9719,16 @@ elif aba_ativa == "🖨️ 4. Imprimir / PDFs (P&B)":
                 f"Faixa MCR: **{regras_a4['faixa_mcr_recomendada']}** | Prontidão: **{regras_a4['score_prontidao']}%** "
                 f"({len(docs_a4)} documento(s) anexado(s))."
             )
-            c_p4_pdf, c_p4_zip = st.columns(2)
+            c_p4_pdf, c_p4_vis, c_p4_zip = st.columns([1.8, 1.0, 1.4])
             pdf_par_a4 = gerar_pdf_bytes(d_par_a4, ["PARECER DE ENQUADRAMENTO E DOCUMENTOS"], empresa_cfg=EMPRESA_ATUAL, taxa_cheia_cfg=TAXA_CHEIA_ATUAL)
             c_p4_pdf.download_button(
-                label="🖨️ Imprimir / Baixar Parecer de Enquadramento & Docs — PDF (P&B)",
+                label="🖨️ Baixar Parecer de Enquadramento (PDF)",
                 data=pdf_par_a4,
                 file_name=f"PARECER_ENQUADRAMENTO_{nome_arquivo_base}.pdf",
                 mime="application/pdf",
                 use_container_width=True,
             )
+            ver_par_a4 = c_p4_vis.toggle("👁️ Visualizar PDF", key="tog_prev_parecer_a4")
             if docs_a4 and d_pdf.get("proposta_id"):
                 if st.session_state.get("_aba4_zip_pronto_pid") == d_pdf["proposta_id"] and st.session_state.get("_aba4_zip_pronto_bytes"):
                     c_p4_zip.download_button(
@@ -9348,6 +9744,8 @@ elif aba_ativa == "🖨️ 4. Imprimir / PDFs (P&B)":
                             st.session_state["_aba4_zip_pronto_pid"] = d_pdf["proposta_id"]
                             st.session_state["_aba4_zip_pronto_bytes"] = gerar_zip_documentos_proposta(d_pdf["proposta_id"], d_pdf.get("cliente_nome") or "PROPOSTA")
                             st.rerun()
+            if ver_par_a4:
+                renderizar_visualizador_pdf(pdf_par_a4, titulo=f"Parecer de Enquadramento — {d_pdf.get('cliente_nome') or 'Proposta'}", altura=640)
 
         # Anexo Georreferenciado (NÃO entra no pacote padrão — impresso/baixado quando solicitado!)
         if d_pdf.get("glebas_kml"):
@@ -9419,6 +9817,8 @@ elif aba_ativa == "🖨️ 4. Imprimir / PDFs (P&B)":
                 mime="application/geo+json",
                 use_container_width=True,
             )
+            if st.toggle(f"👁️ Visualizar Croqui & Memorial ({cod_geo_a4}) na Tela (sem baixar)", key=f"tog_prev_geo_a4_{cod_geo_a4}"):
+                renderizar_visualizador_pdf(pdf_geo_a4, titulo=f"Croqui & Memorial UTM ({cod_geo_a4})", altura=640)
 
         # Recibo Anexado (VISÍVEL PARA TODOS — NÃO entra no pacote padrão, impresso só quando solicitado!)
         if d_pdf.get("status_proposta") == "FINALIZADA" and (d_pdf.get("recibo_anexado") or d_pdf.get("data_baixa")):
@@ -9432,13 +9832,16 @@ elif aba_ativa == "🖨️ 4. Imprimir / PDFs (P&B)":
                 + " O recibo não é impresso automaticamente — baixe abaixo somente quando desejar imprimir."
             )
             pdf_recibo_a4 = gerar_pdf_bytes(d_pdf, ["RECIBO DE PAGAMENTO"], empresa_cfg=EMPRESA_ATUAL, taxa_cheia_cfg=TAXA_CHEIA_ATUAL)
-            st.download_button(
-                label=f"🖨️ Baixar / Imprimir Recibo Anexado ({num_r_a4}) — PDF (P&B)",
+            cr4_1, cr4_2 = st.columns([2.2, 1.1])
+            cr4_1.download_button(
+                label=f"🖨️ Baixar Recibo Anexado ({num_r_a4}) — PDF (P&B)",
                 data=pdf_recibo_a4,
                 file_name=f"RECIBO_{num_r_a4}_{nome_arquivo_base}.pdf",
                 mime="application/pdf",
                 use_container_width=True,
             )
+            if cr4_2.toggle("👁️ Visualizar Recibo PDF", key=f"tog_prev_rec_a4_{num_r_a4}"):
+                renderizar_visualizador_pdf(pdf_recibo_a4, titulo=f"Recibo de Pagamento ({num_r_a4})", altura=620)
 
     renderizar_rodape_navegacao(
         aba_anterior="🧾 3. Ordem de Serviço & LGPD",
@@ -9760,7 +10163,10 @@ elif aba_ativa == "🗂️ 5. Histórico & Cadastros":
                         hide_index=True,
                     )
 
-                col_imp_rec, col_reab_rec = st.columns([2.2, 1.0])
+                col_imp_rec, col_vis_rec, col_reab_rec = st.columns([1.8, 1.0, 1.0])
+                bytes_rec = None
+                num_rec_dl = f"REC-{pid_rec_sel:05d}"
+                ver_rec_hist = False
                 if tem_permissao("gerar_pdf"):
                     num_rec_dl = (dados_rec_pdf.get("recibo_anexado") or {}).get("numero_recibo") or f"REC-{pid_rec_sel:05d}"
                     nome_cli_dl = re.sub(r"[^A-Za-z0-9_-]+", "_", dados_rec_pdf.get("cliente_nome") or "CLIENTE").strip("_")
@@ -9771,13 +10177,14 @@ elif aba_ativa == "🗂️ 5. Histórico & Cadastros":
                         taxa_cheia_cfg=TAXA_CHEIA_ATUAL,
                     )
                     col_imp_rec.download_button(
-                        label=f"🖨️ Imprimir / Baixar Recibo Anexado ({num_rec_dl}) — PDF (P&B)",
+                        label=f"🖨️ Baixar Recibo ({num_rec_dl}) — PDF",
                         data=bytes_rec,
                         file_name=f"RECIBO_{num_rec_dl}_{nome_cli_dl}.pdf",
                         mime="application/pdf",
                         type="primary",
                         use_container_width=True,
                     )
+                    ver_rec_hist = col_vis_rec.toggle("👁️ Visualizar PDF", key=f"tog_prev_rec_hist_{pid_rec_sel}")
                 else:
                     col_imp_rec.caption("🔒 Seu usuário não tem autorização para gerar PDFs.")
 
@@ -9786,6 +10193,8 @@ elif aba_ativa == "🗂️ 5. Histórico & Cadastros":
                         reabrir_proposta_db(pid_rec_sel)
                         st.session_state["_msg_hist_acao"] = ("ok", f"↩️ Proposta #{pid_rec_sel} reaberta para EM ANDAMENTO.")
                         st.rerun()
+                if ver_rec_hist and bytes_rec:
+                    renderizar_visualizador_pdf(bytes_rec, titulo=f"Recibo de Pagamento ({num_rec_dl})", altura=620)
 
         if eh_gestor_fin:
             st.subheader("🧾 Propostas Finalizadas, Recibos Anexados e Pagamentos")
@@ -9961,13 +10370,15 @@ elif aba_ativa == "🗂️ 5. Histórico & Cadastros":
                             taxa_cheia_cfg=TAXA_CHEIA_ATUAL,
                         )
                         cg_h2.download_button(
-                            label=f"🖨️ Imprimir / Baixar Croqui & Memorial ({cod_h}) — PDF (P&B)",
+                            label=f"🖨️ Baixar Croqui & Memorial ({cod_h}) — PDF",
                             data=pdf_geo_h,
                             file_name=f"CROQUI_GEO_{cod_h}_{slug_h}.pdf",
                             mime="application/pdf",
                             type="primary",
                             use_container_width=True,
                         )
+                        if st.toggle(f"👁️ Visualizar Croqui & Memorial ({cod_h}) na Tela (sem baixar)", key=f"tog_prev_geo_hist_{pid_geo_h}"):
+                            renderizar_visualizador_pdf(pdf_geo_h, titulo=f"Croqui & Memorial UTM ({cod_h})", altura=620)
                     else:
                         cg_h2.caption("🔒 Impressão de PDF restrita.")
 
