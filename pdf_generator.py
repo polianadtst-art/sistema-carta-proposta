@@ -1,5 +1,5 @@
 # ============================================================================
-# ARQUIVO: pdf_generator.py (Versão 50.0 — Regularize Assessoria Rural)
+# ARQUIVO: pdf_generator.py (Versão 57.0 — Regularize Assessoria Rural)
 # O QUE ESTE ARQUIVO FAZ:
 #   Gera TODOS os 23 documentos oficiais em PDF (100% Preto e Branco):
 #   - Margens confortáveis (1,4 cm nas laterais e 1,3 cm no topo/rodapé)
@@ -17,7 +17,7 @@ import io
 import math
 import re
 import threading
-from datetime import date, datetime
+from datetime import date, datetime, timedelta, timezone
 from xml.sax.saxutils import escape
 
 from reportlab.lib import colors
@@ -49,6 +49,7 @@ from config import (
     DOCS_IMOVEL,
     DOCS_PROPONENTE,
     EMPRESA,
+    SEDES_REGULARIZE,
     TAXA_HONORARIO_CHEIA,
 )
 
@@ -828,7 +829,8 @@ def doc_nova_proposta(d, est):
             linhas.append(f"CPF/CNPJ: {fmt_doc(cpf)}")
         else:
             linhas.append(f"{safe(EMPRESA['razao_social'])}")
-            linhas.append(f"CNPJ: {safe(EMPRESA['cnpj'])} | {safe(EMPRESA['telefones'])}")
+            linhas.append(f"CNPJ: {safe(EMPRESA['cnpj'])}")
+            linhas.append(f"Contato: {safe(EMPRESA['telefones'])}")
         return Paragraph("<br/>".join(linhas), est["centro"])
 
     t_ass = Table(
@@ -1201,6 +1203,7 @@ def doc_ordem_servico(d, est):
                     f"<br/><br/>_____________________________________________<br/>"
                     f"<b>{safe(EMPRESA['razao_social'].upper())}</b><br/>"
                     f"CNPJ: {safe(EMPRESA['cnpj'])}<br/>"
+                    f"Contato: {safe(EMPRESA['telefones'])}<br/>"
                     f"<font size=7.8>Contratada / Assessoria</font>",
                     est["centro"],
                 ),
@@ -2608,24 +2611,76 @@ def doc_invest_caixa(d, est):
 _PDF_CFG_LOCK = threading.Lock()
 
 
-def gerar_pdf_bytes(dados_proposta, lista_documentos, empresa_cfg=None, taxa_cheia_cfg=None):
+def _resolver_telefones_por_sede(dados_proposta, empresa_atual):
+    """
+    Retorna os telefones de contato conforme o escritório responsável pela proposta:
+    - Unidades do Sul de Minas (Poços de Caldas e Varginha): usa telefones_sul_mg / SEDES_REGULARIZE.
+    - Matriz (Divino / Zona da Mata): mantém os telefones originais da Matriz.
+    """
+    sede_prop = str((dados_proposta or {}).get("sede_regularize") or "").strip()
+    info_sede = SEDES_REGULARIZE.get(sede_prop) or {}
+    eh_sul_mg = (
+        info_sede.get("regiao") == "SUL_DE_MINAS"
+        or (sede_prop in SEDES_REGULARIZE and not info_sede.get("modo_matriz", True))
+    )
+    if eh_sul_mg:
+        tels_sul = str(
+            (empresa_atual or {}).get("telefones_sul_mg")
+            or info_sede.get("telefones")
+            or "(35) 99911-4482 / (31) 99100-7610"
+        ).strip()
+        if tels_sul:
+            return tels_sul
+    return str((empresa_atual or {}).get("telefones") or info_sede.get("telefones") or "").strip()
+
+
+FUSO_BRASILIA_PDF = timezone(timedelta(hours=-3))
+
+
+def hoje_brasilia():
+    """Retorna a data atual no fuso oficial de Brasília (UTC-3)."""
+    return datetime.now(FUSO_BRASILIA_PDF).date()
+
+
+def gerar_pdf_bytes(
+    dados_proposta,
+    lista_documentos,
+    empresa_cfg=None,
+    taxa_cheia_cfg=None,
+    usar_data_atual=True,
+    data_emissao_override=None,
+):
     """
     Gera PDF em Preto e Branco com margens confortáveis (1,4 cm x 1,3 cm),
     distribuição equilibrada em 1 folha A4 por documento e marca d'água
     oficial da Regularize embutida em todas as folhas.
-    Aplica dinamicamente eventuais alterações feitas pelo Admin Master nos
-    Dados da Empresa ou na Taxa Cheia de Honorários.
+    - Aplica dinamicamente alterações do Admin Master (Empresa / Taxa Cheia) e
+      telefones automáticos do Sul de Minas para Poços de Caldas e Varginha.
+    - Quando `usar_data_atual=True` (padrão), imprime todos os documentos da
+      proposta e formulários bancários com a data do dia atual (Brasília) e
+      atualiza a data de envio impressa, SEM alterar a data inicial de inclusão
+      salva no banco (`dados_proposta` original não é modificado).
+      O Recibo de Pagamento continua preservando a `data_baixa` registrada.
     """
     global TAXA_HONORARIO_CHEIA
+    d_render = dict(dados_proposta or {})
+    d_render["data_inclusao_inicial"] = d_render.get("data_proposta")
+    if usar_data_atual:
+        dt_hoje = data_emissao_override if data_emissao_override is not None else hoje_brasilia()
+        d_render["data_impressao"] = dt_hoje
+        d_render["data_proposta"] = dt_hoje
+        d_render["data_envio_docs"] = fmt_data_br(dt_hoje)
+
     with _PDF_CFG_LOCK:
         empresa_backup = dict(EMPRESA)
         taxa_backup = TAXA_HONORARIO_CHEIA
         try:
             if isinstance(empresa_cfg, dict) and empresa_cfg:
                 EMPRESA.update(empresa_cfg)
+            EMPRESA["telefones"] = _resolver_telefones_por_sede(d_render, EMPRESA)
             if taxa_cheia_cfg is not None:
                 TAXA_HONORARIO_CHEIA = float(taxa_cheia_cfg)
-            return _gerar_pdf_bytes_interno(dados_proposta, lista_documentos)
+            return _gerar_pdf_bytes_interno(d_render, lista_documentos)
         finally:
             EMPRESA.clear()
             EMPRESA.update(empresa_backup)

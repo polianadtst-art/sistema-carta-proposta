@@ -1,5 +1,5 @@
 # ============================================================================
-# ARQUIVO: app.py (Versão 55.0 — Regularize Assessoria Rural)
+# ARQUIVO: app.py (Versão 57.0 — Regularize Assessoria Rural)
 # O QUE ESTE ARQUIVO FAZ:
 #   Sistema web multiusuário em Português do Brasil (PT-BR) conectado ao
 #   PostgreSQL (Supabase), com:
@@ -140,6 +140,11 @@ except Exception:
 
 # Fuso horário de Brasília (UTC-3) para exibir horário real do salvamento automático
 FUSO_BRASILIA = timezone(timedelta(hours=-3))
+
+
+def hoje_brasilia():
+    """Retorna a data atual oficial no fuso horário de Brasília (UTC-3)."""
+    return datetime.now(FUSO_BRASILIA).date()
 
 # ============================================================================
 # 1. CONFIGURAÇÃO DA PÁGINA E ESTILO VISUAL DAS ABAS REATIVAS
@@ -883,6 +888,7 @@ def _executar_migracoes_schema(eng):
         conn.execute(text("ALTER TABLE propostas ADD COLUMN IF NOT EXISTS numero_car VARCHAR(80) DEFAULT ''"))
         conn.execute(text("ALTER TABLE propostas ADD COLUMN IF NOT EXISTS bancos_adicionais JSONB DEFAULT '[]'::jsonb"))
         conn.execute(text("ALTER TABLE propostas ADD COLUMN IF NOT EXISTS analise_enquadramento JSONB DEFAULT '{}'::jsonb"))
+        conn.execute(text("ALTER TABLE propostas ADD COLUMN IF NOT EXISTS ultima_impressao_envio TIMESTAMP"))
         conn.execute(text("""
             CREATE TABLE IF NOT EXISTS proposta_documentos (
                 id SERIAL PRIMARY KEY,
@@ -4011,6 +4017,7 @@ def inicializar_estado_proposta():
         "proposta_criado_por": None,
         "proposta_atualizado_em": "",
         "proposta_atualizado_por": "",
+        "proposta_ultima_impressao_envio": "",
         "desconto_liberado_por_admin": False,
         "auto_save_ativo": bool(SISTEMA_ATUAL.get("auto_save_padrao", True)),
         "_ultimo_hash_salvo": None,
@@ -4019,7 +4026,7 @@ def inicializar_estado_proposta():
         "_autosave_pendente": False,
         "sede_regularize": unidade_usuario_logado(),
         "local_emissao": (SEDES_REGULARIZE.get(unidade_usuario_logado()) or {}).get("cidade_padrao") or EMPRESA_ATUAL["cidade_padrao"],
-        "data_proposta": date.today(),
+        "data_proposta": hoje_brasilia(),
         "parceiro": EMPRESA_ATUAL["nome_fantasia"],
         "banco_destino": "",
         "banco_destino_custom": "",
@@ -4844,6 +4851,7 @@ def cb_carregar_proposta(proposta_id):
     st.session_state["valor_proposto"] = num_float_ou_none(row["valor_proposto"])
     st.session_state["tipo_envio_docs"] = row["tipo_envio_docs"] or ""
     st.session_state["data_envio_docs"] = row["data_envio_docs"] or ""
+    st.session_state["proposta_ultima_impressao_envio"] = fmt_dt_brasilia(row.get("ultima_impressao_envio"))
     st.session_state["faixa_honorario_idx"] = int(row["faixa_honorario_idx"] or 2)
     st.session_state["desconto_extra"] = num_float_ou_none(row.get("desconto_extra"))
     st.session_state["acrescimos"] = num_float_ou_none(row["acrescimos"])
@@ -5224,7 +5232,7 @@ def salvar_tudo_no_banco(silencioso=False):
             d = montar_dicionario_proposta()
 
         params_prop = {
-            "data_proposta": d["data_proposta"] or date.today(),
+            "data_proposta": d["data_proposta"] or hoje_brasilia(),
             "sede_regularize": d["sede_regularize"],
             "local_emissao": d["local_emissao"],
             "parceiro": d["parceiro"],
@@ -5495,7 +5503,7 @@ def salvar_historico_pagamento_db(proposta_id, lista_pagamentos):
         if val_n <= 0:
             continue
         lista_limpa.append({
-            "data": str(item.get("data") or date.today().isoformat()),
+            "data": str(item.get("data") or hoje_brasilia().isoformat()),
             "forma": str(item.get("forma") or "PIX").strip(),
             "valor": round(val_n, 2),
             "observacao": str(item.get("observacao") or "").strip(),
@@ -5515,7 +5523,7 @@ def salvar_historico_pagamento_db(proposta_id, lista_pagamentos):
             rec_upd.update({
                 "numero_recibo": rec_upd.get("numero_recibo") or f"REC-{pid:05d}",
                 "proposta_id": pid,
-                "data_baixa": str(row_cur.get("data_baixa") or date.today().isoformat()),
+                "data_baixa": str(row_cur.get("data_baixa") or hoje_brasilia().isoformat()),
                 "valor_total_os": float(row_cur.get("valor_total_os") or 0.0),
                 "total_pago": soma_p if soma_p > 0 else float(row_cur.get("valor_total_os") or 0.0),
                 "historico_pagamento": lista_limpa,
@@ -5555,7 +5563,7 @@ def finalizar_proposta_e_anexar_recibo_db(proposta_id, data_baixa, forma_padrao=
     if not eh_admin_ou_supervisor():
         raise PermissionError("Apenas Administradores e Supervisores podem finalizar propostas e anexar recibos.")
     pid = int(proposta_id)
-    dt_b = data_baixa if isinstance(data_baixa, date) else date.today()
+    dt_b = data_baixa if isinstance(data_baixa, date) else hoje_brasilia()
     dt_b_iso = dt_b.isoformat()
 
     with engine.begin() as conn:
@@ -6273,7 +6281,7 @@ def montar_docs_do_pacote_banco(d_banco, pacote_nome, incluir_abas_cliente, incl
     return docs_do_pacote
 
 
-def gerar_zip_pacotes_multibanco(d_pdf, todos_bancos, incluir_abas_cliente, incluir_aval=True, incluir_geo_no_pacote=False):
+def gerar_zip_pacotes_multibanco(d_pdf, todos_bancos, incluir_abas_cliente, incluir_aval=True, incluir_geo_no_pacote=False, usar_data_atual=True):
     """
     Gera 1 arquivo .ZIP contendo 1 pacote PDF completo e individualizado para cada banco
     da proposta (com Carta-Proposta endereçada apenas àquele banco + formulários exclusivos dele).
@@ -6300,7 +6308,7 @@ def gerar_zip_pacotes_multibanco(d_pdf, todos_bancos, incluir_abas_cliente, incl
             )
             if not docs_b:
                 continue
-            pdf_b = gerar_pdf_bytes(d_b, docs_b, empresa_cfg=EMPRESA_ATUAL, taxa_cheia_cfg=TAXA_CHEIA_ATUAL)
+            pdf_b = gerar_pdf_bytes(d_b, docs_b, empresa_cfg=EMPRESA_ATUAL, taxa_cheia_cfg=TAXA_CHEIA_ATUAL, usar_data_atual=usar_data_atual)
             slug_b = re.sub(r"[^A-Za-z0-9_-]+", "_", nm_b).strip("_")[:40] or f"BANCO_{idx_b}"
             arq_nome = f"{idx_b:02d}_PACOTE_{slug_b}_{nome_base}.pdf"
             while arq_nome in nomes_usados:
@@ -6408,6 +6416,36 @@ def cb_alternar_doc_aberto(doc_id):
         st.session_state["_doc_aberto_id"] = doc_id
 
 
+def cb_registrar_impressao_envio_db(proposta_id, usar_data_hoje=True):
+    """
+    Registra a data/hora do dia atual em `ultima_impressao_envio` (e `data_envio_docs`)
+    ao baixar/enviar os PDFs, preservando intacta a data inicial da inclusão (`data_proposta` e `criado_em`).
+    """
+    if not proposta_id or not usar_data_hoje:
+        return
+    try:
+        pid = int(proposta_id)
+        if not _validar_acesso_proposta_unidade(pid):
+            return
+        hoje_br_str = hoje_brasilia().strftime("%d/%m/%Y")
+        with engine.begin() as conn:
+            conn.execute(
+                text("""
+                    UPDATE propostas
+                    SET ultima_impressao_envio = NOW(),
+                        data_envio_docs = :dt_env
+                    WHERE id = :pid
+                """),
+                {"dt_env": hoje_br_str, "pid": pid},
+            )
+        if st.session_state.get("proposta_id_edicao") == pid:
+            st.session_state["data_envio_docs"] = hoje_br_str
+            st.session_state["_w_data_envio_docs"] = hoje_br_str
+            st.session_state["proposta_ultima_impressao_envio"] = datetime.now(FUSO_BRASILIA).strftime("%d/%m/%Y %H:%M")
+    except Exception:
+        pass
+
+
 def renderizar_rodape_navegacao(aba_anterior=None, rotulo_ant="", aba_proxima=None, rotulo_prox=""):
     """Exibe botões práticos de Voltar / Próxima Etapa no final da página (sem precisar rolar para cima)."""
     st.divider()
@@ -6495,9 +6533,16 @@ with st.sidebar:
         st.caption(f"🏢 Unidade: **{rot_sede_exib}**")
 
     if st.session_state.get("proposta_id_edicao"):
+        dt_inc_sb = st.session_state.get("data_proposta")
+        dt_inc_sb_txt = dt_inc_sb.strftime("%d/%m/%Y") if isinstance(dt_inc_sb, (date, datetime)) else str(dt_inc_sb or "")
         ult_em_sb = st.session_state.get("proposta_atualizado_em") or ""
         ult_por_sb = st.session_state.get("proposta_atualizado_por") or ""
-        detalhe_sb = f"\n\n🕒 Última atualização: **{ult_em_sb}**" if ult_em_sb else ""
+        ult_env_sb = st.session_state.get("proposta_ultima_impressao_envio") or ""
+        detalhe_sb = f"\n\n📅 Inclusão inicial: **{dt_inc_sb_txt}**" if dt_inc_sb_txt else ""
+        if ult_env_sb:
+            detalhe_sb += f"\n\n🖨️ Últ. impressão/envio: **{ult_env_sb}**"
+        if ult_em_sb:
+            detalhe_sb += f"\n\n🕒 Última atualização: **{ult_em_sb}**"
         if ult_por_sb:
             detalhe_sb += f"\n\n👤 Por: `{ult_por_sb}`"
         st.info(f"✏️ Editando Proposta **#{st.session_state['proposta_id_edicao']}**{detalhe_sb}")
@@ -6782,7 +6827,14 @@ if aba_ativa == "📋 1. Nova Proposta & Cliente":
             ),
         )
         c1.text_input("Local de Emissão", key=preparar_widget("local_emissao"), on_change=cb_sync_campo, args=("local_emissao",))
-        c2.date_input("Data da Proposta", key=preparar_widget("data_proposta"), format="DD/MM/YYYY", on_change=cb_sync_campo, args=("data_proposta",))
+        c2.date_input(
+            "Data Inicial (Inclusão)",
+            key=preparar_widget("data_proposta"),
+            format="DD/MM/YYYY",
+            on_change=cb_sync_campo,
+            args=("data_proposta",),
+            help="Data inicial em que os dados da proposta foram incluídos (preservada no histórico). Na impressão/envio dos PDFs, sai automaticamente a data do dia atual.",
+        )
         c3.text_input("Parceiro / Escritório", key=preparar_widget("parceiro"), on_change=cb_sync_campo, args=("parceiro",))
 
         sede_ativa = st.session_state.get("sede_regularize") or "MATRIZ — DIVINO (MG)"
@@ -8100,7 +8152,8 @@ if aba_ativa == "📋 1. Nova Proposta & Cliente":
                 key=preparar_widget("data_envio_docs"),
                 on_change=cb_sync_campo,
                 args=("data_envio_docs",),
-                placeholder="",
+                placeholder=hoje_brasilia().strftime("%d/%m/%Y"),
+                help="Na impressão e no envio dos PDFs, o sistema preenche automaticamente com a data do dia atual sem alterar a Data Inicial (Inclusão).",
             )
         with ck3:
             st.caption("**COOBRIGADOS**")
@@ -9589,6 +9642,22 @@ elif aba_ativa == "🖨️ 4. Imprimir / PDFs (P&B)":
         d_pdf = montar_dicionario_proposta()
         nome_arquivo_base = re.sub(r"[^A-Za-z0-9_-]+", "_", d_pdf["cliente_nome"] or "PROPOSTA").strip("_")
 
+        dt_hoje_a4 = hoje_brasilia()
+        dt_hoje_a4_br = dt_hoje_a4.strftime("%d/%m/%Y")
+        dt_inc_a4 = d_pdf.get("data_proposta")
+        dt_inc_a4_br = dt_inc_a4.strftime("%d/%m/%Y") if isinstance(dt_inc_a4, (date, datetime)) else (str(dt_inc_a4 or "") or dt_hoje_a4_br)
+        usar_data_hoje_a4 = st.toggle(
+            f"📅 Usar data do dia atual ({dt_hoje_a4_br}) na impressão e envio — mantém preservada a data inicial da inclusão ({dt_inc_a4_br})",
+            value=True,
+            key="tog_usar_data_atual_pdf_a4",
+            help="Ativado por padrão: todos os PDFs (proposta, ordem de serviço, LGPD, checklist e formulários bancários) saem com a data de hoje e a data inicial de inclusão continua salva intacta no banco.",
+        )
+        if usar_data_hoje_a4 and dt_inc_a4_br != dt_hoje_a4_br:
+            st.caption(
+                f"📌 **Data Inicial (Inclusão no histórico):** `{dt_inc_a4_br}` (preservada)  •  "
+                f"**Data nos PDFs (Impressão / Envio):** `{dt_hoje_a4_br}` (dia atual)"
+            )
+
         if "_aba4_preview_alvo" not in st.session_state:
             st.session_state["_aba4_preview_alvo"] = "pacote"
 
@@ -9653,7 +9722,13 @@ elif aba_ativa == "🖨️ 4. Imprimir / PDFs (P&B)":
             pdf_pacote = None
             pdfs_multibanco_map = {}
             if docs_do_pacote:
-                pdf_pacote = gerar_pdf_bytes(d_pdf, docs_do_pacote, empresa_cfg=EMPRESA_ATUAL, taxa_cheia_cfg=TAXA_CHEIA_ATUAL)
+                pdf_pacote = gerar_pdf_bytes(
+                    d_pdf,
+                    docs_do_pacote,
+                    empresa_cfg=EMPRESA_ATUAL,
+                    taxa_cheia_cfg=TAXA_CHEIA_ATUAL,
+                    usar_data_atual=usar_data_hoje_a4,
+                )
                 eh_pac_vis = st.session_state.get("_aba4_preview_alvo") == "pacote"
                 bp_vis, bp_dl = st.columns([1.8, 1.0])
                 bp_vis.button(
@@ -9669,6 +9744,8 @@ elif aba_ativa == "🖨️ 4. Imprimir / PDFs (P&B)":
                     data=pdf_pacote,
                     file_name=f"PACOTE_{banco_pacote.replace(' ', '_')}_{nome_arquivo_base}.pdf",
                     mime="application/pdf",
+                    on_click=cb_registrar_impressao_envio_db,
+                    args=(d_pdf.get("proposta_id"), usar_data_hoje_a4),
                     use_container_width=True,
                 )
 
@@ -9696,7 +9773,13 @@ elif aba_ativa == "🖨️ 4. Imprimir / PDFs (P&B)":
                             incluir_geo_no_pacote=incluir_geo_no_pacote,
                         )
                         if docs_b4:
-                            pdf_b4 = gerar_pdf_bytes(d_b4, docs_b4, empresa_cfg=EMPRESA_ATUAL, taxa_cheia_cfg=TAXA_CHEIA_ATUAL)
+                            pdf_b4 = gerar_pdf_bytes(
+                                d_b4,
+                                docs_b4,
+                                empresa_cfg=EMPRESA_ATUAL,
+                                taxa_cheia_cfg=TAXA_CHEIA_ATUAL,
+                                usar_data_atual=usar_data_hoje_a4,
+                            )
                             slug_b4 = re.sub(r"[^A-Za-z0-9_-]+", "_", nm_b4).strip("_")[:35]
                             rot_tag = "⭐ Principal" if b4.get("principal") else b4.get("status", "Adicional")
                             chave_mb_prev = f"mb_{idx_mb4}_{slug_b4}"
@@ -9717,6 +9800,8 @@ elif aba_ativa == "🖨️ 4. Imprimir / PDFs (P&B)":
                                 file_name=f"{idx_mb4:02d}_PACOTE_{slug_b4}_{nome_arquivo_base}.pdf",
                                 mime="application/pdf",
                                 key=f"dl_pdf_multibanco_{idx_mb4}_{slug_b4}",
+                                on_click=cb_registrar_impressao_envio_db,
+                                args=(d_pdf.get("proposta_id"), usar_data_hoje_a4),
                                 help=f"Baixar Pacote {nm_b4}",
                                 use_container_width=True,
                             )
@@ -9727,6 +9812,7 @@ elif aba_ativa == "🖨️ 4. Imprimir / PDFs (P&B)":
                         incluir_abas_cliente,
                         incluir_aval=incluir_aval,
                         incluir_geo_no_pacote=incluir_geo_no_pacote,
+                        usar_data_atual=usar_data_hoje_a4,
                     )
                     st.download_button(
                         label=f"📦 Baixar TODOS os {len(todos_bancos_a4)} Pacotes Bancários Juntos (.ZIP)",
@@ -9735,6 +9821,8 @@ elif aba_ativa == "🖨️ 4. Imprimir / PDFs (P&B)":
                         mime="application/zip",
                         type="primary",
                         key="dl_zip_todos_pacotes_multibanco",
+                        on_click=cb_registrar_impressao_envio_db,
+                        args=(d_pdf.get("proposta_id"), usar_data_hoje_a4),
                         use_container_width=True,
                     )
 
@@ -9747,7 +9835,13 @@ elif aba_ativa == "🖨️ 4. Imprimir / PDFs (P&B)":
                 on_change=cb_a4_selecionar_preview,
                 args=("individual",),
             )
-            pdf_avulso = gerar_pdf_bytes(d_pdf, [doc_avulso], empresa_cfg=EMPRESA_ATUAL, taxa_cheia_cfg=TAXA_CHEIA_ATUAL)
+            pdf_avulso = gerar_pdf_bytes(
+                d_pdf,
+                [doc_avulso],
+                empresa_cfg=EMPRESA_ATUAL,
+                taxa_cheia_cfg=TAXA_CHEIA_ATUAL,
+                usar_data_atual=usar_data_hoje_a4,
+            )
             eh_ind_vis = st.session_state.get("_aba4_preview_alvo") == "individual"
             bi_vis, bi_dl = st.columns([1.8, 1.0])
             bi_vis.button(
@@ -9763,6 +9857,8 @@ elif aba_ativa == "🖨️ 4. Imprimir / PDFs (P&B)":
                 data=pdf_avulso,
                 file_name=f"{doc_avulso.replace(' ', '_')}_{nome_arquivo_base}.pdf",
                 mime="application/pdf",
+                on_click=cb_registrar_impressao_envio_db,
+                args=(d_pdf.get("proposta_id"), usar_data_hoje_a4),
                 use_container_width=True,
             )
 
@@ -9807,7 +9903,7 @@ elif aba_ativa == "🖨️ 4. Imprimir / PDFs (P&B)":
                 f"({len(docs_a4)} documento(s) anexado(s))."
             )
             c_p4_pdf, c_p4_vis, c_p4_zip = st.columns([1.8, 1.0, 1.4])
-            pdf_par_a4 = gerar_pdf_bytes(d_par_a4, ["PARECER DE ENQUADRAMENTO E DOCUMENTOS"], empresa_cfg=EMPRESA_ATUAL, taxa_cheia_cfg=TAXA_CHEIA_ATUAL)
+            pdf_par_a4 = gerar_pdf_bytes(d_par_a4, ["PARECER DE ENQUADRAMENTO E DOCUMENTOS"], empresa_cfg=EMPRESA_ATUAL, taxa_cheia_cfg=TAXA_CHEIA_ATUAL, usar_data_atual=usar_data_hoje_a4)
             c_p4_pdf.download_button(
                 label="🖨️ Baixar Parecer de Enquadramento (PDF)",
                 data=pdf_par_a4,
@@ -9848,7 +9944,7 @@ elif aba_ativa == "🖨️ 4. Imprimir / PDFs (P&B)":
                 + "Utilize os botões abaixo para baixar o Croqui/Memorial (PDF com UTM) ou os arquivos vetoriais para o banco/SICOR.".replace(".", ",")
             )
             c_g4_1, c_g4_2, c_g4_3 = st.columns(3)
-            pdf_geo_a4 = gerar_pdf_bytes(d_pdf, ["CROQUI GEORREFERENCIADO"], empresa_cfg=EMPRESA_ATUAL, taxa_cheia_cfg=TAXA_CHEIA_ATUAL)
+            pdf_geo_a4 = gerar_pdf_bytes(d_pdf, ["CROQUI GEORREFERENCIADO"], empresa_cfg=EMPRESA_ATUAL, taxa_cheia_cfg=TAXA_CHEIA_ATUAL, usar_data_atual=usar_data_hoje_a4)
             c_g4_1.download_button(
                 label=f"🖨️ Croqui & Memorial UTM ({cod_geo_a4}) — PDF",
                 data=pdf_geo_a4,
@@ -9999,6 +10095,8 @@ elif aba_ativa == "🗂️ 5. Histórico & Cadastros":
                COALESCE(p.geo_anexo, '{}'::jsonb) AS geo_anexo,
                (SELECT COUNT(*) FROM proposta_documentos pd WHERE pd.proposta_id = p.id) AS qtd_docs,
                COALESCE(p.garantia_real_tipo, '') AS garantia_real_tipo,
+               COALESCE(p.data_envio_docs, '') AS data_envio_docs,
+               p.ultima_impressao_envio,
                p.criado_por, COALESCE(u_cri.nome, '') AS criado_por_nome, p.criado_em,
                COALESCE(p.atualizado_em, p.criado_em) AS ultima_atualizacao,
                COALESCE(NULLIF(p.atualizado_por, ''), p.criado_por, '') AS atualizado_por,
@@ -10068,6 +10166,10 @@ elif aba_ativa == "🗂️ 5. Histórico & Cadastros":
             for em, nm in zip(df_exibir["criado_por"], df_exibir["criado_por_nome"])
         ]
         df_exibir["criado_em_fmt"] = df_exibir["criado_em"].apply(fmt_dt_brasilia)
+        df_exibir["ultimo_envio_fmt"] = [
+            fmt_dt_brasilia(dt_imp) if pd.notna(dt_imp) else str(dt_env or "").strip()
+            for dt_imp, dt_env in zip(df_exibir["ultima_impressao_envio"], df_exibir["data_envio_docs"])
+        ]
         df_exibir["ultima_atualizacao_fmt"] = df_exibir["ultima_atualizacao"].apply(fmt_dt_brasilia)
         df_exibir["atualizado_por_fmt"] = [
             fmt_usuario_historico(em, nm)
@@ -10102,7 +10204,7 @@ elif aba_ativa == "🗂️ 5. Histórico & Cadastros":
         if pode_ver_faturamento:
             colunas_hist_exib = [
                 "id", "sede_regularize", "status_fmt", "data_baixa_fmt", "recibo_fmt", "docs_fmt", "geo_fmt",
-                "data_proposta", "cliente", "cpf_cnpj", "banco", "banco_municipio",
+                "data_proposta", "ultimo_envio_fmt", "cliente", "cpf_cnpj", "banco", "banco_municipio",
                 "servico", "item", "garantia_real_tipo", "valor_proposto_fmt", "valor_total_os_fmt",
                 "ultima_atualizacao_fmt", "atualizado_por_fmt",
                 "criado_por_fmt", "criado_em_fmt",
@@ -10111,7 +10213,7 @@ elif aba_ativa == "🗂️ 5. Histórico & Cadastros":
             # Demais usuários visualizam Status, Data de Baixa, Recibo Anexado e Geo (sem coluna Total OS de faturamento)
             colunas_hist_exib = [
                 "id", "sede_regularize", "status_fmt", "data_baixa_fmt", "recibo_fmt", "docs_fmt", "geo_fmt",
-                "data_proposta", "cliente", "cpf_cnpj", "banco", "banco_municipio",
+                "data_proposta", "ultimo_envio_fmt", "cliente", "cpf_cnpj", "banco", "banco_municipio",
                 "servico", "item", "garantia_real_tipo", "valor_proposto_fmt",
                 "ultima_atualizacao_fmt", "atualizado_por_fmt",
                 "criado_por_fmt", "criado_em_fmt",
@@ -10125,7 +10227,8 @@ elif aba_ativa == "🗂️ 5. Histórico & Cadastros":
             "recibo_fmt": "Recibo Anexado",
             "docs_fmt": "Docs Anexos",
             "geo_fmt": "Geo / KML",
-            "data_proposta": "Data",
+            "data_proposta": "Data Inclusão",
+            "ultimo_envio_fmt": "Último Envio / Impr.",
             "cliente": "Produtor / Cliente",
             "cpf_cnpj": "CPF/CNPJ",
             "banco": "Banco",
@@ -10357,7 +10460,7 @@ elif aba_ativa == "🗂️ 5. Histórico & Cadastros":
                     with cp_add:
                         with st.form(f"form_add_pag_prop_{pid_baixa}", clear_on_submit=True):
                             st.markdown("**➕ Lançar Pagamento (Parcial ou Integral)**")
-                            dt_pg_in = st.date_input("Data do Pagamento", value=date.today(), format="DD/MM/YYYY")
+                            dt_pg_in = st.date_input("Data do Pagamento", value=hoje_brasilia(), format="DD/MM/YYYY")
                             val_pg_in = st.text_input(
                                 "Valor Pago (R$) *",
                                 value=fmt_input_moeda_br(saldo_b if saldo_b > 0 else tot_os_b),
@@ -10388,7 +10491,7 @@ elif aba_ativa == "🗂️ 5. Histórico & Cadastros":
                     with cp_fin:
                         with st.form(f"form_finalizar_prop_{pid_baixa}"):
                             st.markdown("**✅ Finalizar Proposta (Dar Baixa & Anexar Recibo)**")
-                            dt_b_default = dados_b.get("data_baixa") if isinstance(dados_b.get("data_baixa"), date) else date.today()
+                            dt_b_default = dados_b.get("data_baixa") if isinstance(dados_b.get("data_baixa"), date) else hoje_brasilia()
                             dt_baixa_in = st.date_input("Data de Baixa *", value=dt_b_default, format="DD/MM/YYYY")
                             frm_baixa_in = st.selectbox("Forma de Pagamento da Quitação", ordenar_alfabetico_ptbr(FORMAS_PAGAMENTO_RECIBO_PADRAO))
                             obs_baixa_in = st.text_input("Observação da Baixa / Quitação", placeholder="Ex.: Quitação integral na emissão da minuta")
@@ -10550,7 +10653,7 @@ elif aba_ativa == "🗂️ 5. Histórico & Cadastros":
                 else:
                     dt_lim_del = st.date_input(
                         "Apagar todas as propostas com data igual ou anterior a:",
-                        value=date.today() - timedelta(days=30),
+                        value=hoje_brasilia() - timedelta(days=30),
                         format="DD/MM/YYYY",
                         key="adm_hist_dt_lim_del",
                     )
@@ -11246,8 +11349,20 @@ elif aba_ativa == "⚙️ 7. Configurações do Sistema":
 
             cfg_end = st.text_input("Endereço Completo (aparece no Termo LGPD e Checklist)", value=EMPRESA_ATUAL["endereco_completo"], disabled=not master_liberado)
 
-            e5, e6, e7 = st.columns([2, 1.5, 0.7])
-            cfg_tels = e5.text_input("Telefones / WhatsApp", value=EMPRESA_ATUAL["telefones"], disabled=not master_liberado)
+            et1, et2 = st.columns(2)
+            cfg_tels = et1.text_input(
+                "Telefones / WhatsApp — Matriz (Divino)",
+                value=EMPRESA_ATUAL["telefones"],
+                disabled=not master_liberado,
+            )
+            cfg_tels_sul = et2.text_input(
+                "Telefones / WhatsApp — Sul de Minas (Poços de Caldas / Varginha)",
+                value=EMPRESA_ATUAL.get("telefones_sul_mg", "(35) 99911-4482 / (31) 99100-7610"),
+                disabled=not master_liberado,
+                help="Sai automaticamente em todos os PDFs das propostas emitidas pelas unidades de Poços de Caldas e Varginha.",
+            )
+
+            e6, e7 = st.columns([2.2, 0.8])
             cfg_cid = e6.text_input("Cidade Padrão", value=EMPRESA_ATUAL["cidade_padrao"], disabled=not master_liberado)
             cfg_uf = e7.text_input("UF Padrão", value=EMPRESA_ATUAL["uf_padrao"], max_chars=2, disabled=not master_liberado)
 
@@ -11272,6 +11387,7 @@ elif aba_ativa == "⚙️ 7. Configurações do Sistema":
                     "cnpj": fmt_doc(cfg_cnpj.strip()) or cfg_cnpj.strip(),
                     "endereco_completo": cfg_end.strip(),
                     "telefones": cfg_tels.strip(),
+                    "telefones_sul_mg": cfg_tels_sul.strip(),
                     "email": cfg_email.strip(),
                     "cidade_padrao": cfg_cid.strip(),
                     "uf_padrao": cfg_uf.strip().upper()[:2],

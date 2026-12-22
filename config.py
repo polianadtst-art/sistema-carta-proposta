@@ -1,5 +1,5 @@
 # ============================================================================
-# ARQUIVO: config.py (Versão 55.0 — Regularize Assessoria Rural)
+# ARQUIVO: config.py (Versão 57.0 — Regularize Assessoria Rural)
 # O QUE ESTE ARQUIVO FAZ:
 #   Centraliza TODAS as configurações da Regularize Assessoria Rural com
 #   todas as listas selecionáveis organizadas em ORDEM ALFABÉTICA (A–Z, PT-BR):
@@ -21,6 +21,7 @@ EMPRESA = {
     'cnpj': '32.916.668/0001-70',
     'endereco_completo': 'Rua Marinho Carlos de Souza, 199, loja 1, Centro, Divino/MG',
     'telefones': '(32) 99911-6790 / 99970-1414',
+    'telefones_sul_mg': '(35) 99911-4482 / (31) 99100-7610',
     'email': 'regularizeassessoriarural@gmail.com',
     'cidade_padrao': 'Divino',
     'uf_padrao': 'MG',
@@ -852,6 +853,8 @@ SEDES_REGULARIZE = {
         'uf': 'MG',
         'raio_km': 150,
         'modo_matriz': True,
+        'regiao': 'ZONA_DA_MATA',
+        'telefones': '(32) 99911-6790 / 99970-1414',
     },
     'POÇOS DE CALDAS (MG)': {
         'rotulo': 'Poços de Caldas (MG)',
@@ -859,6 +862,8 @@ SEDES_REGULARIZE = {
         'uf': 'MG',
         'raio_km': 100,
         'modo_matriz': False,
+        'regiao': 'SUL_DE_MINAS',
+        'telefones': '(35) 99911-4482 / (31) 99100-7610',
     },
     'VARGINHA (MG)': {
         'rotulo': 'Varginha (MG)',
@@ -866,6 +871,8 @@ SEDES_REGULARIZE = {
         'uf': 'MG',
         'raio_km': 100,
         'modo_matriz': False,
+        'regiao': 'SUL_DE_MINAS',
+        'telefones': '(35) 99911-4482 / (31) 99100-7610',
     },
 }
 
