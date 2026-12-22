@@ -1,5 +1,5 @@
 # ============================================================================
-# ARQUIVO: app.py (Versão 51.0 — Regularize Assessoria Rural)
+# ARQUIVO: app.py (Versão 52.0 — Regularize Assessoria Rural)
 # O QUE ESTE ARQUIVO FAZ:
 #   Sistema web multiusuário em Português do Brasil (PT-BR) conectado ao
 #   PostgreSQL (Supabase), com:
@@ -148,9 +148,10 @@ st.set_page_config(
     page_title=f"Sistema Carta-Proposta | {EMPRESA['nome_fantasia']}",
     page_icon="🌱",
     layout="wide",
+    initial_sidebar_state="auto",
 )
 
-# Estilo moderno para a barra superior de páginas (visível e CONGELADA ao rolar a tela)
+# Estilo moderno e 100% RESPONSIVO (Desktop com barra fixa em 1 linha | Android/Celular com menu compacto)
 st.markdown(
     """
     <style>
@@ -169,22 +170,48 @@ st.markdown(
         overflow: visible !important;
     }
 
-    /* 3. CONGELA a linha de botões de navegação no topo quando descer a barra de rolagem */
-    div[data-testid="stMainBlockContainer"] > div > div[data-testid="stVerticalBlock"] > div:has(div[class*="st-key-btn_nav_"]),
-    div[data-testid="stMainBlockContainer"] > div[data-testid="stVerticalBlock"] > div:has(div[class*="st-key-btn_nav_"]),
-    div[data-testid="stVerticalBlock"] > div[data-testid="stHorizontalBlock"]:has(div[class*="st-key-btn_nav_"]),
-    div[data-testid="stVerticalBlock"] > div[data-testid="stLayoutWrapper"]:has(div[class*="st-key-btn_nav_"]) {
-        position: sticky !important;
-        top: 3.65rem !important;
-        z-index: 999 !important;
-        background-color: #FFFFFF !important;
-        padding: 0.5rem 0.25rem 0.6rem 0.25rem !important;
-        margin-bottom: 0.75rem !important;
-        border-bottom: 2px solid #CBD5E1 !important;
-        box-shadow: 0 4px 10px -4px rgba(15, 23, 42, 0.14) !important;
+    /* 3. DESKTOP (>= 901px): Barra superior congelada em 1 única linha + esconde seletor mobile */
+    @media (min-width: 901px) {
+        div[data-testid="stMainBlockContainer"] > div > div[data-testid="stVerticalBlock"] > div:has(div[class*="st-key-btn_nav_"]),
+        div[data-testid="stMainBlockContainer"] > div[data-testid="stVerticalBlock"] > div:has(div[class*="st-key-btn_nav_"]),
+        div[data-testid="stVerticalBlock"] > div[data-testid="stHorizontalBlock"]:has(div[class*="st-key-btn_nav_"]),
+        div[data-testid="stVerticalBlock"] > div[data-testid="stLayoutWrapper"]:has(div[class*="st-key-btn_nav_"]) {
+            position: sticky !important;
+            top: 3.65rem !important;
+            z-index: 999 !important;
+            background-color: #FFFFFF !important;
+            padding: 0.45rem 0.25rem 0.55rem 0.25rem !important;
+            margin-bottom: 0.75rem !important;
+            border-bottom: 2px solid #CBD5E1 !important;
+            box-shadow: 0 4px 10px -4px rgba(15, 23, 42, 0.14) !important;
+        }
+
+        div[data-testid="stHorizontalBlock"]:has(div[class*="st-key-btn_nav_"]) {
+            flex-wrap: nowrap !important;
+        }
+
+        /* Oculta os menus exclusivos de celular no computador */
+        div[class*="st-key-nav_mobile_select"],
+        div[data-testid="stElementContainer"]:has(div[class*="st-key-nav_mobile_select"]),
+        div[class*="st-key-nav_sidebar_mobile"],
+        div[data-testid="stElementContainer"]:has(div[class*="st-key-nav_sidebar_mobile"]) {
+            display: none !important;
+            height: 0 !important;
+            margin: 0 !important;
+            padding: 0 !important;
+        }
     }
 
-    /* 4. Visual dos botões de navegação do topo (1 linha, limpos e fáceis de clicar) */
+    /* Notebooks / telas médias (901px a 1180px): fonte levemente menor para caber 7 abas sem corte */
+    @media (min-width: 901px) and (max-width: 1180px) {
+        div[class*="st-key-btn_nav_"] button,
+        div[class*="st-key-btn_nav_"] button p {
+            font-size: 0.72rem !important;
+            padding: 0.4rem 0.12rem !important;
+        }
+    }
+
+    /* 4. Visual dos botões de navegação do topo (Desktop) */
     div[class*="st-key-btn_nav_"] button {
         border-radius: 9px !important;
         padding: 0.45rem 0.2rem !important;
@@ -246,6 +273,112 @@ st.markdown(
         border-radius: 10px !important;
         min-height: 2.75rem !important;
         font-weight: 600 !important;
+    }
+
+    /* 6. ANDROID / CELULAR E TABLETS PEQUENOS (<= 900px): Layout 100% responsivo e leve */
+    @media (max-width: 900px) {
+        /* Aproveita melhor o espaço da tela do celular */
+        .block-container,
+        div[data-testid="stMainBlockContainer"] {
+            padding-top: 2.9rem !important;
+            padding-left: 0.75rem !important;
+            padding-right: 0.75rem !important;
+            padding-bottom: 1.5rem !important;
+        }
+
+        /* Oculta completamente a barra fixa de 7 botões (que empilhava e tampava a tela no Android) */
+        div[data-testid="stMainBlockContainer"] > div > div[data-testid="stVerticalBlock"] > div:has(div[class*="st-key-btn_nav_"]),
+        div[data-testid="stMainBlockContainer"] > div[data-testid="stVerticalBlock"] > div:has(div[class*="st-key-btn_nav_"]),
+        div[data-testid="stVerticalBlock"] > div[data-testid="stHorizontalBlock"]:has(div[class*="st-key-btn_nav_"]),
+        div[data-testid="stVerticalBlock"] > div[data-testid="stLayoutWrapper"]:has(div[class*="st-key-btn_nav_"]) {
+            display: none !important;
+            position: static !important;
+            height: 0 !important;
+            margin: 0 !important;
+            padding: 0 !important;
+            border: none !important;
+            box-shadow: none !important;
+        }
+
+        /* Menu compacto de 1 linha no topo (NÃO congelado, nunca tampa campos nem teclado Android) */
+        div[class*="st-key-nav_mobile_select"] {
+            margin-top: 0 !important;
+            margin-bottom: 0.55rem !important;
+        }
+        div[class*="st-key-nav_mobile_select"] div[data-baseweb="select"] > div {
+            background-color: #F0FDF4 !important;
+            border: 2px solid #166534 !important;
+            border-radius: 10px !important;
+            min-height: 2.6rem !important;
+            color: #14532D !important;
+            font-weight: 700 !important;
+            font-size: 0.92rem !important;
+            box-shadow: 0 2px 6px rgba(22, 101, 52, 0.14) !important;
+        }
+        div[class*="st-key-nav_mobile_select"] div[data-baseweb="select"] span,
+        div[class*="st-key-nav_mobile_select"] div[data-baseweb="select"] div {
+            color: #14532D !important;
+            font-weight: 700 !important;
+        }
+        div[class*="st-key-nav_mobile_select"] svg {
+            fill: #166534 !important;
+            color: #166534 !important;
+        }
+
+        /* Limita altura dos menus suspensos (dropdowns) para nunca tomarem a tela inteira no Android */
+        div[data-baseweb="popover"] ul[role="listbox"],
+        div[data-baseweb="menu"] {
+            max-height: 48vh !important;
+            overflow-y: auto !important;
+            -webkit-overflow-scrolling: touch !important;
+        }
+        div[data-baseweb="popover"] li[role="option"] {
+            padding-top: 0.5rem !important;
+            padding-bottom: 0.5rem !important;
+            font-size: 0.90rem !important;
+        }
+
+        /* Barra lateral proporcional no celular (fácil de fechar tocando fora) */
+        section[data-testid="stSidebar"] {
+            max-width: 82vw !important;
+        }
+
+        /* Abas internas (st.tabs) com rolagem horizontal suave por toque no Android */
+        div[data-testid="stTabs"] [role="tablist"] {
+            overflow-x: auto !important;
+            overflow-y: hidden !important;
+            flex-wrap: nowrap !important;
+            -webkit-overflow-scrolling: touch !important;
+            gap: 0.25rem !important;
+            padding-bottom: 2px !important;
+        }
+        div[data-testid="stTabs"] button[role="tab"] {
+            white-space: nowrap !important;
+            flex: 0 0 auto !important;
+            font-size: 0.84rem !important;
+            padding: 0.4rem 0.65rem !important;
+        }
+
+        /* Sub-abas da Aba 1 (Dados / Documentos) compactas e confortáveis ao toque */
+        div[class*="st-key-btn_subaba_a1_"] button {
+            min-height: 2.35rem !important;
+            padding: 0.35rem 0.5rem !important;
+            font-size: 0.85rem !important;
+            border-radius: 9px !important;
+        }
+
+        /* Títulos e botões proporcionais para telas pequenas */
+        h1 { font-size: 1.45rem !important; }
+        h2 { font-size: 1.25rem !important; }
+        h3 { font-size: 1.08rem !important; }
+        div[data-testid="stMetricValue"] {
+            font-size: 1.2rem !important;
+        }
+        div[class*="st-key-btn_rodape_prox_"] button,
+        div[class*="st-key-btn_rodape_ant_"] button {
+            min-height: 2.55rem !important;
+            font-size: 0.88rem !important;
+        }
     }
     </style>
     """,
@@ -2509,6 +2642,10 @@ def montar_html_mapa_satelite_glebas(glebas):
         #txt-pontos {{
           flex: 1; min-width: 240px; font-family: monospace; font-size: 11px; padding: 4px 6px;
           border: 1px solid #94A3B8; border-radius: 6px; background: #FFFFFF;
+        }}
+        @media (max-width: 640px) {{
+          #map {{ height: 280px; }}
+          #txt-pontos {{ min-width: 140px; width: 100%; }}
         }}
         .btn-m {{
           background: #166534; color: #FFFFFF; border: none; border-radius: 6px;
@@ -5899,6 +6036,13 @@ def cb_ir_para_aba(nova_aba):
     _solicitar_rolagem_topo()
 
 
+def cb_ir_para_aba_via_widget(chave_widget):
+    """Callback usado pelos menus compactos mobile (topo e barra lateral)."""
+    nova_aba = st.session_state.get(chave_widget)
+    if nova_aba:
+        cb_ir_para_aba(nova_aba)
+
+
 def renderizar_rodape_navegacao(aba_anterior=None, rotulo_ant="", aba_proxima=None, rotulo_prox=""):
     """Exibe botões práticos de Voltar / Próxima Etapa no final da página (sem precisar rolar para cima)."""
     st.divider()
@@ -5933,8 +6077,42 @@ if st.session_state.get("_toast_autosave"):
     st.toast(st.session_state["_toast_autosave"])
     st.session_state["_toast_autosave"] = ""
 
+ABAS_DEFINICAO = [
+    ("📋 1. Nova Proposta & Cliente", "📋 1. Proposta", "Dados do cliente, propriedade, crédito, checklist e avalistas"),
+    ("🌱 2. Análise Produtiva", "🌱 2. Produção", "Propriedades, produção agrícola, semoventes, rendas e bens"),
+    ("🧾 3. Ordem de Serviço & LGPD", "🧾 3. OS & LGPD", "Honorários, descontos, forma de pagamento e conferência LGPD"),
+    ("🖨️ 4. Imprimir / PDFs (P&B)", "🖨️ 4. PDFs", "Pacotes bancários, documentos individuais e checklist em PDF"),
+    ("🗂️ 5. Histórico & Cadastros", "🗂️ 5. Histórico", "Histórico de propostas salvas, Excel e cadastro de contabilidades"),
+]
+eh_admin_painel = tem_permissao("gerenciar_usuarios")
+eh_master_painel = eh_admin_master(usuario_atual)
+if eh_admin_painel:
+    ABAS_DEFINICAO.append(
+        ("🔐 6. Administração (Usuários)", "🔐 6. Usuários", "Gerenciar usuários ativos, senhas e tipos de autorizações")
+    )
+if eh_master_painel:
+    ABAS_DEFINICAO.append(
+        ("⚙️ 7. Configurações do Sistema", "⚙️ 7. Sistema", "EXCLUSIVO ADMIN MASTER: configurações globais, empresa, honorários, listas e auditoria")
+    )
+
+titulos_abas = [a[0] for a in ABAS_DEFINICAO]
+if "_nav_aba" not in st.session_state or st.session_state["_nav_aba"] not in titulos_abas:
+    st.session_state["_nav_aba"] = titulos_abas[0]
+
+aba_ativa = st.session_state["_nav_aba"]
+
 with st.sidebar:
     st.markdown(f"### 🌱 {EMPRESA_ATUAL['nome_fantasia']}")
+    # Atalho de navegação rápida exibido na barra lateral apenas em telas mobile/Android (<= 900px)
+    if st.session_state.get("nav_sidebar_mobile") != aba_ativa:
+        st.session_state["nav_sidebar_mobile"] = aba_ativa
+    st.selectbox(
+        "🧭 Ir para Etapa:",
+        options=titulos_abas,
+        key="nav_sidebar_mobile",
+        on_change=cb_ir_para_aba_via_widget,
+        args=("nav_sidebar_mobile",),
+    )
     nome_exib_user = st.session_state.get("usuario_nome") or usuario_atual
     perfil_exib_user = st.session_state.get("usuario_perfil", "ATENDENTE")
     eh_master_atual = eh_admin_master(usuario_atual)
@@ -6087,36 +6265,25 @@ with st.sidebar:
 
 
 # ============================================================================
-# 8. NAVEGAÇÃO PRINCIPAL EM 1 ÚNICA LINHA (SEMPRE VISÍVEL + SALVAMENTO AUTOMÁTICO)
+# 8. NAVEGAÇÃO PRINCIPAL RESPONSIVA (DESKTOP: BARRA FIXA | ANDROID: MENU COMPACTO)
 # ============================================================================
 # Âncora invisível no topo absoluto da página para a rolagem automática voltar ao início
 st.markdown('<div id="regularize-topo-pagina" style="height:1px; margin:0; padding:0;"></div>', unsafe_allow_html=True)
 
-ABAS_DEFINICAO = [
-    ("📋 1. Nova Proposta & Cliente", "📋 1. Proposta", "Dados do cliente, propriedade, crédito, checklist e avalistas"),
-    ("🌱 2. Análise Produtiva", "🌱 2. Produção", "Propriedades, produção agrícola, semoventes, rendas e bens"),
-    ("🧾 3. Ordem de Serviço & LGPD", "🧾 3. OS & LGPD", "Honorários, descontos, forma de pagamento e conferência LGPD"),
-    ("🖨️ 4. Imprimir / PDFs (P&B)", "🖨️ 4. PDFs", "Pacotes bancários, documentos individuais e checklist em PDF"),
-    ("🗂️ 5. Histórico & Cadastros", "🗂️ 5. Histórico", "Histórico de propostas salvas, Excel e cadastro de contabilidades"),
-]
-eh_admin_painel = tem_permissao("gerenciar_usuarios")
-eh_master_painel = eh_admin_master(usuario_atual)
-if eh_admin_painel:
-    ABAS_DEFINICAO.append(
-        ("🔐 6. Administração (Usuários)", "🔐 6. Usuários", "Gerenciar usuários ativos, senhas e tipos de autorizações")
-    )
-if eh_master_painel:
-    ABAS_DEFINICAO.append(
-        ("⚙️ 7. Configurações do Sistema", "⚙️ 7. Sistema", "EXCLUSIVO ADMIN MASTER: configurações globais, empresa, honorários, listas e auditoria")
-    )
+# 8A. Menu compacto de 1 linha para Android / Celular (visível apenas em telas <= 900px via CSS)
+if st.session_state.get("nav_mobile_select") != aba_ativa:
+    st.session_state["nav_mobile_select"] = aba_ativa
+st.selectbox(
+    "Navegação do Sistema",
+    options=titulos_abas,
+    format_func=lambda x: f"☰  {x}",
+    key="nav_mobile_select",
+    on_change=cb_ir_para_aba_via_widget,
+    args=("nav_mobile_select",),
+    label_visibility="collapsed",
+)
 
-titulos_abas = [a[0] for a in ABAS_DEFINICAO]
-if "_nav_aba" not in st.session_state or st.session_state["_nav_aba"] not in titulos_abas:
-    st.session_state["_nav_aba"] = titulos_abas[0]
-
-aba_ativa = st.session_state["_nav_aba"]
-
-# Barra superior congelada (direto no fluxo principal, sem container extra, 100% compatível)
+# 8B. Barra superior congelada para Desktop (visível apenas em telas >= 901px via CSS)
 cols_nav = st.columns(len(ABAS_DEFINICAO), gap="small")
 for idx_aba, (id_aba, rotulo_curto, dica_aba) in enumerate(ABAS_DEFINICAO):
     eh_atual = (aba_ativa == id_aba)
